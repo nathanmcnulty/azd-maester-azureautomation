@@ -73,7 +73,7 @@ function Invoke-NativeAssessment {
       }
     }
   }
-  $differences = Compare-Object @($result.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" }) @($json.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" })
+  $differences = Compare-Object @($result.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" }) @($json.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" }) -CaseSensitive
   if ($differences) { throw 'Maester JSON rows disagree with the returned result.' }
 
   $junit = if (-not $Parameters.DryRun) { [xml](Get-Content -LiteralPath $junitPath -Raw) }
@@ -86,6 +86,16 @@ function Assert-AssessmentCompleted {
   if (($Result.PassedCount + $Result.FailedCount + $Result.InvestigateCount) -eq 0) {
     throw 'Maester completed no assessment tests.'
   }
+}
+
+function Get-ExpectedQualificationRow {
+  param($Result, [string]$Id, [string]$Outcome)
+
+  $rows = @($Result.Tests | Where-Object Id -CEQ $Id)
+  if ($rows.Count -ne 1 -or $rows[0].Result -cne $Outcome) {
+    throw "Expected exactly one row for '$Id' with result '$Outcome'."
+  }
+  $rows[0]
 }
 
 $root = Join-Path ([IO.Path]::GetTempPath()) "maester3-qualification-$([guid]::NewGuid())"
@@ -130,7 +140,16 @@ function Test-Qualification$outcome {
   }
   $valid = Invoke-NativeAssessment -Parameters @{ Path = $custom.FullName; SkipBuiltIn = $true; TestId = 'QUAL.Passed', 'QUAL.Failed' } -ReportDirectory (Join-Path $root valid)
   Assert-AssessmentCompleted $valid.Result
-  if ($valid.Result.PassedCount -ne 1 -or $valid.Result.FailedCount -ne 1 -or $valid.JUnit.SelectNodes('//testcase[failure]').Count -ne 1) { throw 'Expected one pass and one policy finding.' }
+  $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
+  $failed = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
+  $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Error' -Outcome 'NotRun'
+  $junitFailures = $valid.JUnit.SelectNodes('//testcase[failure]')
+  # The native exporter uses Block as classname and Block.Name as the testcase name.
+  if ($valid.Result.TotalCount -ne 3 -or $junitFailures.Count -ne 1 -or
+      $junitFailures[0].GetAttribute('classname') -cne $failed.Block -or
+      $junitFailures[0].GetAttribute('name') -cne "$($failed.Block).$($failed.Name)") {
+    throw 'Expected three synthetic rows and the sole JUnit failure to match QUAL.Failed.'
+  }
 
   @'
 Describe 'Offline legacy fixture' {
@@ -138,13 +157,17 @@ Describe 'Offline legacy fixture' {
 }
 '@ | Set-Content -LiteralPath (Join-Path $custom.FullName 'Legacy.Tests.ps1')
   $invalid = Invoke-NativeAssessment -Parameters @{ Path = $custom.Parent.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root invalid)
-  if ($invalid.Result.ErrorCount -ne 2 -or $invalid.Result.PassedCount -ne 1 -or $invalid.Result.FailedCount -ne 1) {
+  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
+  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
+  $native = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Error' -Outcome 'Error'
+  if ($invalid.Result.TotalCount -ne 4 -or $invalid.Result.ErrorCount -ne 2) {
     throw 'Expected native results and separate errors for the native exception and unavailable Pester.'
   }
-  $native = @($invalid.Result.Tests | Where-Object Id -EQ 'QUAL.Error')
   $legacy = @($invalid.Result.Tests | Where-Object ReasonCode -EQ 'PesterNotAvailable')
-  $nativeXml = @($invalid.JUnit.SelectNodes('//testcase[skipped]') | Where-Object name -Like '*Qualification Error*')
-  if ($native.Count -ne 1 -or $native[0].Result -cne 'Error' -or $native[0].ReasonDetail -notlike '*Synthetic native error*' -or
+  $nativeXml = @($invalid.JUnit.SelectNodes('//testcase[skipped]') | Where-Object {
+      $_.GetAttribute('classname') -ceq $native.Block -and $_.GetAttribute('name') -ceq "$($native.Block).$($native.Name)"
+    })
+  if ($native.ReasonDetail -notlike '*Synthetic native error*' -or
       $legacy.Count -ne 1 -or $legacy[0].Result -cne 'Error' -or $nativeXml.Count -ne 1) {
     throw 'Expected the native exception and missing Pester as separate errors, with the native exception skipped in JUnit.'
   }
