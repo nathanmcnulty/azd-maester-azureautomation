@@ -1,0 +1,283 @@
+Set-StrictMode -Version Latest
+
+$script:CorePackageNames = @(
+  'NuGet',
+  'PackageManagement',
+  'PowerShellGet',
+  'Az.Accounts',
+  'Microsoft.Graph.Authentication',
+  'Maester'
+)
+$script:OptionalPackageNames = @('ExchangeOnlineManagement', 'MicrosoftTeams')
+
+function Get-EvidenceCount {
+  param($Value)
+  if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string] -or
+      $Value -isnot [ValueType] -or $Value -lt 0 -or $Value -gt [int]::MaxValue -or
+      [decimal]$Value -ne [math]::Truncate([decimal]$Value)) {
+    throw 'assessment.invalidCount'
+  }
+  [int]$Value
+}
+
+function Assert-EvidenceObject {
+  param($Value, [string[]]$Keys)
+  if ($Value -isnot [Collections.IDictionary] -or $Value.Count -ne $Keys.Count) {
+    throw 'validation.receiptShape'
+  }
+  foreach ($key in $Value.Keys) {
+    if ($key -cnotin $Keys) { throw 'validation.receiptShape' }
+  }
+}
+
+function Assert-EvidenceStrings {
+  param([Collections.IDictionary]$Value, [string[]]$Keys)
+  foreach ($key in $Keys) {
+    if ($Value[$key] -isnot [string]) { throw 'validation.receiptScalarRequired' }
+  }
+}
+
+function ConvertFrom-MaesterReceiptJson {
+  param([Parameter(Mandatory)][string]$Json)
+  if ($Json.Length -gt 16384) { throw 'validation.receiptOversized' }
+  $doc = [Text.Json.JsonDocument]::Parse($Json)
+  try {
+    $stack = [Collections.Generic.Stack[Text.Json.JsonElement]]::new()
+    $stack.Push($doc.RootElement)
+    while ($stack.Count) {
+      $element = $stack.Pop()
+      if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $element.EnumerateObject()) {
+          if (-not $names.Add($property.Name)) { throw 'validation.receiptDuplicateKey' }
+          $stack.Push($property.Value)
+        }
+      }
+      elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $element.EnumerateArray()) { $stack.Push($item) }
+      }
+    }
+  }
+  finally {
+    $doc.Dispose()
+  }
+  ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -ErrorAction Stop
+}
+
+function Assert-AutomationEvidenceRuntime {
+  param(
+    [Parameter(Mandatory)][string]$PowerShell,
+    [Parameter(Mandatory)][string]$DotNet,
+    [string]$Edition = 'Core'
+  )
+  if ($PowerShell -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z' -or
+      $DotNet -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z' -or
+      $Edition -cne 'Core') {
+    throw 'validation.runtimeInvalid'
+  }
+  $version = [System.Management.Automation.SemanticVersion]$PowerShell
+  $netVersion = [version]$DotNet
+  $stable = [string]::IsNullOrEmpty($version.PreReleaseLabel) -and $version -ge [version]'7.6'
+  $observed = $PowerShell -ceq '7.6.0-preview.5' -and $netVersion.Major -eq 10
+  if ((-not $stable -and -not $observed) -or $netVersion.Major -lt 10) {
+    throw 'validation.runtimeInvalid'
+  }
+}
+
+function Get-AutomationEvidenceSource {
+  param([Parameter(Mandatory)][string]$Content)
+  # Same text normalizations as the maintained publication verifier: BOM and CRLF.
+  $canonical = $Content.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))).ToLowerInvariant()
+}
+
+function Get-AutomationEvidencePackages {
+  param([Parameter(Mandatory)][string]$RunbookContent)
+  $packages = @{}
+  foreach ($match in [regex]::Matches($RunbookContent, "'(?<Name>[A-Za-z0-9.]+)' = @\{ Version = '(?<Version>[0-9.]+)'; Sha256 = '(?<Hash>[A-F0-9]{64})' \}")) {
+    $name = $match.Groups['Name'].Value
+    if ($packages.ContainsKey($name)) { throw 'validation.packageLockInvalid' }
+    $packages[$name] = $match.Groups['Version'].Value
+  }
+  $expected = @($script:CorePackageNames + $script:OptionalPackageNames)
+  Assert-EvidenceObject $packages $expected
+  if ($packages['Maester'] -cne '3.0.0') { throw 'validation.packageLockInvalid' }
+  $packages
+}
+
+function Assert-AutomationAssessmentReceipt {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$Json,
+    [Parameter(Mandatory)][string]$JobId,
+    [Parameter(Mandatory)][Collections.IDictionary]$Packages,
+    [Parameter(Mandatory)][datetimeoffset]$NotBefore,
+    [datetimeoffset]$Now = [datetimeoffset]::UtcNow,
+    [switch]$ExpectStorage,
+    [switch]$ExpectWebApp,
+    [switch]$ExpectExchangeImport,
+    [switch]$ExpectTeamsImport
+  )
+  $ErrorActionPreference = 'Stop'
+  try {
+    $r = ConvertFrom-MaesterReceiptJson $Json
+    Assert-EvidenceObject $r @('SchemaVersion', 'Kind', 'RequestedJobId', 'StartedAt', 'CompletedAt', 'Runtime', 'Assessment', 'Publication')
+    if ((Get-EvidenceCount $r.SchemaVersion) -ne 2 -or $r.Kind -cne 'Maester.AssessmentReceipt') { throw 'kind' }
+    Assert-EvidenceStrings $r @('Kind', 'RequestedJobId', 'StartedAt', 'CompletedAt')
+    if ($r.RequestedJobId -cne $JobId) { throw 'jobId' }
+
+    $started = [datetimeoffset]::MinValue
+    $completed = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParse($r.StartedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$started) -or
+        -not [datetimeoffset]::TryParse($r.CompletedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$completed) -or
+        $started -lt $NotBefore.AddMinutes(-5) -or $completed -lt $started -or $completed -gt $Now.AddMinutes(5)) {
+      throw 'timestamps'
+    }
+
+    Assert-EvidenceObject $r.Runtime @('PowerShell', 'DotNet', 'Edition', 'PesterLoaded', 'Packages')
+    Assert-EvidenceStrings $r.Runtime @('PowerShell', 'DotNet', 'Edition')
+    if ($r.Runtime.PesterLoaded -isnot [bool] -or $r.Runtime.PesterLoaded -ne $false) { throw 'pester' }
+    Assert-AutomationEvidenceRuntime -PowerShell $r.Runtime.PowerShell -DotNet $r.Runtime.DotNet -Edition $r.Runtime.Edition
+
+    if ($r.Runtime.Packages -isnot [Collections.IDictionary]) { throw 'packages' }
+    $expectedPackages = [Collections.Generic.List[string]]::new()
+    foreach ($name in $script:CorePackageNames) { $expectedPackages.Add($name) }
+    if ($ExpectExchangeImport) { $expectedPackages.Add('ExchangeOnlineManagement') }
+    if ($ExpectTeamsImport) { $expectedPackages.Add('MicrosoftTeams') }
+    foreach ($name in $expectedPackages) {
+      if (-not $r.Runtime.Packages.Contains($name) -or $r.Runtime.Packages[$name] -cne $Packages[$name]) {
+        throw 'packageMismatch'
+      }
+    }
+    foreach ($name in $r.Runtime.Packages.Keys) {
+      if ($name -cnotin ($script:CorePackageNames + $script:OptionalPackageNames) -or
+          $r.Runtime.Packages[$name] -cne $Packages[$name]) {
+        throw 'unexpectedPackage'
+      }
+    }
+
+    $a = $r.Assessment
+    Assert-EvidenceObject $a @('Outcome', 'CatalogVersion', 'ReportSchemaVersion', 'Counts', 'ReportSha256', 'JunitSha256')
+    Assert-EvidenceStrings $a @('Outcome', 'CatalogVersion', 'ReportSchemaVersion', 'ReportSha256', 'JunitSha256')
+    if ($a.Outcome -cne 'Completed' -or $a.CatalogVersion -cne '3.0.0' -or $a.ReportSchemaVersion -cne '2.1') {
+      throw 'assessment'
+    }
+    Assert-EvidenceObject $a.Counts @('TotalCount', 'PassedCount', 'FailedCount', 'ErrorCount', 'SkippedCount', 'NotRunCount', 'InvestigateCount')
+    if ((Get-EvidenceCount $a.Counts.ErrorCount) -ne 0) { throw 'errors' }
+    $sum = 0L
+    foreach ($state in 'Passed', 'Failed', 'Error', 'Investigate', 'Skipped', 'NotRun') {
+      $sum += Get-EvidenceCount $a.Counts[$state + 'Count']
+    }
+    $total = Get-EvidenceCount $a.Counts.TotalCount
+    $completedCount = (Get-EvidenceCount $a.Counts.PassedCount) + (Get-EvidenceCount $a.Counts.FailedCount) + (Get-EvidenceCount $a.Counts.InvestigateCount)
+    if ($sum -ne $total -or $total -eq 0 -or $completedCount -eq 0) { throw 'counts' }
+    foreach ($name in 'ReportSha256', 'JunitSha256') {
+      if ($a[$name] -cnotmatch '^[0-9a-f]{64}\z') { throw 'hash' }
+    }
+
+    Assert-EvidenceObject $r.Publication @('Archive', 'Latest', 'WebApp', 'Mail')
+    Assert-EvidenceStrings $r.Publication @('Archive', 'Latest', 'WebApp', 'Mail')
+    if ($r.Publication.Archive -cnotin @('Published', 'Warning', 'Disabled') -or
+        $r.Publication.Latest -cnotin @('Published', 'Disabled') -or
+        ($ExpectStorage -and $r.Publication.Latest -cne 'Published') -or
+        $r.Publication.WebApp -cnotin @('Published', 'Disabled') -or
+        ($ExpectWebApp -and $r.Publication.WebApp -cne 'Published') -or
+        $r.Publication.Mail -cne 'Disabled') {
+      throw 'publication'
+    }
+    $r
+  }
+  catch {
+    throw "validation.receiptInvalidOrMismatched: $($_.Exception.Message)"
+  }
+}
+
+function Read-AutomationJobEvidence {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][AllowNull()]$Output,
+    [Parameter(Mandatory)][AllowNull()]$JobContent,
+    [Parameter(Mandatory)][string]$ExpectedContent,
+    [Parameter(Mandatory)][string]$JobId,
+    [Parameter(Mandatory)][datetimeoffset]$NotBefore,
+    [switch]$RuntimeValidationOnly,
+    [switch]$ExpectStorage,
+    [switch]$ExpectWebApp,
+    [switch]$ExpectExchangeImport,
+    [switch]$ExpectTeamsImport
+  )
+  $ErrorActionPreference = 'Stop'
+  try {
+    if ($Output -isnot [string] -or $Output.Length -gt 1048576 -or
+        $JobContent -isnot [string] -or $JobContent.Length -gt 1048576 -or
+        [string]::IsNullOrEmpty($JobContent)) {
+      throw 'shape'
+    }
+    $source = Get-AutomationEvidenceSource $ExpectedContent
+    if ((Get-AutomationEvidenceSource $JobContent) -cne $source) { throw 'source' }
+    $packages = Get-AutomationEvidencePackages $ExpectedContent
+
+    if ($RuntimeValidationOnly) {
+      $lines = @($Output -split '\r?\n' | Where-Object { $_.StartsWith('{', [StringComparison]::Ordinal) })
+      if ($lines.Count -ne 1 -or $Output.Contains('MAESTER_ASSESSMENT_RECEIPT_V1:')) {
+        throw 'runtime receipt missing or ambiguous'
+      }
+      $r = ConvertFrom-MaesterReceiptJson $lines[0]
+      Assert-EvidenceObject $r @('Kind', 'SchemaVersion', 'PowerShellVersion', 'DotNetVersion', 'Edition', 'PesterLoaded', 'Modules')
+      Assert-EvidenceStrings $r @('Kind', 'PowerShellVersion', 'DotNetVersion', 'Edition')
+      if ($r.Kind -cne 'Maester.RuntimeValidation' -or (Get-EvidenceCount $r.SchemaVersion) -ne 1 -or
+          $r.PesterLoaded -isnot [bool] -or $r.PesterLoaded -ne $false) {
+        throw 'runtime kind'
+      }
+      Assert-AutomationEvidenceRuntime -PowerShell $r.PowerShellVersion -DotNet $r.DotNetVersion -Edition $r.Edition
+      if ($r.Modules -isnot [array] -or $r.Modules.Count -ne $script:CorePackageNames.Count) {
+        throw 'runtime modules'
+      }
+      $modules = @{}
+      foreach ($module in $r.Modules) {
+        Assert-EvidenceObject $module @('Name', 'Version', 'Path', 'ModuleBase')
+        Assert-EvidenceStrings $module @('Name', 'Version', 'Path', 'ModuleBase')
+        if ($modules.ContainsKey($module.Name) -or $module.Name -cnotin $script:CorePackageNames -or
+            $module.Version -cne $packages[$module.Name]) {
+          throw 'runtime module mismatch'
+        }
+        $modules[$module.Name] = $module.Version
+      }
+      return [ordered]@{
+        Scope                    = 'RuntimeImportsOnly'
+        MailDeliveryVerified     = $false
+        WorkloadCoverageVerified = $false
+        RunbookSha256            = $source
+        Runtime                  = @{
+          PowerShell   = $r.PowerShellVersion
+          DotNet       = $r.DotNetVersion
+          Edition      = $r.Edition
+          PesterLoaded = $false
+          Modules      = $modules
+        }
+      }
+    }
+
+    $prefix = 'MAESTER_ASSESSMENT_RECEIPT_V1:'
+    if ([regex]::Matches($Output, [regex]::Escape($prefix)).Count -ne 1) {
+      throw 'missing or duplicate receipt'
+    }
+    $lines = @($Output -split '\r?\n' | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+    if ($lines.Count -ne 1) { throw 'receipt framing' }
+    $r = Assert-AutomationAssessmentReceipt -Json $lines[0].Substring($prefix.Length) -JobId $JobId -Packages $packages `
+      -NotBefore $NotBefore -ExpectStorage:$ExpectStorage -ExpectWebApp:$ExpectWebApp `
+      -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
+    [ordered]@{
+      Scope                    = 'NativeAssessmentHealthAndPublication'
+      MailDeliveryVerified     = $false
+      WorkloadCoverageVerified = $false
+      RunbookSha256            = $source
+      Receipt                  = $r
+    }
+  }
+  catch {
+    throw "validation.jobEvidenceInvalidOrMismatched: $($_.Exception.Message)"
+  }
+}
+
+Export-ModuleMember -Function Get-AutomationEvidenceSource, Get-AutomationEvidencePackages, Assert-AutomationEvidenceRuntime, Assert-AutomationAssessmentReceipt, Read-AutomationJobEvidence

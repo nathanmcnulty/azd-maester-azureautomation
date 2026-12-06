@@ -1,4 +1,4 @@
-# Offline contract tests. Compiled ARM checks verify emitted request shapes and
+﻿# Offline contract tests. Compiled ARM checks verify emitted request shapes and
 # conditions, not Azure provider behavior or a live deployed-state preservation.
 BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
@@ -499,9 +499,10 @@ Describe 'Compiled ARM preservation branches' {
     }
 
     function Get-UpgradeArmParameters {
-      param([string]$Existing = 'true', [string]$Preserve = 'true')
+      param([string]$Existing = 'true', [string]$Preserve = 'true', [string]$RuntimeName = 'PowerShell-76-Maester')
       @{
         existingAutomationResourcesOption = $Existing; preserveUpgradeAccessOption = $Preserve; location = 'eastus2'
+        automationRuntimeEnvironmentName = $RuntimeName
         includeWebAppOption = 'true'; includeExchangeOption = 'true'; includeTeamsOption = 'true'; enableResourceLocks = $true
       }
     }
@@ -537,10 +538,10 @@ Describe 'Compiled ARM preservation branches' {
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/schedules').Count | Should -Be $ScheduleCount
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments').Count | Should -Be 1
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 9
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 8
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks').Count | Should -Be $RunbookCount
     if ($Preserve -eq 'true') {
-      $active.Count | Should -Be 10
+      $active.Count | Should -Be 9
       @($active | Where-Object type -NotIn @(
         'Microsoft.Automation/automationAccounts/runtimeEnvironments', 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'
       )).Count | Should -Be 0
@@ -574,6 +575,7 @@ Describe 'Compiled ARM preservation branches' {
     $values = @{
       AZURE_ENV_NAME = 'test'; INCLUDE_WEB_APP = 'true'; INCLUDE_EXCHANGE = 'true'; INCLUDE_TEAMS = 'true'; INCLUDE_AZURE = 'false'
       AZURE_RBAC_SCOPES = '[]'; MAIL_RECIPIENT = ''; WEB_APP_SKU = 'F1'; AUTOMATION_JOB_SCHEDULE_ID = $script:upgradeJobId
+      AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester'
       AUTOMATION_EXISTING_RESOURCES = $Existing; AUTOMATION_UPGRADE_PRESERVE_ACCESS = $Preserve
       AUTOMATION_EXISTING_RUNBOOK_METADATA = ($metadata | ConvertTo-Json -Depth 5 -Compress)
     }
@@ -604,7 +606,7 @@ Describe 'Compiled ARM preservation branches' {
     $nameOutput.type | Should -Be 'string'
     $versionOutput.type | Should -Be 'string'
     (Resolve-UpgradeArmExpression -Expression $nameOutput.value -Parameters (Get-UpgradeArmParameters)) |
-      Should -BeExactly $script:upgradeTemplate.variables.runtimeEnvironmentName
+      Should -BeExactly 'PowerShell-76-Maester'
     $versionOutput.value | Should -BeExactly "[reference(resourceId('Microsoft.Automation/automationAccounts/runtimeEnvironments', variables('automationAccountName'), variables('runtimeEnvironmentName')), '2024-10-23').runtime.version]"
     ($script:upgradeTemplate.resources -is [array]) | Should -BeTrue
     if ($script:upgradeTemplate.PSObject.Properties['languageVersion']) { $script:upgradeTemplate.languageVersion | Should -Be '1.0' }
@@ -614,8 +616,8 @@ Describe 'Compiled ARM preservation branches' {
     $parameters = Get-UpgradeArmParameters
     $parameters.includeExchangeOption = 'false'; $parameters.includeTeamsOption = 'false'
     $active = @(Get-ActiveUpgradeResources -Parameters $parameters)
-    $active.Count | Should -Be 8
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 7
+    $active.Count | Should -Be 7
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 6
     @($active | Where-Object { $_.name -match "'ExchangeOnlineManagement'|'MicrosoftTeams'" }).Count | Should -Be 0
   }
 
@@ -625,7 +627,7 @@ Describe 'Compiled ARM preservation branches' {
     $properties = $runbook.properties
     $properties.runbookType | Should -BeExactly 'PowerShell'
     (Resolve-UpgradeArmExpression -Expression $properties.runtimeEnvironment -Parameters $parameters) |
-      Should -BeExactly $script:upgradeTemplate.variables.runtimeEnvironmentName
+      Should -BeExactly 'PowerShell-76-Maester'
     $properties.publishContentLink.uri | Should -Match '^https://raw\.githubusercontent\.com/maester365/maester/[a-f0-9]{40}/powershell/public/Invoke-Maester\.ps1$'
     $properties.publishContentLink.contentHash.algorithm | Should -Be 'sha256'
     $properties.publishContentLink.contentHash.value | Should -Match '^[A-F0-9]{64}$'
@@ -651,7 +653,7 @@ Describe 'Compiled ARM preservation branches' {
       ($package.dependsOn -join '|') | Should -Match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments',"
     }
     $runbook = @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks')[0]
-    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 9
+    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 8
     @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
   }
 }

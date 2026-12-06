@@ -1,4 +1,5 @@
-﻿param(
+﻿#Requires -Version 7.6
+param(
   [Parameter(Mandatory = $false)]
   [string]$StorageAccountName,
 
@@ -15,18 +16,50 @@
   [string]$ExportContainer = 'archive',
 
   [Parameter(Mandatory = $false)]
-  [string]$DashboardContainer = 'latest'
+  [string]$DashboardContainer = 'latest',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ValidationJobId,
+
+  [Parameter(Mandatory = $false)]
+  [bool]$RuntimeValidationOnly = $false,
+
+  [Parameter(Mandatory = $false)]
+  [string[]]$TestId,
+
+  [Parameter(Mandatory = $false)]
+  [string[]]$Tag
 )
 
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
 
+# Azure Automation hosts may not enforce #Requires; validate the host explicitly.
+# Accept stable PowerShell 7.6+ Core on .NET 10+ or the exact observed Automation
+# preview host (7.6.0-preview.5 on .NET 10), rejecting all other prereleases.
+$isStableRuntime = [string]::IsNullOrEmpty($PSVersionTable.PSVersion.PreReleaseLabel) -and
+  $PSVersionTable.PSVersion -ge [version]'7.6'
+$isObservedServiceRuntime = $PSVersionTable.PSVersion.ToString() -ceq '7.6.0-preview.5' -and
+  [Environment]::Version.Major -eq 10
+if ((-not $isStableRuntime -and -not $isObservedServiceRuntime) -or
+    $PSVersionTable.PSEdition -ne 'Core' -or
+    [Environment]::Version.Major -lt 10) {
+  throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+ (stable releases, or exactly 7.6.0-preview.5 on .NET 10). Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+}
+
+if (-not [string]::IsNullOrWhiteSpace($ValidationJobId)) {
+  $parsedJobId = [guid]::Empty
+  if (-not [guid]::TryParse($ValidationJobId, [ref]$parsedJobId) -or $parsedJobId -eq [guid]::Empty) {
+    throw 'ValidationJobId must be a non-empty GUID.'
+  }
+  $ValidationJobId = $parsedJobId.ToString()
+}
+
 # Azure Automation currently accepts a package contentLink with an incorrect
 # contentHash. Verify the bytes again in the runbook before importing modules.
 $runtimePackages = @{
   'Az.Accounts' = @{ Version = '5.5.3'; Sha256 = '5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615' }
-  'Maester' = @{ Version = '2.2.0'; Sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
-  'Pester' = @{ Version = '6.2.0'; Sha256 = 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
+  'Maester' = @{ Version = '3.0.0'; Sha256 = '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
   'NuGet' = @{ Version = '1.3.3'; Sha256 = 'FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033' }
   'PackageManagement' = @{ Version = '1.4.8.1'; Sha256 = '7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E' }
   'PowerShellGet' = @{ Version = '2.2.5'; Sha256 = '6B8CEBF2A464EAEB31B0A6D627355C30D9D1899DBA0CE3BDD0D4E7AFCA148673' }
@@ -76,9 +109,94 @@ function Import-LockedRuntimeModule {
   if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
 }
 
-$verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory -Path $verifiedModuleRoot -Force | Out-Null
-$env:PSModulePath = "$verifiedModuleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
+function Assert-MaesterNativeAssessmentResult {
+  param(
+    [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RawOutput,
+    [Parameter(Mandatory)][string]$OutputHtmlPath,
+    [Parameter(Mandatory)][string]$OutputJsonPath,
+    [Parameter(Mandatory)][string]$OutputJunitPath
+  )
+
+  $invocationErrors = @($RawOutput | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
+  $results = @($RawOutput | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
+  if ($invocationErrors.Count -gt 0) {
+    throw "Maester emitted $($invocationErrors.Count) invocation errors."
+  }
+  if ($results.Count -ne 1 -or
+      [string]$results[0].CatalogVersion -cne '3.0.0' -or
+      [string]$results[0].SchemaVersion -cne '2.1') {
+    throw 'Expected one Maester 3.0.0 result with report schema 2.1.'
+  }
+
+  foreach ($artifactPath in @($OutputHtmlPath, $OutputJsonPath, $OutputJunitPath)) {
+    if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf) -or (Get-Item -LiteralPath $artifactPath).Length -le 0) {
+      throw "Maester did not generate a nonempty artifact at '$artifactPath'."
+    }
+  }
+
+  $result = $results[0]
+  $json = Get-Content -LiteralPath $OutputJsonPath -Raw | ConvertFrom-Json -ErrorAction Stop
+  if ([string]$json.SchemaVersion -cne [string]$result.SchemaVersion -or
+      [string]$json.CatalogVersion -cne [string]$result.CatalogVersion) {
+    throw 'Maester JSON schema or catalog version differs from the returned result.'
+  }
+
+  $validStatuses = @('Passed', 'Failed', 'Error', 'Skipped', 'NotRun', 'Investigate')
+  foreach ($report in @($result, $json)) {
+    $rows = @($report.Tests | Where-Object { $null -ne $_ })
+    if ($rows.Count -eq 0 -or $rows.Count -ne $report.TotalCount) {
+      throw 'Maester returned an empty or incomplete test inventory.'
+    }
+    if (@($rows | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.Id) -or ([string]$_.Result -cnotin $validStatuses) }).Count -gt 0) {
+      throw 'Maester returned an invalid test row.'
+    }
+    foreach ($status in $validStatuses) {
+      $countProp = "${status}Count"
+      if ($null -eq $report.$countProp -or $report.$countProp -ne @($rows | Where-Object { [string]$_.Result -ceq $status }).Count) {
+        throw "Maester $status count disagrees with test rows."
+      }
+    }
+  }
+
+  $resultRows = @($result.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" })
+  $jsonRows = @($json.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" })
+  if (Compare-Object -ReferenceObject $resultRows -DifferenceObject $jsonRows -CaseSensitive) {
+    throw 'Maester JSON rows disagree with the returned result.'
+  }
+
+  $pesterMissingRows = @($result.Tests | Where-Object { [string]$_.ReasonCode -ceq 'PesterNotAvailable' })
+  if ($pesterMissingRows.Count -gt 0) {
+    throw "Maester recorded $($pesterMissingRows.Count) PesterNotAvailable errors (Pester is not installed in the native 3.0.0 runtime)."
+  }
+  if ($result.ErrorCount -gt 0) {
+    throw "Maester recorded $($result.ErrorCount) test execution errors."
+  }
+  if (($result.PassedCount + $result.FailedCount + $result.InvestigateCount) -eq 0) {
+    throw 'Maester completed no assessment tests.'
+  }
+  if (Get-Module -Name Pester) {
+    throw 'Pester loaded during native Maester 3.0.0 execution.'
+  }
+
+  $reportSha256 = (Get-FileHash -LiteralPath $OutputHtmlPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $junitSha256 = (Get-FileHash -LiteralPath $OutputJunitPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+  [pscustomobject]@{
+    CatalogVersion      = [string]$result.CatalogVersion
+    ReportSchemaVersion = [string]$result.SchemaVersion
+    Counts              = [ordered]@{
+      TotalCount       = [int]$result.TotalCount
+      PassedCount      = [int]$result.PassedCount
+      FailedCount      = [int]$result.FailedCount
+      ErrorCount       = [int]$result.ErrorCount
+      SkippedCount     = [int]$result.SkippedCount
+      NotRunCount      = [int]$result.NotRunCount
+      InvestigateCount = [int]$result.InvestigateCount
+    }
+    ReportSha256        = $reportSha256
+    JunitSha256         = $junitSha256
+  }
+}
 
 function ConvertTo-BoolOrDefault {
   param(
@@ -124,6 +242,7 @@ function Set-BlobContent {
   $headers = @{
     'Authorization' = "Bearer $StorageToken"
     'x-ms-version' = '2021-12-02'
+    'x-ms-date' = [datetime]::UtcNow.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
     'x-ms-blob-type' = 'BlockBlob'
     'x-ms-access-tier' = $AccessTier
   }
@@ -182,328 +301,390 @@ function Publish-WebAppContent {
   Write-Output "Published latest report to Web App '$AppName' as index.html"
 }
 
-Write-Output "Starting Maester automation runbook at $(Get-Date -Format 'u')"
+$startedAt = [datetimeoffset]::UtcNow.ToString('o')
+$verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
+$tempRoot = $null
+New-Item -ItemType Directory -Path $verifiedModuleRoot -Force | Out-Null
+$previousModulePath = $env:PSModulePath
+$env:PSModulePath = "$verifiedModuleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
 
-foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
-  Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
-}
-
-Connect-AzAccount -Identity | Out-Null
-Connect-MgGraph -Identity -NoWelcome | Out-Null
-
-$tenantId = $null
 try {
-  $ctx = Get-MgContext
-  if ($ctx -and $ctx.TenantId) {
-    $tenantId = $ctx.TenantId
+  $coreModules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')
+  $importedPackageVersions = [ordered]@{}
+  $importedModuleRecords = [Collections.Generic.List[object]]::new()
+
+  if (-not $RuntimeValidationOnly) {
+    Write-Output "Starting Maester 3.0.0 automation runbook at $(Get-Date -Format 'u')"
   }
-}
-catch {
-}
 
-$includeExchange = $false
-$includeTeams = $false
-$includeAzure = $false
+  foreach ($name in $coreModules) {
+    Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+    $mod = Get-Module -Name $name |
+      Where-Object { $_.Version -eq [version]$runtimePackages[$name].Version -and $_.ModuleBase.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
+      Select-Object -First 1
+    if (-not $mod) {
+      throw "Verified runtime module '$name/$($runtimePackages[$name].Version)' was not active after import."
+    }
+    $importedPackageVersions[$name] = $mod.Version.ToString()
+    $importedModuleRecords.Add([ordered]@{
+      Name       = $mod.Name
+      Version    = $mod.Version.ToString()
+      Path       = $mod.Path
+      ModuleBase = $mod.ModuleBase
+    })
+  }
 
-try {
-  $includeExchange = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeExchange') -Default $false
-}
-catch {
-}
+  if (Get-Module -Name Pester) {
+    throw 'Pester must not be loaded during native Maester 3.0.0 execution.'
+  }
 
-try {
-  $includeTeams = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeTeams') -Default $false
-}
-catch {
-}
+  if ($RuntimeValidationOnly) {
+    $runtimeReceipt = [ordered]@{
+      Kind              = 'Maester.RuntimeValidation'
+      SchemaVersion     = 1
+      PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+      DotNetVersion     = [Environment]::Version.ToString()
+      Edition           = [string]$PSVersionTable.PSEdition
+      PesterLoaded      = [bool](Get-Module -Name Pester)
+      Modules           = $importedModuleRecords.ToArray()
+    }
+    Write-Output ($runtimeReceipt | ConvertTo-Json -Depth 10 -Compress)
+    return
+  }
 
-try {
-  $includeAzure = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeAzure') -Default $false
-}
-catch {
-}
+  Connect-AzAccount -Identity | Out-Null
+  Connect-MgGraph -Identity -NoWelcome | Out-Null
 
-$moera = $null
-if ($includeExchange) {
-  Write-Output 'IncludeExchange enabled. Attempting Exchange Online connection using managed identity.'
-  Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  $tenantId = $null
   try {
+    $ctx = Get-MgContext
+    if ($ctx -and $ctx.TenantId) {
+      $tenantId = $ctx.TenantId
+    }
+  }
+  catch {
+  }
 
-    # Resolve tenant initial domain (MOERA) for Organization parameter
+  $includeExchange = $false
+  $includeTeams = $false
+  $includeAzure = $false
+
+  try {
+    $includeExchange = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeExchange') -Default $false
+  }
+  catch {
+  }
+
+  try {
+    $includeTeams = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeTeams') -Default $false
+  }
+  catch {
+  }
+
+  try {
+    $includeAzure = ConvertTo-BoolOrDefault -Value (Get-AutomationVariable -Name 'IncludeAzure') -Default $false
+  }
+  catch {
+  }
+
+  $moera = $null
+  if ($includeExchange) {
+    Write-Output 'IncludeExchange enabled. Attempting Exchange Online connection using managed identity.'
+    Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+    $importedPackageVersions['ExchangeOnlineManagement'] = $runtimePackages['ExchangeOnlineManagement'].Version
     try {
-      $domains = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/domains'
-      if ($domains -and $domains.value) {
-        $initial = @($domains.value | Where-Object { $_.isInitial -eq $true }) | Select-Object -First 1
-        if ($initial -and $initial.id) {
-          $moera = $initial.id
+      try {
+        $domains = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/domains'
+        if ($domains -and $domains.value) {
+          $initial = @($domains.value | Where-Object { $_.isInitial -eq $true }) | Select-Object -First 1
+          if ($initial -and $initial.id) {
+            $moera = $initial.id
+          }
         }
       }
-    }
-    catch {
-      Write-Warning ("Could not resolve tenant initial domain for Exchange. Error: {0}" -f $_.Exception.Message)
-    }
+      catch {
+        Write-Warning ("Could not resolve tenant initial domain for Exchange. Error: {0}" -f $_.Exception.Message)
+      }
 
-    # Retry Exchange connection with backoff to handle permission replication delays.
-    # Exchange.ManageAsApp and directory roles can take 5-30+ minutes to propagate.
-    $exoConnected = $false
-    $exoMaxAttempts = 3
-    $exoRetryDelay = 30
-    for ($exoAttempt = 1; $exoAttempt -le $exoMaxAttempts; $exoAttempt++) {
-      try {
+      $exoConnected = $false
+      $exoMaxAttempts = 3
+      $exoRetryDelay = 30
+      for ($exoAttempt = 1; $exoAttempt -le $exoMaxAttempts; $exoAttempt++) {
         try {
-          Connect-ExchangeOnline -ManagedIdentity -ShowBanner:$false | Out-Null
+          try {
+            Connect-ExchangeOnline -ManagedIdentity -ShowBanner:$false | Out-Null
+          }
+          catch {
+            if ($moera) {
+              Connect-ExchangeOnline -ManagedIdentity -Organization $moera -ShowBanner:$false | Out-Null
+            }
+            else {
+              throw
+            }
+          }
+          $exoConnected = $true
+          break
         }
         catch {
-          if ($moera) {
-            Connect-ExchangeOnline -ManagedIdentity -Organization $moera -ShowBanner:$false | Out-Null
+          if ($exoAttempt -lt $exoMaxAttempts) {
+            Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s (permissions may still be replicating)..." -f $exoAttempt, $exoMaxAttempts, $_.Exception.Message, $exoRetryDelay)
+            Start-Sleep -Seconds $exoRetryDelay
+            $exoRetryDelay = [Math]::Min($exoRetryDelay * 2, 120)
           }
           else {
             throw
           }
         }
-        $exoConnected = $true
+      }
+
+      if ($exoConnected) {
+        Write-Output 'Exchange Online connection established.'
+
+        try {
+          $ippsConnectionUri = 'https://ps.compliance.protection.outlook.com/powershell-liveid/'
+          $ippsConnectArgs = @{
+            ManagedIdentity = $true
+            ConnectionUri   = $ippsConnectionUri
+            ShowBanner      = $false
+          }
+          if ($moera) {
+            $ippsConnectArgs['Organization'] = $moera
+          }
+          Connect-ExchangeOnline @ippsConnectArgs | Out-Null
+          Write-Output 'Security & Compliance (IPPS) connection established.'
+        }
+        catch {
+          Write-Warning ("Security & Compliance (IPPS) connection failed. Compliance-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
+        }
+      }
+    }
+    catch {
+      Write-Warning ("Exchange Online connection failed. Exchange-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
+    }
+  }
+
+  if ($includeTeams) {
+    Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+    $importedPackageVersions['MicrosoftTeams'] = $runtimePackages['MicrosoftTeams'].Version
+    Write-Output 'IncludeTeams enabled. Attempting Microsoft Teams connection using managed identity.'
+
+    $teamsMaxAttempts = 3
+    $teamsRetryDelay = 30
+    for ($teamsAttempt = 1; $teamsAttempt -le $teamsMaxAttempts; $teamsAttempt++) {
+      try {
+        try {
+          Connect-MicrosoftTeams -Identity | Out-Null
+        }
+        catch {
+          if ($tenantId) {
+            Connect-MicrosoftTeams -Identity -TenantId $tenantId | Out-Null
+          }
+          else {
+            throw
+          }
+        }
+        Write-Output 'Microsoft Teams connection established.'
         break
       }
       catch {
-        if ($exoAttempt -lt $exoMaxAttempts) {
-          Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s (permissions may still be replicating)..." -f $exoAttempt, $exoMaxAttempts, $_.Exception.Message, $exoRetryDelay)
-          Start-Sleep -Seconds $exoRetryDelay
-          $exoRetryDelay = [Math]::Min($exoRetryDelay * 2, 120)
+        if ($teamsAttempt -lt $teamsMaxAttempts) {
+          Write-Warning ("Microsoft Teams connection attempt {0}/{1} failed: {2}. Retrying in {3}s (permissions may still be replicating)..." -f $teamsAttempt, $teamsMaxAttempts, $_.Exception.Message, $teamsRetryDelay)
+          Start-Sleep -Seconds $teamsRetryDelay
+          $teamsRetryDelay = [Math]::Min($teamsRetryDelay * 2, 120)
         }
         else {
-          throw
+          Write-Warning ("Microsoft Teams connection failed after {0} attempts. Teams-related tests will be skipped. Last error: {1}" -f $teamsMaxAttempts, $_.Exception.Message)
         }
       }
     }
-
-    if ($exoConnected) {
-      Write-Output 'Exchange Online connection established.'
-
-      # Connect to Security & Compliance PowerShell (IPPS) using managed identity
-      try {
-        $ippsConnectionUri = 'https://ps.compliance.protection.outlook.com/powershell-liveid/'
-        $ippsConnectArgs = @{
-          ManagedIdentity = $true
-          ConnectionUri   = $ippsConnectionUri
-          ShowBanner      = $false
-        }
-        if ($moera) {
-          $ippsConnectArgs['Organization'] = $moera
-        }
-        Connect-ExchangeOnline @ippsConnectArgs | Out-Null
-        Write-Output 'Security & Compliance (IPPS) connection established.'
-      }
-      catch {
-        Write-Warning ("Security & Compliance (IPPS) connection failed. Compliance-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
-      }
-    }
   }
-  catch {
-    Write-Warning ("Exchange Online connection failed. Exchange-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
+
+  if ($includeAzure) {
+    Write-Output 'IncludeAzure enabled. Azure connection is already established via Connect-AzAccount -Identity.'
   }
-}
 
-if ($includeTeams) {
-  Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
-  Write-Output 'IncludeTeams enabled. Attempting Microsoft Teams connection using managed identity.'
-
-  # Retry Teams connection with backoff to handle Entra directory role replication delays.
-  $teamsMaxAttempts = 3
-  $teamsRetryDelay = 30
-  for ($teamsAttempt = 1; $teamsAttempt -le $teamsMaxAttempts; $teamsAttempt++) {
+  if (-not $StorageAccountName) {
     try {
-      try {
-        Connect-MicrosoftTeams -Identity | Out-Null
-      }
-      catch {
-        if ($tenantId) {
-          Connect-MicrosoftTeams -Identity -TenantId $tenantId | Out-Null
-        }
-        else {
-          throw
-        }
-      }
-      Write-Output 'Microsoft Teams connection established.'
-      break
+      $StorageAccountName = Get-AutomationVariable -Name 'StorageAccountName'
     }
     catch {
-      if ($teamsAttempt -lt $teamsMaxAttempts) {
-        Write-Warning ("Microsoft Teams connection attempt {0}/{1} failed: {2}. Retrying in {3}s (permissions may still be replicating)..." -f $teamsAttempt, $teamsMaxAttempts, $_.Exception.Message, $teamsRetryDelay)
-        Start-Sleep -Seconds $teamsRetryDelay
-        $teamsRetryDelay = [Math]::Min($teamsRetryDelay * 2, 120)
+      Write-Warning "Automation variable 'StorageAccountName' not found. Results will stay in temporary storage only."
+    }
+  }
+
+  if (-not $WebAppName) {
+    try {
+      $WebAppName = Get-AutomationVariable -Name 'WebAppName'
+      if ([string]::IsNullOrWhiteSpace($WebAppName)) {
+        $WebAppName = $null
       }
-      else {
-        Write-Warning ("Microsoft Teams connection failed after {0} attempts. Teams-related tests will be skipped. Last error: {1}" -f $teamsMaxAttempts, $_.Exception.Message)
+    }
+    catch {
+      Write-Verbose "Automation variable 'WebAppName' not found. Web App publishing disabled."
+    }
+  }
+
+  if (-not $WebAppResourceGroupName) {
+    try {
+      $WebAppResourceGroupName = Get-AutomationVariable -Name 'WebAppResourceGroupName'
+      if ([string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
+        $WebAppResourceGroupName = $null
       }
     }
-  }
-}
-
-if ($includeAzure) {
-  Write-Output 'IncludeAzure enabled. Azure connection is already established via Connect-AzAccount -Identity.'
-}
-
-if (-not $StorageAccountName) {
-  try {
-    $StorageAccountName = Get-AutomationVariable -Name 'StorageAccountName'
-  }
-  catch {
-    Write-Warning "Automation variable 'StorageAccountName' not found. Results will stay in temporary storage only."
-  }
-}
-
-if (-not $WebAppName) {
-  try {
-    $WebAppName = Get-AutomationVariable -Name 'WebAppName'
-    if ([string]::IsNullOrWhiteSpace($WebAppName)) {
-      $WebAppName = $null
+    catch {
+      Write-Verbose "Automation variable 'WebAppResourceGroupName' not found. Web App publishing disabled."
     }
   }
-  catch {
-    Write-Verbose "Automation variable 'WebAppName' not found. Web App publishing disabled."
-  }
-}
 
-if (-not $WebAppResourceGroupName) {
-  try {
-    $WebAppResourceGroupName = Get-AutomationVariable -Name 'WebAppResourceGroupName'
-    if ([string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
-      $WebAppResourceGroupName = $null
+  if (-not $MailRecipient) {
+    try {
+      $MailRecipient = Get-AutomationVariable -Name 'MailRecipient'
+      if ([string]::IsNullOrWhiteSpace($MailRecipient)) {
+        $MailRecipient = $null
+      }
+    }
+    catch {
+      Write-Verbose "Automation variable 'MailRecipient' not found. Email notifications disabled."
     }
   }
-  catch {
-    Write-Verbose "Automation variable 'WebAppResourceGroupName' not found. Web App publishing disabled."
-  }
-}
 
-if (-not $MailRecipient) {
+  $tempRoot = Join-Path -Path ([IO.Path]::GetTempPath()) -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
+  New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
+
+  $maesterModule = Get-Module -Name Maester |
+    Where-Object { $_.Version -eq [version]'3.0.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
+    Select-Object -First 1
+  if (-not $maesterModule) {
+    throw 'Maester module version 3.0.0 was not found after import.'
+  }
+
+  $outputHtmlPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.html'
+  $outputJsonPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.json'
+  $outputJunitPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.xml'
+
+  Write-Output 'Running native Invoke-Maester 3.0.0'
+
+  $maesterInvokeParameters = @{
+    NonInteractive    = $true
+    PassThru          = $true
+    OutputMode        = 'Plain'
+    DisableTelemetry  = $true
+    SkipVersionCheck  = $true
+    OutputHtmlFile    = $outputHtmlPath
+    OutputJsonFile    = $outputJsonPath
+    Config            = @{ Output = @{ TestResult = @{ Path = $outputJunitPath; Format = 'JUnitXml' } } }
+  }
+
+  if ($TestId -and $TestId.Count -gt 0) {
+    $maesterInvokeParameters['TestId'] = $TestId
+  }
+  if ($Tag -and $Tag.Count -gt 0) {
+    $maesterInvokeParameters['Tag'] = $Tag
+  }
+  if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
+    Write-Warning 'Invocation-time MailRecipient is disabled for Maester 3.0.0 pending a separately qualified post-gate mail action. No email will be sent.'
+  }
+
   try {
-    $MailRecipient = Get-AutomationVariable -Name 'MailRecipient'
-    if ([string]::IsNullOrWhiteSpace($MailRecipient)) {
-      $MailRecipient = $null
+    $rawMaesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorAction Continue 2>&1)
+  }
+  catch {
+    throw "Invoke-Maester failed: $($_.Exception.Message)"
+  }
+  Write-Output 'Invoke-Maester execution completed.'
+
+  $validatedAssessment = Assert-MaesterNativeAssessmentResult `
+    -RawOutput $rawMaesterOutput `
+    -OutputHtmlPath $outputHtmlPath `
+    -OutputJsonPath $outputJsonPath `
+    -OutputJunitPath $outputJunitPath
+
+  Write-Output "Maester run completed. Validated exact HTML report: $outputHtmlPath (SHA-256: $($validatedAssessment.ReportSha256))"
+
+  # ──────────────────────────────────────────────
+  # Upload results to storage
+  # ──────────────────────────────────────────────
+
+  $archivePublication = 'Disabled'
+  $latestPublication = 'Disabled'
+  $webAppPublication = 'Disabled'
+
+  if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
+    $storageToken = Get-PlainToken -ResourceUrl 'https://storage.azure.com/'
+    $timestamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
+
+    $datedArchiveBlob = "maester-report-$timestamp.html.gz"
+    $compressedArchivePath = Join-Path -Path $tempRoot -ChildPath $datedArchiveBlob
+    try {
+      Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
+      Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
+      $archivePublication = 'Published'
+      Write-Output "Uploaded archived report (gzip): $datedArchiveBlob"
+    }
+    catch {
+      $archivePublication = 'Warning'
+      Write-Warning "Archive upload failed: $($_.Exception.Message)"
+    }
+
+    try {
+      Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourcePath $outputHtmlPath -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
+      $latestPublication = 'Published'
+      Write-Output "Uploaded latest report pointer: latest.html"
+    }
+    catch {
+      throw "Latest report upload failed: $($_.Exception.Message)"
     }
   }
-  catch {
-    Write-Verbose "Automation variable 'MailRecipient' not found. Email notifications disabled."
+
+  # ──────────────────────────────────────────────
+  # Publish to web app (optional)
+  # ──────────────────────────────────────────────
+
+  if (-not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
+    Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath
+    $webAppPublication = 'Published'
   }
-}
-
-$tempRoot = Join-Path -Path $env:TEMP -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
-New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
-
-$maesterModule = Get-Module -Name Maester |
-  Where-Object { $_.Version -eq [version]'2.2.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
-  Select-Object -First 1
-if (-not $maesterModule) {
-  throw 'Maester module version 2.2.0 was not found after import.'
-}
-
-$moduleRoot = Split-Path -Path $maesterModule.Path -Parent
-$testsCandidates = @(
-  (Join-Path -Path $moduleRoot -ChildPath 'maester-tests')
-  (Join-Path -Path $moduleRoot -ChildPath 'tests')
-)
-
-$testsPath = $null
-foreach ($candidate in $testsCandidates) {
-  if (-not (Test-Path -Path $candidate -PathType Container)) {
-    continue
+  elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
+    Write-Warning "WebAppName is set to '$WebAppName' but WebAppResourceGroupName is missing. Skipping Web App content publish."
   }
 
-  $testFile = Get-ChildItem -Path $candidate -Recurse -Filter '*.Tests.ps1' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($testFile) {
-    $testsPath = $candidate
-    break
+  $assessmentReceipt = [ordered]@{
+    SchemaVersion  = 2
+    Kind           = 'Maester.AssessmentReceipt'
+    RequestedJobId = if ($ValidationJobId) { $ValidationJobId } else { 'untracked' }
+    StartedAt      = $startedAt
+    CompletedAt    = [datetimeoffset]::UtcNow.ToString('o')
+    Runtime        = [ordered]@{
+      PowerShell   = $PSVersionTable.PSVersion.ToString()
+      DotNet       = [Environment]::Version.ToString()
+      Edition      = [string]$PSVersionTable.PSEdition
+      PesterLoaded = $false
+      Packages     = $importedPackageVersions
+    }
+    Assessment     = [ordered]@{
+      Outcome             = 'Completed'
+      CatalogVersion      = $validatedAssessment.CatalogVersion
+      ReportSchemaVersion = $validatedAssessment.ReportSchemaVersion
+      Counts              = $validatedAssessment.Counts
+      ReportSha256        = $validatedAssessment.ReportSha256
+      JunitSha256         = $validatedAssessment.JunitSha256
+    }
+    Publication    = [ordered]@{
+      Archive = $archivePublication
+      Latest  = $latestPublication
+      WebApp  = $webAppPublication
+      Mail    = 'Disabled'
+    }
   }
-}
-
-if (-not $testsPath) {
-  throw "Could not locate Maester test files under module path '$moduleRoot'."
-}
-
-Write-Output "Using Maester test path: $testsPath"
-
-Write-Output "Running Invoke-Maester from test path '$testsPath'"
-
-$pesterConfig = [PesterConfiguration]@{
-  TestRegistry = @{
-    Enabled = $false
-  }
-}
-
-$maesterInvokeParameters = @{
-  Path                = $testsPath
-  OutputFolder        = $tempRoot
-  NonInteractive      = $true
-  PesterConfiguration = $pesterConfig
-}
-
-if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  $maesterInvokeParameters['MailRecipient'] = $MailRecipient
-  $maesterInvokeParameters['MailUserId'] = $MailRecipient
-  Write-Output "Email notifications enabled for recipient: $MailRecipient"
-}
-
-try {
-  $ErrorActionPreference = 'Continue'
-  Invoke-Maester @maesterInvokeParameters
-}
-catch {
-  throw "Invoke-Maester failed: $($_.Exception.Message)"
+  Write-Output ("MAESTER_ASSESSMENT_RECEIPT_V1:" + ($assessmentReceipt | ConvertTo-Json -Depth 10 -Compress))
+  Write-Output "Runbook finished at $(Get-Date -Format 'u')"
 }
 finally {
-  $ErrorActionPreference = 'Stop'
-}
-Write-Output 'Invoke-Maester execution completed.'
-
-$generatedHtml = Get-ChildItem -Path $tempRoot -Recurse -Filter '*.html' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($generatedHtml -and $generatedHtml.Length -gt 0) {
-  $outputHtmlPath = $generatedHtml.FullName
-  Write-Output "Using generated HTML report: $outputHtmlPath"
-}
-else {
-  throw 'Invoke-Maester did not generate a nonempty HTML report.'
-}
-
-Write-Output "Maester run completed. Report generated successfully."
-
-# ──────────────────────────────────────────────
-# Upload results to storage
-# ──────────────────────────────────────────────
-
-if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
-  $storageToken = Get-PlainToken -ResourceUrl 'https://storage.azure.com/'
-  $timestamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
-
-  $datedArchiveBlob = "maester-report-$timestamp.html.gz"
-  $compressedArchivePath = Join-Path -Path $tempRoot -ChildPath $datedArchiveBlob
-  try {
-    Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
-    Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
-    Write-Output "Uploaded archived report (gzip): $datedArchiveBlob"
+  $env:PSModulePath = $previousModulePath
+  if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
   }
-  catch {
-    Write-Warning "Archive upload failed: $($_.Exception.Message)"
-  }
-
-  try {
-    Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourcePath $outputHtmlPath -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
-    Write-Output "Uploaded latest report pointer: latest.html"
-  }
-  catch {
-    throw "Latest report upload failed: $($_.Exception.Message)"
+  if ($verifiedModuleRoot -and (Test-Path -LiteralPath $verifiedModuleRoot)) {
+    Remove-Item -LiteralPath $verifiedModuleRoot -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
-
-# ──────────────────────────────────────────────
-# Publish to web app (optional)
-# ──────────────────────────────────────────────
-
-if (-not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
-  Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath
-}
-elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
-  Write-Warning "WebAppName is set to '$WebAppName' but WebAppResourceGroupName is missing. Skipping Web App content publish."
-}
-
-Write-Output "Runbook finished at $(Get-Date -Format 'u')"

@@ -1,37 +1,108 @@
-Describe 'Maester runner result boundary' {
+Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
   AfterAll {
     foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
+
   BeforeAll {
     $repoRoot = Split-Path $PSScriptRoot -Parent
     $runnerPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
     $source = Get-Content -LiteralPath $runnerPath -Raw
-    $start = $source.IndexOf('Write-Output "Running Invoke-Maester')
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw 'Runbook has PowerShell parse errors.' }
+    $validatorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-MaesterNativeAssessmentResult' }, $true)
+    $blobAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-BlobContent' }, $true)
+    if (-not $validatorAst -or -not $blobAst) { throw 'Could not isolate native assessment validator or Set-BlobContent.' }
+    . ([scriptblock]::Create($blobAst.Extent.Text))
+
+    $start = $source.IndexOf("`$outputHtmlPath = Join-Path")
     $end = $source.IndexOf('# Publish to web app', $start)
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
+
     $harness = @'
-$ErrorActionPreference = 'Continue'
-$maesterInvokeParameters = @{}
+$ErrorActionPreference = 'Stop'
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
-function Write-Step { param([string] $Message) }
-function Invoke-Maester {
-  if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
-  if ($env:RUNNER_TEST_MODE -eq 'result') {
-    Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
+$TestId = @()
+$Tag = @()
+$MailRecipient = 'user@contoso.com'
+'@ + "`n" + $validatorAst.Extent.Text + "`n" + @'
+function New-TestReport {
+  param([object[]]$Tests)
+  $passed = @($Tests | Where-Object Result -CEQ 'Passed').Count
+  $failed = @($Tests | Where-Object Result -CEQ 'Failed').Count
+  $err = @($Tests | Where-Object Result -CEQ 'Error').Count
+  $skipped = @($Tests | Where-Object Result -CEQ 'Skipped').Count
+  $notRun = @($Tests | Where-Object Result -CEQ 'NotRun').Count
+  $investigate = @($Tests | Where-Object Result -CEQ 'Investigate').Count
+  [pscustomobject]@{
+    CatalogVersion   = '3.0.0'
+    SchemaVersion    = '2.1'
+    TotalCount       = $Tests.Count
+    PassedCount      = $passed
+    FailedCount      = $failed
+    ErrorCount       = $err
+    SkippedCount     = $skipped
+    NotRunCount      = $notRun
+    InvestigateCount = $investigate
+    Tests            = $Tests
   }
 }
+
+function Invoke-Maester {
+  [CmdletBinding()]
+  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient)
+  if ($MailRecipient) { throw 'Invocation-time MailRecipient must not be passed to Maester 3.0.0.' }
+  if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
+  if ($env:RUNNER_TEST_MODE -eq 'emitted-error') {
+    Write-Error 'simulated emitted nonterminating error'
+  }
+  $tests = switch ($env:RUNNER_TEST_MODE) {
+    'missing' { @([pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }) }
+    'native-error' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1002'; Result = 'Error'; ReasonCode = 'Exception' }
+      )
+    }
+    'missing-pester' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'LEGACY.1'; Result = 'Error'; ReasonCode = 'PesterNotAvailable' }
+      )
+    }
+    'zero-completed' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+      )
+    }
+    default {
+      @(
+        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1002'; Result = 'Failed'; ReasonCode = $null }
+      )
+    }
+  }
+  $report = New-TestReport -Tests $tests
+  if ($env:RUNNER_TEST_MODE -ne 'missing') {
+    Set-Content -LiteralPath $OutputHtmlFile -Value '<html>exact security finding</html>'
+    Set-Content -LiteralPath $OutputJsonFile -Value ($report | ConvertTo-Json -Depth 10)
+    Set-Content -LiteralPath $Config.Output.TestResult.Path -Value '<testsuites><testsuite tests="2"/></testsuites>'
+  }
+  return $report
+}
+
 function Get-PlainToken { 'test-token' }
-function Compress-GzipFile { param($InputPath, $OutputPath) }
+function Compress-GzipFile { param($InputPath, $OutputPath) Set-Content -LiteralPath $OutputPath -Value 'gz' }
 function Set-BlobContent {
   param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
   if ($BlobName -eq 'latest.html') {
-    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value 'yes'
+    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-source-path') -Value $SourcePath
     if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
   }
 }
@@ -40,40 +111,91 @@ function Set-BlobContent {
     Set-Content -LiteralPath $harnessPath -Value $harness
   }
 
-  It 'exits nonzero and never creates success HTML when Invoke-Maester throws' {
+  It 'exits nonzero and never publishes when Invoke-Maester throws' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'throw'
     $env:RUNNER_TEST_MODE = 'throw'
-    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
-    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.html').Count | Should -Be 0
+    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
   }
 
-  It 'exits nonzero when Maester produces no report' {
+  It 'exits nonzero when Invoke-Maester emits a nonterminating ErrorRecord' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'emitted-error'
+    $env:RUNNER_TEST_MODE = 'emitted-error'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match 'emitted 1 invocation errors'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'exits nonzero when Maester produces no report artifacts' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'missing'
     $env:RUNNER_TEST_MODE = 'missing'
-    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
-    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.html').Count | Should -Be 0
+    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
   }
 
-  It 'preserves genuine test findings as a successful runner result' {
+  It 'rejects native test execution errors before publication' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'native-error'
+    $env:RUNNER_TEST_MODE = 'native-error'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match 'recorded 1 test execution errors'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'rejects missing-Pester PesterNotAvailable errors before publication' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'missing-pester'
+    $env:RUNNER_TEST_MODE = 'missing-pester'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match 'PesterNotAvailable'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'rejects zero completed assessment tests before publication' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'zero-completed'
+    $env:RUNNER_TEST_MODE = 'zero-completed'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match 'completed no assessment tests'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'preserves genuine policy findings and publishes the exact validated HTML path without invocation-time mail' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'finding'
     $env:RUNNER_TEST_MODE = 'result'
-    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
-    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
+    @($output) -join "`n" | Should -Match 'Invocation-time MailRecipient is disabled'
+    $publishedPath = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') -Raw).Trim()
+    $publishedPath | Should -BeExactly (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'maester-report.html')
+    Get-Content -LiteralPath $publishedPath -Raw | Should -Match 'exact security finding'
   }
 
   It 'exits nonzero when publishing the latest report fails' {
@@ -84,7 +206,21 @@ function Set-BlobContent {
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
-    (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted')) | Should -BeTrue
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeTrue
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS'
+  }
+
+  It 'includes x-ms-date on every Blob publication request' {
+    $capturedHeaders = $null
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $InFile, $ContentType)
+      $script:capturedBlobHeaders = $Headers
+    }
+    $sampleFile = Join-Path $TestDrive 'sample.html'
+    Set-Content -LiteralPath $sampleFile -Value '<html>ok</html>'
+    Set-BlobContent -AccountName 'sttest' -Container 'latest' -BlobName 'latest.html' -SourcePath $sampleFile -StorageToken 'tok' -ContentType 'text/html'
+    $script:capturedBlobHeaders['x-ms-date'] | Should -Not -BeNullOrEmpty
+    $script:capturedBlobHeaders['x-ms-version'] | Should -BeExactly '2021-12-02'
+    $script:capturedBlobHeaders['x-ms-blob-type'] | Should -BeExactly 'BlockBlob'
   }
 }

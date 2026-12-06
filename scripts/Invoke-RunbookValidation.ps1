@@ -16,6 +16,20 @@ param(
 
   [int]$TimeoutMinutes = 20,
 
+  [switch]$RuntimeValidationOnly,
+
+  [string[]]$TestId,
+
+  [string[]]$Tag,
+
+  [switch]$ExpectStorage,
+
+  [switch]$ExpectWebApp,
+
+  [switch]$ExpectExchangeImport,
+
+  [switch]$ExpectTeamsImport,
+
   [switch]$PassThru
 )
 
@@ -23,6 +37,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Maester.AutomationEvidence.psm1') -Force
 
 $azAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 if (-not $TenantId) { $TenantId = $azAccount.tenantId }
@@ -33,15 +48,52 @@ $apiVersion = '2023-11-01'
 $jobId = [guid]::NewGuid().ToString()
 $basePath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/$AutomationAccountName"
 
+# Verify exact published runbook state and normalized bytes before starting any job.
+$expectedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
+$runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
+try {
+  $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+}
+catch {
+  throw 'validation.publishedContentUnavailable: cannot verify the exact published runbook before starting a job.'
+}
+if ([string]$publishedRunbook.id -ine "$basePath/runbooks/$RunbookName" -or
+    [string]$publishedRunbook.type -ine 'Microsoft.Automation/automationAccounts/runbooks' -or
+    [string]$publishedRunbook.properties.state -cne 'Published' -or
+    [string]$publishedRunbook.properties.runbookType -cne 'PowerShell') {
+  throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook before starting a job.'
+}
+if ($publishedContent -isnot [string] -or [string]::IsNullOrWhiteSpace($publishedContent) -or
+    (Get-AutomationEvidenceSource -Content $publishedContent) -cne (Get-AutomationEvidenceSource -Content $expectedContent)) {
+  throw 'validation.publishedContentMismatch: publish and verify the reviewed workflow before starting a validation job; runtime-only flags cannot constrain a different payload.'
+}
+
+$jobParameters = @{}
+if ($RuntimeValidationOnly) {
+  $jobParameters.RuntimeValidationOnly = 'true'
+}
+else {
+  $jobParameters.ValidationJobId = ($jobId | ConvertTo-Json -Compress)
+  if ($TestId -and $TestId.Count -gt 0) {
+    $jobParameters.TestId = ($TestId | ConvertTo-Json -Compress)
+  }
+  if ($Tag -and $Tag.Count -gt 0) {
+    $jobParameters.Tag = ($Tag | ConvertTo-Json -Compress)
+  }
+}
+
 $jobBody = @{
   properties = @{
     runbook = @{
       name = $RunbookName
     }
-    parameters = @{}
+    parameters = $jobParameters
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
+$startedAt = [datetimeoffset]::UtcNow
+Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId | Out-Null
 Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders -Body $jobBody -ContentType 'application/json' | Out-Null
 Write-Host "Started runbook job: $jobId"
 
@@ -102,7 +154,20 @@ if ($status -ne 'Completed') {
   throw "Runbook job did not complete successfully. Final status: $status"
 }
 
-Write-Host 'Runbook validation completed successfully.'
+$jobOutput = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders)
+$evidence = Read-AutomationJobEvidence `
+  -Output $jobOutput `
+  -JobContent $publishedContent `
+  -ExpectedContent $expectedContent `
+  -JobId $jobId `
+  -NotBefore $startedAt `
+  -RuntimeValidationOnly:$RuntimeValidationOnly `
+  -ExpectStorage:$ExpectStorage `
+  -ExpectWebApp:$ExpectWebApp `
+  -ExpectExchangeImport:$ExpectExchangeImport `
+  -ExpectTeamsImport:$ExpectTeamsImport
+
+Write-Host 'Runbook validation completed successfully with verified job-bound evidence.'
 
 $result = [pscustomobject]@{
   ValidationPassed      = $true
@@ -112,6 +177,7 @@ $result = [pscustomobject]@{
   ResourceGroupName     = $ResourceGroupName
   AutomationAccountName = $AutomationAccountName
   RunbookName           = $RunbookName
+  Evidence              = $evidence
   CompletedAt           = (Get-Date).ToString('o')
 }
 

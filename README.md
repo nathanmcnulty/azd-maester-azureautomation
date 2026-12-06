@@ -15,9 +15,7 @@ After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the temp
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
-permission setup, and the optional report web app are vendored from
-`nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
+This template uses native Maester `3.0.0` (without `Pester`; see [Maester 3.0.0 qualification](docs/maester-3-qualification.md), [runtime package locks](docs/runtime-package-pins.md), and the [disposable `sub-patriot-lab` acceptance plan](docs/maester-3-lab-acceptance.md)). Invocation-time `MailRecipient` is disabled pending a separately qualified post-gate mail action, and `Mail.Send` requires explicit `INCLUDE_MAIL_SEND=true` opt-in. Shared azd hooks, permission setup, and the optional report web app are vendored from `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while

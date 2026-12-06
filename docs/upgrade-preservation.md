@@ -42,6 +42,16 @@ Immediately before PATCH, fresh exact reads must still show the receipt-bound as
 
 An already-bound runbook skips PATCH. Any pre-existing `Edit` state still stops before deployment; a provider transition to `Edit` or any unexpected readback stops after PATCH. This flow never recovers, uploads, or publishes an arbitrary draft. A previously interrupted PUT that left `Edit` needs separate evidence-bound reconciliation and authorization. The direct PATCH's provider behavior remains a live acceptance gate; documentation and mocks do not establish it.
 
+## Explicit runtime target and paired rollback
+
+To keep an existing runtime environment (for example `PowerShell-76-Maester` with Maester 2.2.0 and Pester 6.2.0) intact during a Maester 3.0.0 rollout, set an explicit runtime target in the selected `azd` environment before provisioning:
+
+```powershell
+azd env set AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-300
+```
+
+Process-only overrides are rejected. Rolling back from Maester 3.0.0 to effective 2.2.0 must restore the 2.2.0 runbook bytes and rebind the retained 2.2.0 runtime (`PowerShell-76-Maester`) as a **pair**, without revoking existing tenant grants or rewriting the weekly schedule/association.
+
 ## Explicit validation-job control
 
 Normal deployments retain the existing default of running validation. A local override takes precedence over the shared wizard's `VALIDATE_RUNBOOK_ON_PROVISION` setting:

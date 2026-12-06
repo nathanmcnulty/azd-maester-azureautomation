@@ -1,11 +1,11 @@
-BeforeAll {
+﻿BeforeAll {
   $script:repoRoot = Split-Path -Parent $PSScriptRoot
   function Import-UpgradeFixture {
     param([switch]$Wrapper)
     $root = Join-Path $TestDrive ([guid]::NewGuid().ToString())
     $scripts = Join-Path $root 'scripts'
     New-Item -ItemType Directory -Path (Join-Path $scripts 'vendor/Azd.MaesterHooks') -Force | Out-Null
-    foreach ($name in @('Setup-PostDeploy.ps1', 'Run-AzdPostProvision.ps1', 'Resolve-DeploymentTargets.ps1', 'JobScheduleOwnership.ps1', 'PreservationMetadata.ps1', 'Resolve-AutomationStorageTarget.ps1')) {
+    foreach ($name in @('Setup-PostDeploy.ps1', 'Run-AzdPostProvision.ps1', 'Resolve-DeploymentTargets.ps1', 'JobScheduleOwnership.ps1', 'PreservationMetadata.ps1', 'Resolve-AutomationStorageTarget.ps1', 'Maester-GraphConsent.psm1')) {
       Copy-Item (Join-Path $script:repoRoot "scripts/$name") (Join-Path $scripts $name)
     }
     $localContent = "# locally maintained runbook`nWrite-Output 'local'`n"
