@@ -241,4 +241,45 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
     }
   }
 
+  It 'applies only the approved delta, stops on drift before any POST, and returns created IDs separately from pre-existing IDs' {
+    InModuleScope Maester-SetupHelpers {
+      $global:MaesterGrantTestState.Assignments.Add([pscustomobject]@{
+        id = 'preexisting-id-1'; principalId = $global:MaesterGrantTestState.Principal
+        resourceId = $global:MaesterGrantTestState.Resource; appRoleId = 'role-Directory.Read.All'
+      })
+      Mock Invoke-RestMethod {
+        param($Method, $Uri, $Headers, $Body)
+        $global:MaesterGrantTestState.Requests.Add([pscustomobject]@{ Method = $Method; Uri = $Uri; Body = $Body; Authorization = $Headers.Authorization })
+        if ($Uri -like '*/organization?*') { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $global:MaesterGrantTestState.Tenant }) } }
+        if (([string]$Uri).StartsWith('https://graph.microsoft.com/v1.0/servicePrincipals?')) {
+          return [pscustomobject]@{ value = @([pscustomobject]@{ id = $global:MaesterGrantTestState.Resource; appId = $global:MaesterGrantTestState.GraphAppId; appRoles = $global:MaesterGrantTestState.Roles }) }
+        }
+        if ($Method -eq 'POST') {
+          $assignment = $Body | ConvertFrom-Json
+          $assignment | Add-Member -NotePropertyName id -NotePropertyValue "created-$($assignment.appRoleId)"
+          $global:MaesterGrantTestState.Assignments.Add($assignment)
+          return $assignment
+        }
+        return [pscustomobject]@{ value = @($global:MaesterGrantTestState.Assignments.ToArray()) }
+      }
+
+      # Drift: expected pre-existing role missing -> stops before any POST
+      { & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
+          -AppRoleValues 'Reports.Read.All' -ExpectedExistingRoleValues 'Policy.Read.All' -StrictDelta -PassThru } | Should -Throw '*Graph permission drift detected*'
+      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 0
+
+      # Drift: approved delta role already assigned -> stops before any POST
+      { & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
+          -AppRoleValues 'Directory.Read.All' -ExpectedExistingRoleValues 'Directory.Read.All' -StrictDelta -PassThru } | Should -Throw '*Graph permission drift detected*'
+      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 0
+
+      # Valid approved delta: posts ONLY Reports.Read.All and returns created vs pre-existing IDs separately
+      $result = & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
+        -AppRoleValues 'Reports.Read.All' -ExpectedExistingRoleValues 'Directory.Read.All' -StrictDelta -PassThru
+      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 1
+      $result.CreatedAssignmentIds | Should -Be @('created-role-Reports.Read.All')
+      $result.PreExistingAssignmentIds | Should -Be @('preexisting-id-1')
+    }
+  }
+
 }

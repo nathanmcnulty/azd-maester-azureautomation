@@ -125,7 +125,7 @@ $ownership = if ($resourceGroupExists) {
 
 # Existing/fresh decisions are refreshed from Azure on every provision. Never trust
 # a persisted omission flag after a failed or interrupted deployment.
-foreach ($controlName in @('AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION')) {
+foreach ($controlName in @('AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION', 'AUTOMATION_MIGRATE_MAESTER_300')) {
   $processValue = [Environment]::GetEnvironmentVariable($controlName)
   $selectedValue = [string]$selectedValues[$controlName]
   if (-not [string]::IsNullOrWhiteSpace($processValue) -and -not [string]::IsNullOrWhiteSpace($selectedValue) -and
@@ -135,6 +135,8 @@ foreach ($controlName in @('AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_EXI
 }
 $preserveUpgradeAccess = Get-MaesterUpgradeBoolean -Name 'AUTOMATION_UPGRADE_PRESERVE_ACCESS' `
   -Value $(if ($selectedValues['AUTOMATION_UPGRADE_PRESERVE_ACCESS']) { [string]$selectedValues['AUTOMATION_UPGRADE_PRESERVE_ACCESS'] } else { [string]$env:AUTOMATION_UPGRADE_PRESERVE_ACCESS })
+$allowMaester300Migration = Get-MaesterUpgradeBoolean -Name 'AUTOMATION_MIGRATE_MAESTER_300' `
+  -Value $(if ($selectedValues['AUTOMATION_MIGRATE_MAESTER_300']) { [string]$selectedValues['AUTOMATION_MIGRATE_MAESTER_300'] } else { [string]$env:AUTOMATION_MIGRATE_MAESTER_300 })
 $validationControl = if ($selectedValues['AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION']) {
   [string]$selectedValues['AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION']
 } else { [string]$env:AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION }
@@ -142,21 +144,88 @@ Get-MaesterUpgradeBoolean -Name 'AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION' -Valu
 
 $schedules = @()
 $runbooks = @()
+$variables = @()
+$runbooks2024 = @()
+$runtimeEnvironments = @()
+$targetRuntimePackages = @()
+$publishedContent = ''
+$localContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
 if ($account) {
   if (-not $ownership.OwnedJobScheduleId) {
     throw 'An existing Automation account has no verified live association; reconcile it before provisioning.'
   }
-  foreach ($kind in @('schedules', 'runbooks')) {
+  foreach ($kind in @('schedules', 'runbooks', 'variables')) {
     $inventoryJson = & az rest --method GET --uri "https://management.azure.com$expectedAccountId/$kind`?api-version=2023-11-01" --subscription $SubscriptionId -o json
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($inventoryJson)) { throw "Could not inspect live Automation $kind." }
     $inventory = $inventoryJson | ConvertFrom-Json -ErrorAction Stop
     Assert-MaesterCompleteInventory -Response $inventory -Name $kind
-    if ($kind -eq 'schedules') { $schedules = @($inventory.value) } else { $runbooks = @($inventory.value) }
+    if ($kind -eq 'schedules') { $schedules = @($inventory.value) }
+    elseif ($kind -eq 'runbooks') { $runbooks = @($inventory.value) }
+    else { $variables = @($inventory.value) }
   }
 }
 $verifiedResources = Assert-MaesterExistingAutomationResources -ExpectedAccountId $expectedAccountId `
   -Account $account -JobSchedules $jobSchedules -Schedules $schedules -Runbooks $runbooks `
   -Ownership $ownership -RequireExisting:$preserveUpgradeAccess
+
+if ($account) {
+  # Inspect runtime-capable runbooks, runtimeEnvironments, target runtime packages,
+  # and raw published runbook bytes before ARM writes in ALL modes (normal and preservation).
+  $runbooks2024Json = & az rest --method GET --uri "https://management.azure.com$expectedAccountId/runbooks?api-version=2024-10-23" --subscription $SubscriptionId -o json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($runbooks2024Json)) { throw 'Could not inspect live Automation runbook runtime bindings.' }
+  $runbooks2024Inventory = $runbooks2024Json | ConvertFrom-Json -ErrorAction Stop
+  Assert-MaesterCompleteInventory -Response $runbooks2024Inventory -Name 'runbooks'
+  $runbooks2024 = @($runbooks2024Inventory.value)
+
+  $runtimesJson = & az rest --method GET --uri "https://management.azure.com$expectedAccountId/runtimeEnvironments?api-version=2024-10-23" --subscription $SubscriptionId -o json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($runtimesJson)) { throw 'Could not inspect live Automation runtime environments.' }
+  $runtimesInventory = $runtimesJson | ConvertFrom-Json -ErrorAction Stop
+  Assert-MaesterCompleteInventory -Response $runtimesInventory -Name 'runtimeEnvironments'
+  $runtimeEnvironments = @($runtimesInventory.value)
+
+  $targetRuntimeExists = @($runtimeEnvironments | Where-Object {
+    $null -ne $_ -and $_.PSObject.Properties['name'] -and [string]$_.name -ieq $runtimeEnvironmentName
+  }).Count -gt 0
+  if ($targetRuntimeExists) {
+    $escapedRuntime = [uri]::EscapeDataString($runtimeEnvironmentName)
+    $packagesJson = & az rest --method GET --uri "https://management.azure.com$expectedAccountId/runtimeEnvironments/$escapedRuntime/packages?api-version=2024-10-23" --subscription $SubscriptionId -o json
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($packagesJson)) { throw "Could not inspect packages in target runtime environment '$runtimeEnvironmentName'." }
+    $packagesInventory = $packagesJson | ConvertFrom-Json -ErrorAction Stop
+    Assert-MaesterCompleteInventory -Response $packagesInventory -Name 'packages'
+    $targetRuntimePackages = @($packagesInventory.value)
+  }
+
+  $publishedContentPath = [IO.Path]::GetTempFileName()
+  try {
+    & az rest --method GET --uri "https://management.azure.com$expectedAccountId/runbooks/maester-runbook/content?api-version=2024-10-23" --subscription $SubscriptionId --output-file $publishedContentPath -o none
+    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $publishedContentPath).Length -eq 0) {
+      throw 'Could not verify the existing published runbook content before upgrade.'
+    }
+    $publishedContent = Get-Content -LiteralPath $publishedContentPath -Raw -Encoding utf8
+    $normalizedPublished = $publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+    $normalizedLocal = $localContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+    $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPublished)))
+    $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedLocal)))
+    Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
+  }
+  finally { Remove-Item -LiteralPath $publishedContentPath -Force -ErrorAction SilentlyContinue }
+}
+
+Assert-Maester300UpgradeCompatibility `
+  -EnvironmentValues $selectedValues `
+  -RuntimeEnvironmentName $runtimeEnvironmentName `
+  -HasExistingAccount:($null -ne $account) `
+  -PreserveUpgradeAccess:$preserveUpgradeAccess `
+  -AllowMaester300Migration:$allowMaester300Migration `
+  -JobSchedules $jobSchedules `
+  -Variables $variables `
+  -Runbooks $runbooks2024 `
+  -RuntimeEnvironments $runtimeEnvironments `
+  -TargetRuntimePackages $targetRuntimePackages `
+  -PublishedContent $publishedContent `
+  -LocalContent $localContent `
+  -Stage 'preprovision'
+
 if ($preserveUpgradeAccess) {
   # The bounded mode leaves non-runtime infrastructure untouched. Its existing
   # outputs must still resolve to the exact deployed resources before ARM runs.
@@ -180,24 +249,6 @@ if ($preserveUpgradeAccess) {
       (Get-MaesterUpgradeBoolean -Name 'WEB_APP_ENABLED' -Value ([string]$selectedValues['WEB_APP_ENABLED']))) {
     throw 'Runtime-only upgrade cannot change the existing Web App deployment mode.'
   }
-  # Runtime-only authorization does not authorize replacing a different script.
-  # Download raw bytes to avoid CLI stdout/line-ending/JSON transformations.
-  $publishedContentPath = [IO.Path]::GetTempFileName()
-  try {
-    & az rest --method GET --uri "https://management.azure.com$expectedAccountId/runbooks/maester-runbook/content?api-version=2024-10-23" --subscription $SubscriptionId --output-file $publishedContentPath -o none
-    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $publishedContentPath).Length -eq 0) {
-      throw 'Could not verify the existing published runbook content before runtime-only upgrade.'
-    }
-    $publishedContent = (Get-Content -LiteralPath $publishedContentPath -Raw -Encoding utf8).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-    $localContent = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-    $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($publishedContent)))
-    $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localContent)))
-    Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
-    if ($publishedContent -cne $localContent) {
-      throw 'Runtime-only upgrade requires matching published/local runbook content; review and separately authorize any script replacement before retrying.'
-    }
-  }
-  finally { Remove-Item -LiteralPath $publishedContentPath -Force -ErrorAction SilentlyContinue }
   Write-Host 'Verified runtime-only upgrade: non-runtime infrastructure and access configuration will remain untouched.'
 }
 

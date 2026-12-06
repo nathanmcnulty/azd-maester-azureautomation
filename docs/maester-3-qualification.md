@@ -27,7 +27,7 @@ This candidate promotes Azure Automation from Maester **2.2.0** + Pester **6.2.0
    - `Setup-PostDeploy.ps1` supports `-PlanOnly` (stops before any Azure or Graph write) and `-ApprovedGraphPlanHash` / `MAESTER_APPROVED_GRAPH_PLAN_HASH` deterministic SHA-256 approval with `removalPolicy = 'PreserveExistingGrants'`.
    - The nine Maester 3.0.0 default delegated scope names absent from `Extended` (`AccessReview.Read.All`, `AuditLog.Read.All`, `DeviceManagementApps.Read.All`, `EntitlementManagement.Read.All`, `NetworkAccess.Read.All`, `OnPremDirectorySynchronization.Read.All`, `OrgSettings-AppsAndServices.Read.All`, `OrgSettings-Forms.Read.All`, `RoleManagementAlert.Read.Directory`), preview roles, and `ReportSettings.ReadWrite.All` are not auto-granted.
 6. **Retained runtime target and paired rollback**:
-   - `AUTOMATION_RUNTIME_ENVIRONMENT_NAME` (Bicep parameter `automationRuntimeEnvironmentName`, default `PowerShell-76-Maester`) allows deploying a distinct runtime (e.g., `PowerShell-76-Maester-300`) while retaining the 2.2.0 runtime intact for paired rollback (`Maester 2.2.0` SHA-256 `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c` + `Pester 6.2.0` + 2.2.0 runbook).
+   - `AUTOMATION_RUNTIME_ENVIRONMENT_NAME` (Bicep parameter `automationRuntimeEnvironmentName`, default `PowerShell-76-Maester-300`) deploys a distinct Maester 3.0.0 runtime while retaining any existing `PowerShell-76-Maester` 2.2.0 runtime intact for paired rollback (`Maester 2.2.0` SHA-256 `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c` + `Pester 6.2.0` + actual 2.2.0 runbook).
 
 ## Offline real-package qualification harness
 

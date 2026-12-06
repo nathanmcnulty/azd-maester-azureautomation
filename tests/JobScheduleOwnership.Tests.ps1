@@ -1,4 +1,4 @@
-BeforeAll {
+﻿BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
   $script:hookPath = Join-Path $PSScriptRoot '../scripts/Run-AzdPreProvision.ps1'
   $script:accountId = '/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test'
@@ -60,6 +60,9 @@ BeforeAll {
           if ($command -like '*Microsoft.Storage/storageAccounts/stmaestero7scshewul3pm?*') { return ($global:maesterOfflineScenario.Storage | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/schedules?*') { return ($global:maesterOfflineScenario.Schedules | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/runbooks?*') { return ($global:maesterOfflineScenario.Runbooks | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/variables?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/runtimeEnvironments/*/packages?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/runtimeEnvironments?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/jobSchedules?*') { return ($global:maesterOfflineScenario.ScheduleList | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*automationAccounts/aa-test?*') { return ($global:maesterOfflineScenario.Account | ConvertTo-Json -Depth 12 -Compress) }
           return ($global:maesterOfflineScenario.AccountList | ConvertTo-Json -Depth 12 -Compress)

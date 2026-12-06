@@ -116,7 +116,9 @@ function Assert-AutomationAssessmentReceipt {
     [switch]$ExpectStorage,
     [switch]$ExpectWebApp,
     [switch]$ExpectExchangeImport,
-    [switch]$ExpectTeamsImport
+    [switch]$ExpectTeamsImport,
+    [switch]$ExpectAzure,
+    [string[]]$ExpectedTestIds = @()
   )
   $ErrorActionPreference = 'Stop'
   try {
@@ -157,7 +159,7 @@ function Assert-AutomationAssessmentReceipt {
     }
 
     $a = $r.Assessment
-    Assert-EvidenceObject $a @('Outcome', 'CatalogVersion', 'ReportSchemaVersion', 'Counts', 'ReportSha256', 'JunitSha256')
+    Assert-EvidenceObject $a @('Outcome', 'CatalogVersion', 'ReportSchemaVersion', 'Counts', 'Workloads', 'SkipReasons', 'ReportSha256', 'JunitSha256')
     Assert-EvidenceStrings $a @('Outcome', 'CatalogVersion', 'ReportSchemaVersion', 'ReportSha256', 'JunitSha256')
     if ($a.Outcome -cne 'Completed' -or $a.CatalogVersion -cne '3.0.0' -or $a.ReportSchemaVersion -cne '2.1') {
       throw 'assessment'
@@ -175,11 +177,71 @@ function Assert-AutomationAssessmentReceipt {
       if ($a[$name] -cnotmatch '^[0-9a-f]{64}\z') { throw 'hash' }
     }
 
-    Assert-EvidenceObject $r.Publication @('Archive', 'Latest', 'WebApp', 'Mail')
-    Assert-EvidenceStrings $r.Publication @('Archive', 'Latest', 'WebApp', 'Mail')
+    if ($a.SkipReasons -isnot [Collections.IDictionary]) { throw 'skipReasons' }
+    foreach ($reasonKey in $a.SkipReasons.Keys) {
+      if ($reasonKey -isnot [string] -or [string]::IsNullOrWhiteSpace($reasonKey) -or (Get-EvidenceCount $a.SkipReasons[$reasonKey]) -le 0) {
+        throw 'skipReasons'
+      }
+    }
+
+    if ($a.Workloads -isnot [Collections.IDictionary] -or $a.Workloads.Count -eq 0) { throw 'workloads' }
+    $allCompletedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($wlName in $a.Workloads.Keys) {
+      if ($wlName -cnotin @('Entra', 'Exchange', 'Teams', 'Azure', 'Other')) { throw 'workloads' }
+      $wl = $a.Workloads[$wlName]
+      Assert-EvidenceObject $wl @('Enabled', 'Connected', 'CompletedCount', 'SkippedCount', 'CompletedIds', 'SkipReasons')
+      if ($wl.Enabled -isnot [bool] -or $wl.Connected -isnot [bool]) { throw 'workloads' }
+      $wlCompleted = Get-EvidenceCount $wl.CompletedCount
+      $null = Get-EvidenceCount $wl.SkippedCount
+      if ($wl.CompletedIds -isnot [array]) { throw 'workloads' }
+      foreach ($cid in $wl.CompletedIds) {
+        if ($cid -isnot [string] -or [string]::IsNullOrWhiteSpace($cid)) { throw 'workloads' }
+        $null = $allCompletedIds.Add($cid)
+      }
+      if ($wlCompleted -gt 0 -and $wl.CompletedIds.Count -eq 0) { throw 'workloads' }
+      if ($wl.SkipReasons -isnot [Collections.IDictionary]) { throw 'workloads' }
+      foreach ($rk in $wl.SkipReasons.Keys) {
+        if ($rk -isnot [string] -or [string]::IsNullOrWhiteSpace($rk) -or (Get-EvidenceCount $wl.SkipReasons[$rk]) -le 0) { throw 'workloads' }
+      }
+    }
+
+    $requestedList = @($ExpectedTestIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($requestedList.Count -gt 0) {
+      foreach ($reqId in $requestedList) {
+        if (-not $allCompletedIds.Contains($reqId)) { throw 'requestedTestNotCompleted' }
+      }
+    }
+    else {
+      if (-not $a.Workloads.Contains('Entra') -or -not $a.Workloads['Entra'].Enabled -or
+          -not $a.Workloads['Entra'].Connected -or (Get-EvidenceCount $a.Workloads['Entra'].CompletedCount) -le 0) {
+        throw 'coreWorkloadNotCovered'
+      }
+    }
+    if ($ExpectExchangeImport) {
+      if (-not $a.Workloads.Contains('Exchange') -or -not $a.Workloads['Exchange'].Enabled -or
+          -not $a.Workloads['Exchange'].Connected -or (Get-EvidenceCount $a.Workloads['Exchange'].CompletedCount) -le 0) {
+        throw 'exchangeWorkloadNotCovered'
+      }
+    }
+    if ($ExpectTeamsImport) {
+      if (-not $a.Workloads.Contains('Teams') -or -not $a.Workloads['Teams'].Enabled -or
+          -not $a.Workloads['Teams'].Connected -or (Get-EvidenceCount $a.Workloads['Teams'].CompletedCount) -le 0) {
+        throw 'teamsWorkloadNotCovered'
+      }
+    }
+    if ($ExpectAzure) {
+      if (-not $a.Workloads.Contains('Azure') -or -not $a.Workloads['Azure'].Enabled -or
+          -not $a.Workloads['Azure'].Connected -or (Get-EvidenceCount $a.Workloads['Azure'].CompletedCount) -le 0) {
+        throw 'azureWorkloadNotCovered'
+      }
+    }
+
+    Assert-EvidenceObject $r.Publication @('Archive', 'ArchiveBlobName', 'Latest', 'WebApp', 'Mail')
+    Assert-EvidenceStrings $r.Publication @('Archive', 'ArchiveBlobName', 'Latest', 'WebApp', 'Mail')
     if ($r.Publication.Archive -cnotin @('Published', 'Warning', 'Disabled') -or
         $r.Publication.Latest -cnotin @('Published', 'Disabled') -or
-        ($ExpectStorage -and $r.Publication.Latest -cne 'Published') -or
+        ($ExpectStorage -and ($r.Publication.Archive -cne 'Published' -or $r.Publication.Latest -cne 'Published' -or
+            [string]::IsNullOrWhiteSpace($r.Publication.ArchiveBlobName) -or $r.Publication.ArchiveBlobName -cnotmatch '^[A-Za-z0-9._-]+\.html\.gz\z')) -or
         $r.Publication.WebApp -cnotin @('Published', 'Disabled') -or
         ($ExpectWebApp -and $r.Publication.WebApp -cne 'Published') -or
         $r.Publication.Mail -cne 'Disabled') {
@@ -204,7 +266,9 @@ function Read-AutomationJobEvidence {
     [switch]$ExpectStorage,
     [switch]$ExpectWebApp,
     [switch]$ExpectExchangeImport,
-    [switch]$ExpectTeamsImport
+    [switch]$ExpectTeamsImport,
+    [switch]$ExpectAzure,
+    [string[]]$ExpectedTestIds = @()
   )
   $ErrorActionPreference = 'Stop'
   try {
@@ -266,11 +330,12 @@ function Read-AutomationJobEvidence {
     if ($lines.Count -ne 1) { throw 'receipt framing' }
     $r = Assert-AutomationAssessmentReceipt -Json $lines[0].Substring($prefix.Length) -JobId $JobId -Packages $packages `
       -NotBefore $NotBefore -ExpectStorage:$ExpectStorage -ExpectWebApp:$ExpectWebApp `
-      -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
+      -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport `
+      -ExpectAzure:$ExpectAzure -ExpectedTestIds $ExpectedTestIds
     [ordered]@{
       Scope                    = 'NativeAssessmentHealthAndPublication'
       MailDeliveryVerified     = $false
-      WorkloadCoverageVerified = $false
+      WorkloadCoverageVerified = $true
       RunbookSha256            = $source
       Receipt                  = $r
     }

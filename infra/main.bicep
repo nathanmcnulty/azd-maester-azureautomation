@@ -12,9 +12,9 @@ param location string = resourceGroup().location
 @description('Environment name from azd')
 param environmentName string = 'dev'
 
-@description('Explicit runtime target. Use a distinct reviewed name to retain an existing runtime and its packages for rollback.')
+@description('Explicit runtime target. Defaults to PowerShell-76-Maester-300 so any existing 2.2.0 PowerShell-76-Maester runtime and its packages stay intact for rollback.')
 @minLength(1)
-param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester'
+param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester-300'
 
 @description('Optional user-assigned managed identity resource id')
 param userAssignedIdentityResourceId string = ''

@@ -1,5 +1,6 @@
 ﻿BeforeAll {
   $script:repoRoot = Split-Path -Parent $PSScriptRoot
+  Import-Module (Join-Path $script:repoRoot 'scripts/Maester-GraphConsent.psm1') -Force
   function Import-UpgradeFixture {
     param([switch]$Wrapper)
     $root = Join-Path $TestDrive ([guid]::NewGuid().ToString())
@@ -11,13 +12,23 @@
     $localContent = "# locally maintained runbook`nWrite-Output 'local'`n"
     [IO.File]::WriteAllText((Join-Path $scripts 'Invoke-MaesterAutomationRunbook.ps1'), $localContent)
     Set-Content (Join-Path $scripts 'vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1') @'
-param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend)
+param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend, $AppRoleValues, $ExpectedExistingRoleValues, [switch]$StrictDelta, [switch]$PassThru)
 $global:upgradeFixture.GraphGrantCalls++
+$global:upgradeFixture.GrantedAppRoleValues = @($AppRoleValues)
+if ($PassThru) {
+  return [pscustomobject]@{
+    ResourceServicePrincipalId = '55555555-5555-4555-8555-555555555555'
+    CreatedAssignments         = @($AppRoleValues | ForEach-Object { [pscustomobject]@{ id = "created-$_"; roleValue = $_ } })
+    CreatedAssignmentIds       = @($AppRoleValues | ForEach-Object { "created-$_" })
+    PreExistingAssignmentIds   = @('preexisting-id-1')
+  }
+}
 '@
     if ($Wrapper) {
       Set-Content (Join-Path $scripts 'Setup-PostDeploy.ps1') @'
-param($SubscriptionId, $EnvironmentName, $ResourceGroupName, $PermissionProfile, $TenantId, $SecurityGroupObjectId, $SecurityGroupDisplayName)
+param($SubscriptionId, $EnvironmentName, $ResourceGroupName, $PermissionProfile, $TenantId, $SecurityGroupObjectId, $SecurityGroupDisplayName, [switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
 $global:upgradeFixture.SetupCalls++
+if ($PlanOnly) { return [pscustomobject]@{ planHash = 'stub-plan-hash' } }
 '@
     }
     Set-Content (Join-Path $scripts 'Invoke-RunbookValidation.ps1') @'
@@ -214,11 +225,48 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
     Should -Invoke Test-DirectoryRoleAssignment -Times 0 -Exactly
     Should -Invoke Test-AzureReaderRoleAssignment -Times 0 -Exactly
   }
+  function Set-UpgradeGraphInventoryMock {
+    param([string[]]$AssignedRoles = @(), [string[]]$ExtraRoles = @(), [switch]$ReturnSignedInUser)
+    $allRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended) + @($ExtraRoles) | Select-Object -Unique
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allRoles | ForEach-Object {
+      [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') }
+    })
+    $assignedSet = if ($AssignedRoles.Count -gt 0) { $AssignedRoles } else { $allRoles }
+    $assignmentObjects = @($assignedSet | ForEach-Object {
+      [pscustomobject]@{ id = "pre-$_"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$_" }
+    })
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.GraphMockAssignments = [pscustomobject]@{ value = $assignmentObjects }
+    $global:upgradeFixture.GraphMockReturnUser = [bool]$ReturnSignedInUser
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') {
+        if ($global:upgradeFixture.GraphMockReturnUser) {
+          return [pscustomobject]@{ id = '66666666-6666-4666-8666-666666666666'; userPrincipalName = 'admin@contoso.com' }
+        }
+        return $null
+      }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Uri -like '*/appRoleAssignments*') { return $global:upgradeFixture.GraphMockAssignments }
+      return $null
+    }
+  }
   function Invoke-UpgradeSetup {
-    & (Join-Path $global:upgradeFixture.Scripts 'Setup-PostDeploy.ps1') -SubscriptionId $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID -EnvironmentName test -ResourceGroupName rg-test -TenantId tenant-test
+    param([switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
+    $p = @{ SubscriptionId = $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID; EnvironmentName = 'test'; ResourceGroupName = 'rg-test'; TenantId = '44444444-4444-4444-8444-444444444444' }
+    if ($PlanOnly) { $p['PlanOnly'] = $true }
+    if ($ApprovedGraphPlanHash) { $p['ApprovedGraphPlanHash'] = $ApprovedGraphPlanHash }
+    & (Join-Path $global:upgradeFixture.Scripts 'Setup-PostDeploy.ps1') @p
   }
   function Invoke-UpgradeWrapper {
-    & (Join-Path $global:upgradeFixture.Scripts 'Run-AzdPostProvision.ps1') -SubscriptionId $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID -EnvironmentName test -ResourceGroupName rg-test -TenantId tenant-test
+    param([switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
+    $p = @{ SubscriptionId = $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID; EnvironmentName = 'test'; ResourceGroupName = 'rg-test'; TenantId = '44444444-4444-4444-8444-444444444444' }
+    if ($PlanOnly) { $p['PlanOnly'] = $true }
+    if ($ApprovedGraphPlanHash) { $p['ApprovedGraphPlanHash'] = $ApprovedGraphPlanHash }
+    & (Join-Path $global:upgradeFixture.Scripts 'Run-AzdPostProvision.ps1') @p
   }
 }
 
@@ -232,7 +280,7 @@ Describe 'Existing upgrade postdeployment preservation' {
     }
     Import-UpgradeFixture
     Mock Import-Module { }
-    Mock Get-AzCliSubscriptionContext { [pscustomobject]@{ tenantId = 'tenant-test' } }
+    Mock Get-AzCliSubscriptionContext { [pscustomobject]@{ tenantId = '44444444-4444-4444-8444-444444444444' } }
     Mock az {
       $global:upgradeFixture.Calls.Add("az $($args -join ' ')")
       if ($args[0] -ne 'account' -or $args[1] -ne 'get-access-token') { throw "Unexpected Azure CLI call: $args" }
@@ -926,7 +974,7 @@ Describe 'Existing upgrade postdeployment preservation' {
     Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
+    Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# older published content'
     Invoke-UpgradeSetup
     Invoke-UpgradeSetup
@@ -945,7 +993,7 @@ Describe 'Existing upgrade postdeployment preservation' {
   It 'checks complete live schedule runbook and association inventories before the first publication write' {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
+    Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# old'
     Invoke-UpgradeSetup
     $firstWrite = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^(PUT|POST) |^azd env set' })
@@ -958,7 +1006,7 @@ Describe 'Existing upgrade postdeployment preservation' {
   It 'leaves the live association and receipts unchanged when authorized local publication fails' {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
+    Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# old'
     $global:upgradeFixture.FailPublication = $true
     { Invoke-UpgradeSetup } | Should -Throw '*simulated local publication failure*'
@@ -1078,7 +1126,7 @@ Describe 'Existing upgrade postdeployment preservation' {
   }
 
   It 'retains the first deployment branch that publishes before creating its association' {
-    Mock Invoke-GraphRestRequest { $null }
+    Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
@@ -1213,5 +1261,75 @@ Describe 'Existing upgrade postdeployment preservation' {
     $global:upgradeFixture.SetupCalls | Should -Be 0
     $global:upgradeFixture.ValidationCalls | Should -Be 0
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+  }
+
+  It 'enforces strict zero-write PlanOnly through Run-AzdPostProvision in preservation mode even with a different target runtime' {
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'true'
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All')
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.planHash | Should -Match '^[0-9a-f]{64}$'
+    $plan.missing.Count | Should -Be 18
+    $global:upgradeFixture.RuntimePatchAttempts | Should -Be 0
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    $global:upgradeFixture.ValidationCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    Test-Path -LiteralPath (Join-Path $global:upgradeFixture.Root 'outputs/test-setup-summary.md') | Should -BeFalse
+  }
+
+  It 'enforces strict zero-write PlanOnly through Run-AzdPostProvision in fresh mode and blocks unapproved Graph expansion before Storage RBAC' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All') -ReturnSignedInUser
+
+    # 1. PlanOnly through the actual wrapper: zero writes
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.planHash | Should -Match '^[0-9a-f]{64}$'
+    $plan.existing | Should -Be @('Directory.Read.All')
+    $plan.missing.Count | Should -Be 18
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    $global:upgradeFixture.ValidationCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+
+    # 2. Without ApprovedGraphPlanHash: fails BEFORE Storage Blob Data Reader PUT or azd env set
+    $global:upgradeFixture.Calls.Clear()
+    { Invoke-UpgradeWrapper } | Should -Throw '*requires approval of plan hash*'
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+
+    # 3. With ApprovedGraphPlanHash: applies ONLY the approved missing delta and records created vs pre-existing IDs
+    $global:upgradeFixture.Calls.Clear()
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/providers/Microsoft.Authorization/roleAssignments') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/providers/Microsoft.Authorization/roleAssignments/*') { return [pscustomobject]@{ id = $path } }
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 1
+    $global:upgradeFixture.GrantedAppRoleValues.Count | Should -Be 18
+    $global:upgradeFixture.GrantedAppRoleValues | Should -Not -Contain 'Directory.Read.All'
+    $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'created-'
+    $global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'pre-Directory\.Read\.All'
   }
 }

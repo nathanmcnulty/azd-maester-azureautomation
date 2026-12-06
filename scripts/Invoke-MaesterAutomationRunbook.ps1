@@ -114,68 +114,361 @@ function Assert-MaesterNativeAssessmentResult {
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RawOutput,
     [Parameter(Mandatory)][string]$OutputHtmlPath,
     [Parameter(Mandatory)][string]$OutputJsonPath,
-    [Parameter(Mandatory)][string]$OutputJunitPath
+    [Parameter(Mandatory)][string]$OutputJunitPath,
+    [string[]]$RequestedTestIds = @(),
+    [string[]]$EnabledWorkloads = @('Entra'),
+    [hashtable]$WorkloadConnections = @{ Entra = $true }
   )
+
+  $ordinal = [StringComparer]::Ordinal
+  $objectType = [System.Management.Automation.PSCustomObject]
+  $validStatuses = [Collections.Generic.HashSet[string]]::new(
+    [string[]]@('Passed', 'Failed', 'Error', 'Skipped', 'NotRun', 'Investigate'),
+    $ordinal
+  )
+  $executedStatuses = [Collections.Generic.HashSet[string]]::new(
+    [string[]]@('Passed', 'Failed', 'Investigate'),
+    $ordinal
+  )
+  $validFormats = [Collections.Generic.HashSet[string]]::new([string[]]@('Native', 'Pester'), $ordinal)
+
+  function ConvertFrom-StrictMaesterReport {
+    param($Report, [string]$Source)
+    if ($null -eq $Report -or $Report.GetType() -ne $objectType) {
+      throw "Maester $Source report root must be a PSCustomObject."
+    }
+    if ($Report.CatalogVersion -isnot [string] -or -not $ordinal.Equals($Report.CatalogVersion, '3.0.0') -or
+        $Report.SchemaVersion -isnot [string] -or -not $ordinal.Equals($Report.SchemaVersion, '2.1')) {
+      throw "Expected one Maester 3.0.0 $Source result with report schema 2.1."
+    }
+    $selProp = $Report.PSObject.Properties['Selection']
+    if ($selProp -and $null -ne $selProp.Value) {
+      if ($selProp.Value.GetType() -ne $objectType) {
+        throw "Maester $Source Selection must be a PSCustomObject."
+      }
+      $dryRunProp = $selProp.Value.PSObject.Properties['DryRun']
+      if ($dryRunProp -and ($dryRunProp.Value -isnot [bool] -or $dryRunProp.Value)) {
+        throw "Maester $Source Selection.DryRun must be false."
+      }
+    }
+
+    $tests = $Report.Tests
+    if ($tests -isnot [array] -or $tests.Rank -ne 1 -or $tests.Length -eq 0) {
+      throw "Maester $Source returned an empty or invalid test inventory."
+    }
+
+    $counts = [ordered]@{
+      TotalCount       = [int]$tests.Length
+      PassedCount      = 0
+      FailedCount      = 0
+      ErrorCount       = 0
+      SkippedCount     = 0
+      NotRunCount      = 0
+      InvestigateCount = 0
+    }
+    $rowsById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    for ($i = $tests.GetLowerBound(0); $i -le $tests.GetUpperBound(0); $i++) {
+      $row = $tests.GetValue($i)
+      if ($null -eq $row -or $row.GetType() -ne $objectType) {
+        throw "Maester $Source returned an invalid test row."
+      }
+      if ($row.Id -isnot [string] -or [string]::IsNullOrWhiteSpace($row.Id) -or
+          $row.Result -isnot [string] -or -not $validStatuses.Contains($row.Result) -or
+          -not $row.PSObject.Properties['ReasonCode'] -or
+          ($null -ne $row.ReasonCode -and $row.ReasonCode -isnot [string]) -or
+          -not $rowsById.TryAdd($row.Id, $row)) {
+        throw "Maester $Source returned an invalid or duplicate test row."
+      }
+      $fmtProp = $row.PSObject.Properties['Format']
+      if ($fmtProp -and $null -ne $fmtProp.Value -and ($fmtProp.Value -isnot [string] -or -not $validFormats.Contains($fmtProp.Value))) {
+        throw "Maester $Source returned an invalid test row Format."
+      }
+      $counts["$($row.Result)Count"] = [int]$counts["$($row.Result)Count"] + 1
+    }
+
+    foreach ($countName in $counts.Keys) {
+      $prop = $Report.PSObject.Properties[$countName]
+      $val = if ($null -ne $prop) { $prop.Value } else { $null }
+      if (($val -isnot [int] -and $val -isnot [long]) -or $val -ne $counts[$countName]) {
+        throw "Maester $Source $countName must be an integer matching the decoded rows (expected $($counts[$countName]))."
+      }
+    }
+
+    [pscustomobject]@{
+      Counts = $counts
+      Rows   = $rowsById
+    }
+  }
+
+  function Assert-StrictReportMatch {
+    param($Expected, $Actual, [string]$Source)
+    if ($Actual.Rows.Count -ne $Expected.Rows.Count) {
+      throw "Maester $Source rows disagree with the returned result."
+    }
+    foreach ($row in $Actual.Rows.Values) {
+      $ref = $null
+      if (-not $Expected.Rows.TryGetValue($row.Id, [ref]$ref) -or
+          -not $ordinal.Equals($row.Id, $ref.Id) -or
+          -not $ordinal.Equals($row.Result, $ref.Result) -or
+          (($null -eq $row.ReasonCode) -xor ($null -eq $ref.ReasonCode)) -or
+          ($null -ne $row.ReasonCode -and -not $ordinal.Equals($row.ReasonCode, $ref.ReasonCode))) {
+        throw "Maester $Source rows disagree with the returned result for '$($row.Id)'."
+      }
+    }
+  }
+
+  function Resolve-RowWorkload {
+    param($Row)
+    $block = if ($Row.PSObject.Properties['Block'] -and $Row.Block -is [string]) { $Row.Block } else { '' }
+    $tags = if ($Row.PSObject.Properties['Tag'] -and $null -ne $Row.Tag) { @($Row.Tag | ForEach-Object { [string]$_ }) } else { @() }
+    $joined = ($block + ' ' + ($tags -join ' ')).Trim()
+    if ($joined -match '(?i)\b(Exchange|EXO|ExchangeOnline|Defender|Compliance|IPPS)\b') { return 'Exchange' }
+    if ($joined -match '(?i)\b(Teams|MicrosoftTeams)\b') { return 'Teams' }
+    if ($joined -match '(?i)\b(Azure|CIS\.Azure)\b') { return 'Azure' }
+    return 'Entra'
+  }
 
   $invocationErrors = @($RawOutput | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
   $results = @($RawOutput | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
   if ($invocationErrors.Count -gt 0) {
     throw "Maester emitted $($invocationErrors.Count) invocation errors."
   }
-  if ($results.Count -ne 1 -or
-      [string]$results[0].CatalogVersion -cne '3.0.0' -or
-      [string]$results[0].SchemaVersion -cne '2.1') {
+  if ($results.Count -ne 1) {
     throw 'Expected one Maester 3.0.0 result with report schema 2.1.'
   }
 
   foreach ($artifactPath in @($OutputHtmlPath, $OutputJsonPath, $OutputJunitPath)) {
-    if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf) -or (Get-Item -LiteralPath $artifactPath).Length -le 0) {
+    if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
+      throw "Maester did not generate a nonempty artifact at '$artifactPath'."
+    }
+    $item = Get-Item -LiteralPath $artifactPath
+    if ($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Length -le 0) {
       throw "Maester did not generate a nonempty artifact at '$artifactPath'."
     }
   }
 
   $result = $results[0]
-  $json = Get-Content -LiteralPath $OutputJsonPath -Raw | ConvertFrom-Json -ErrorAction Stop
-  if ([string]$json.SchemaVersion -cne [string]$result.SchemaVersion -or
-      [string]$json.CatalogVersion -cne [string]$result.CatalogVersion) {
-    throw 'Maester JSON schema or catalog version differs from the returned result.'
-  }
+  $parsedResult = ConvertFrom-StrictMaesterReport -Report $result -Source 'pass-through'
 
-  $validStatuses = @('Passed', 'Failed', 'Error', 'Skipped', 'NotRun', 'Investigate')
-  foreach ($report in @($result, $json)) {
-    $rows = @($report.Tests | Where-Object { $null -ne $_ })
-    if ($rows.Count -eq 0 -or $rows.Count -ne $report.TotalCount) {
-      throw 'Maester returned an empty or incomplete test inventory.'
-    }
-    if (@($rows | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.Id) -or ([string]$_.Result -cnotin $validStatuses) }).Count -gt 0) {
-      throw 'Maester returned an invalid test row.'
-    }
-    foreach ($status in $validStatuses) {
-      $countProp = "${status}Count"
-      if ($null -eq $report.$countProp -or $report.$countProp -ne @($rows | Where-Object { [string]$_.Result -ceq $status }).Count) {
-        throw "Maester $status count disagrees with test rows."
-      }
-    }
-  }
+  $jsonObject = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $OutputJsonPath -Raw) -NoEnumerate -ErrorAction Stop
+  $parsedJson = ConvertFrom-StrictMaesterReport -Report $jsonObject -Source 'JSON'
+  Assert-StrictReportMatch -Expected $parsedResult -Actual $parsedJson -Source 'JSON'
 
-  $resultRows = @($result.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" })
-  $jsonRows = @($json.Tests | ForEach-Object { "$($_.Id)|$($_.Result)" })
-  if (Compare-Object -ReferenceObject $resultRows -DifferenceObject $jsonRows -CaseSensitive) {
-    throw 'Maester JSON rows disagree with the returned result.'
-  }
-
-  $pesterMissingRows = @($result.Tests | Where-Object { [string]$_.ReasonCode -ceq 'PesterNotAvailable' })
+  $pesterMissingRows = @($parsedResult.Rows.Values | Where-Object { $null -ne $_.ReasonCode -and $ordinal.Equals($_.ReasonCode, 'PesterNotAvailable') })
   if ($pesterMissingRows.Count -gt 0) {
     throw "Maester recorded $($pesterMissingRows.Count) PesterNotAvailable errors (Pester is not installed in the native 3.0.0 runtime)."
   }
-  if ($result.ErrorCount -gt 0) {
-    throw "Maester recorded $($result.ErrorCount) test execution errors."
+  if ([int]$parsedResult.Counts.ErrorCount -gt 0) {
+    throw "Maester recorded $($parsedResult.Counts.ErrorCount) test execution errors."
   }
-  if (($result.PassedCount + $result.FailedCount + $result.InvestigateCount) -eq 0) {
+  $completedTotal = [int]$parsedResult.Counts.PassedCount + [int]$parsedResult.Counts.FailedCount + [int]$parsedResult.Counts.InvestigateCount
+  if ($completedTotal -eq 0) {
     throw 'Maester completed no assessment tests.'
   }
   if (Get-Module -Name Pester) {
     throw 'Pester loaded during native Maester 3.0.0 execution.'
+  }
+
+  # Bind the HTML artifact to the validated run: require a single embedded report-data element
+  # whose Base64 UTF-8 JSON payload strictly matches the validated report rows and counts.
+  $htmlText = Get-Content -LiteralPath $OutputHtmlPath -Raw -Encoding utf8
+  $reportDataMatches = [regex]::Matches($htmlText, '<script\b[^>]*\bid\s*=\s*["'']report-data["''][^>]*>(?<data>[^<]+)</script>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if ($reportDataMatches.Count -ne 1) {
+    throw 'Maester HTML report is missing a unique embedded report-data payload.'
+  }
+  $encodedReportData = $reportDataMatches[0].Groups['data'].Value.Trim()
+  try {
+    $decodedHtmlJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedReportData))
+    $htmlReportObject = ConvertFrom-Json -InputObject $decodedHtmlJson -NoEnumerate -ErrorAction Stop
+  }
+  catch {
+    throw "Maester HTML report embedded report-data payload could not be decoded: $($_.Exception.Message)"
+  }
+  $parsedHtml = ConvertFrom-StrictMaesterReport -Report $htmlReportObject -Source 'HTML'
+  Assert-StrictReportMatch -Expected $parsedResult -Actual $parsedHtml -Source 'HTML'
+
+  # When running with the real pinned Maester 3.0.0 module, also verify exact template rendering
+  # and JUnit XML writer agreement (Container #69 pattern).
+  $maesterMod = Get-Module -Name Maester | Where-Object { $_.Version -eq [version]'3.0.0' } | Select-Object -First 1
+  if ($maesterMod) {
+    $templatePath = Join-Path $maesterMod.ModuleBase 'assets/ReportTemplate.html'
+    if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $templatePath -Algorithm SHA256).Hash -cne '7ADAC152B617DEDE727DD268D45A887F13AAA21E410911FEBE2F09C109B05F22') {
+      throw 'Maester 3.0.0 ReportTemplate.html failed integrity verification.'
+    }
+    if (Get-Command -Name 'Maester\Get-MtHtmlReport' -ErrorAction SilentlyContinue) {
+      $expectedHtml = Maester\Get-MtHtmlReport -MaesterResults $result -RedactUserIdentity None
+      $expectedHtmlHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedHtml + [Environment]::NewLine)))
+      $actualHtmlHash = (Get-FileHash -LiteralPath $OutputHtmlPath -Algorithm SHA256).Hash
+      if ($actualHtmlHash -cne $expectedHtmlHash) {
+        throw 'Maester HTML report bytes disagree with the validated run.'
+      }
+    }
+  }
+
+  # Safely parse and bind the JUnit XML artifact (prohibiting DTD/external entity resolution).
+  $xmlSettings = [Xml.XmlReaderSettings]::new()
+  $xmlSettings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $xmlSettings.XmlResolver = $null
+  $junitDoc = [Xml.XmlDocument]::new()
+  $junitDoc.XmlResolver = $null
+  $xmlReader = [Xml.XmlReader]::Create($OutputJunitPath, $xmlSettings)
+  try {
+    $junitDoc.Load($xmlReader)
+  }
+  finally {
+    $xmlReader.Dispose()
+  }
+
+  $testCases = @($junitDoc.SelectNodes('//testcase'))
+  if ($testCases.Count -ne [int]$parsedResult.Counts.TotalCount) {
+    throw "Maester JUnit XML testcase count ($($testCases.Count)) disagrees with validated TotalCount ($($parsedResult.Counts.TotalCount))."
+  }
+  $junitErrorNodes = @($junitDoc.SelectNodes('//testcase/error'))
+  if ($junitErrorNodes.Count -gt 0) {
+    throw "Maester JUnit XML recorded $($junitErrorNodes.Count) error elements."
+  }
+  foreach ($suiteNode in @($junitDoc.SelectNodes('//testsuite'))) {
+    $errAttr = $suiteNode.GetAttribute('errors')
+    if (-not [string]::IsNullOrWhiteSpace($errAttr)) {
+      $errVal = 0
+      if (-not [int]::TryParse($errAttr, [ref]$errVal) -or $errVal -ne 0) {
+        throw "Maester JUnit XML testsuite errors attribute must be 0 (got '$errAttr')."
+      }
+    }
+  }
+
+  $junitFailures = 0
+  $junitSkipped = 0
+  $junitPassed = 0
+  $junitCaseByKey = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+  $junitCaseList = [Collections.Generic.List[object]]::new()
+  foreach ($tc in $testCases) {
+    $tcName = [string]$tc.GetAttribute('name')
+    $tcClass = [string]$tc.GetAttribute('classname')
+    $hasFailure = @($tc.SelectNodes('failure')).Count -gt 0
+    $hasSkipped = @($tc.SelectNodes('skipped')).Count -gt 0
+    $tcOutcome = if ($hasFailure) { $junitFailures++; 'Failed' } elseif ($hasSkipped) { $junitSkipped++; 'Skipped' } else { $junitPassed++; 'Passed' }
+    $junitCaseList.Add([pscustomobject]@{ Name = $tcName; ClassName = $tcClass; Outcome = $tcOutcome })
+    if (-not [string]::IsNullOrEmpty($tcName)) {
+      $junitCaseByKey["$tcClass|$tcName"] = $tcOutcome
+    }
+  }
+
+  $c = $parsedResult.Counts
+  if ($junitFailures -lt [int]$c.FailedCount -or $junitFailures -gt ([int]$c.FailedCount + [int]$c.InvestigateCount) -or
+      $junitSkipped -lt ([int]$c.SkippedCount + [int]$c.NotRunCount) -or $junitSkipped -gt ([int]$c.SkippedCount + [int]$c.NotRunCount + [int]$c.InvestigateCount) -or
+      $junitPassed -lt [int]$c.PassedCount -or $junitPassed -gt ([int]$c.PassedCount + [int]$c.InvestigateCount)) {
+    throw 'Maester JUnit XML outcome counts disagree with the validated run.'
+  }
+
+  foreach ($row in $parsedResult.Rows.Values) {
+    $rowBlock = if ($row.PSObject.Properties['Block'] -and $row.Block -is [string]) { $row.Block } else { '' }
+    $rowName = if ($row.PSObject.Properties['Name'] -and $row.Name -is [string]) { $row.Name } else { '' }
+    $matchedOutcome = $null
+    if ($rowBlock -and $rowName -and $junitCaseByKey.ContainsKey("$rowBlock|$rowBlock.$rowName")) {
+      $matchedOutcome = $junitCaseByKey["$rowBlock|$rowBlock.$rowName"]
+    }
+    elseif ($junitCaseByKey.ContainsKey("$rowBlock|$($row.Id)")) {
+      $matchedOutcome = $junitCaseByKey["$rowBlock|$($row.Id)"]
+    }
+    else {
+      $fallbackMatch = @($junitCaseList | Where-Object {
+        $_.Name -ceq $row.Id -or $_.Name -like "*$($row.Id)*"
+      }) | Select-Object -First 1
+      if ($fallbackMatch) { $matchedOutcome = $fallbackMatch.Outcome }
+    }
+    if ($null -eq $matchedOutcome) {
+      throw "Maester JUnit XML is missing a matching testcase for '$($row.Id)'."
+    }
+    $outcomeOk = switch ($row.Result) {
+      'Passed'      { $matchedOutcome -ceq 'Passed' }
+      'Failed'      { $matchedOutcome -ceq 'Failed' }
+      'Skipped'     { $matchedOutcome -ceq 'Skipped' }
+      'NotRun'      { $matchedOutcome -ceq 'Skipped' }
+      'Investigate' { $matchedOutcome -cin @('Passed', 'Failed', 'Skipped') }
+      default       { $false }
+    }
+    if (-not $outcomeOk) {
+      throw "Maester JUnit XML outcome '$matchedOutcome' disagrees with validated result '$($row.Result)' for '$($row.Id)'."
+    }
+  }
+
+  # Requested-ID and per-workload coverage + skip reason accounting.
+  $skipReasons = [ordered]@{}
+  $workloads = [ordered]@{}
+  $trackedWorkloads = @(@('Entra') + @($EnabledWorkloads | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -Unique)
+  foreach ($wl in $trackedWorkloads) {
+    $isConn = if ($WorkloadConnections.ContainsKey($wl)) { [bool]$WorkloadConnections[$wl] } else { $wl -eq 'Entra' }
+    $workloads[$wl] = [ordered]@{
+      Enabled        = $true
+      Connected      = $isConn
+      CompletedCount = 0
+      SkippedCount   = 0
+      CompletedIds   = [Collections.Generic.List[string]]::new()
+      SkipReasons    = [ordered]@{}
+    }
+  }
+
+  foreach ($row in $parsedResult.Rows.Values) {
+    $wl = Resolve-RowWorkload -Row $row
+    if (-not $workloads.Contains($wl)) {
+      $workloads[$wl] = [ordered]@{
+        Enabled        = $false
+        Connected      = $false
+        CompletedCount = 0
+        SkippedCount   = 0
+        CompletedIds   = [Collections.Generic.List[string]]::new()
+        SkipReasons    = [ordered]@{}
+      }
+    }
+    if ($executedStatuses.Contains($row.Result)) {
+      $workloads[$wl].CompletedCount = [int]$workloads[$wl].CompletedCount + 1
+      $workloads[$wl].CompletedIds.Add([string]$row.Id)
+    }
+    elseif ($row.Result -ceq 'Skipped' -or $row.Result -ceq 'NotRun') {
+      $workloads[$wl].SkippedCount = [int]$workloads[$wl].SkippedCount + 1
+      $reasonKey = if ([string]::IsNullOrWhiteSpace([string]$row.ReasonCode)) { $row.Result } else { [string]$row.ReasonCode }
+      if (-not $skipReasons.Contains($reasonKey)) { $skipReasons[$reasonKey] = 0 }
+      $skipReasons[$reasonKey] = [int]$skipReasons[$reasonKey] + 1
+      if (-not $workloads[$wl].SkipReasons.Contains($reasonKey)) { $workloads[$wl].SkipReasons[$reasonKey] = 0 }
+      $workloads[$wl].SkipReasons[$reasonKey] = [int]$workloads[$wl].SkipReasons[$reasonKey] + 1
+    }
+  }
+
+  $requestedList = @($RequestedTestIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ($requestedList.Count -gt 0) {
+    foreach ($reqId in $requestedList) {
+      $reqRow = $null
+      if (-not $parsedResult.Rows.TryGetValue($reqId, [ref]$reqRow) -or -not $executedStatuses.Contains($reqRow.Result)) {
+        throw "Maester did not complete requested test '$reqId'."
+      }
+    }
+  }
+  else {
+    foreach ($wl in $trackedWorkloads) {
+      if (-not $workloads[$wl].Connected) {
+        throw "Enabled workload '$wl' did not establish a connection."
+      }
+      if ([int]$workloads[$wl].CompletedCount -le 0) {
+        throw "Enabled workload '$wl' completed zero assessment rows."
+      }
+    }
+  }
+
+  $serializedWorkloads = [ordered]@{}
+  foreach ($wl in $workloads.Keys) {
+    if ($workloads[$wl].Enabled -or $workloads[$wl].CompletedCount -gt 0 -or $workloads[$wl].SkippedCount -gt 0) {
+      $idsSorted = @($workloads[$wl].CompletedIds | Sort-Object -Unique | Select-Object -First 20)
+      $serializedWorkloads[$wl] = [ordered]@{
+        Enabled        = [bool]$workloads[$wl].Enabled
+        Connected      = [bool]$workloads[$wl].Connected
+        CompletedCount = [int]$workloads[$wl].CompletedCount
+        SkippedCount   = [int]$workloads[$wl].SkippedCount
+        CompletedIds   = $idsSorted
+        SkipReasons    = $workloads[$wl].SkipReasons
+      }
+    }
   }
 
   $reportSha256 = (Get-FileHash -LiteralPath $OutputHtmlPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -184,15 +477,9 @@ function Assert-MaesterNativeAssessmentResult {
   [pscustomobject]@{
     CatalogVersion      = [string]$result.CatalogVersion
     ReportSchemaVersion = [string]$result.SchemaVersion
-    Counts              = [ordered]@{
-      TotalCount       = [int]$result.TotalCount
-      PassedCount      = [int]$result.PassedCount
-      FailedCount      = [int]$result.FailedCount
-      ErrorCount       = [int]$result.ErrorCount
-      SkippedCount     = [int]$result.SkippedCount
-      NotRunCount      = [int]$result.NotRunCount
-      InvestigateCount = [int]$result.InvestigateCount
-    }
+    Counts              = $parsedResult.Counts
+    Workloads           = $serializedWorkloads
+    SkipReasons         = $skipReasons
     ReportSha256        = $reportSha256
     JunitSha256         = $junitSha256
   }
@@ -388,10 +675,11 @@ try {
   }
 
   $moera = $null
+  $exoConnected = $false
+  $teamsConnected = $false
   if ($includeExchange) {
     Write-Output 'IncludeExchange enabled. Attempting Exchange Online connection using managed identity.'
     Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
-    $importedPackageVersions['ExchangeOnlineManagement'] = $runtimePackages['ExchangeOnlineManagement'].Version
     try {
       try {
         $domains = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/domains'
@@ -438,6 +726,7 @@ try {
       }
 
       if ($exoConnected) {
+        $importedPackageVersions['ExchangeOnlineManagement'] = $runtimePackages['ExchangeOnlineManagement'].Version
         Write-Output 'Exchange Online connection established.'
 
         try {
@@ -465,7 +754,6 @@ try {
 
   if ($includeTeams) {
     Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
-    $importedPackageVersions['MicrosoftTeams'] = $runtimePackages['MicrosoftTeams'].Version
     Write-Output 'IncludeTeams enabled. Attempting Microsoft Teams connection using managed identity.'
 
     $teamsMaxAttempts = 3
@@ -483,6 +771,8 @@ try {
             throw
           }
         }
+        $teamsConnected = $true
+        $importedPackageVersions['MicrosoftTeams'] = $runtimePackages['MicrosoftTeams'].Version
         Write-Output 'Microsoft Teams connection established.'
         break
       }
@@ -593,11 +883,26 @@ try {
   }
   Write-Output 'Invoke-Maester execution completed.'
 
+  $enabledWorkloads = [Collections.Generic.List[string]]::new()
+  $enabledWorkloads.Add('Entra')
+  if ($includeExchange) { $enabledWorkloads.Add('Exchange') }
+  if ($includeTeams) { $enabledWorkloads.Add('Teams') }
+  if ($includeAzure) { $enabledWorkloads.Add('Azure') }
+  $workloadConnections = @{
+    Entra    = $true
+    Exchange = [bool]$exoConnected
+    Teams    = [bool]$teamsConnected
+    Azure    = [bool]$includeAzure
+  }
+
   $validatedAssessment = Assert-MaesterNativeAssessmentResult `
     -RawOutput $rawMaesterOutput `
     -OutputHtmlPath $outputHtmlPath `
     -OutputJsonPath $outputJsonPath `
-    -OutputJunitPath $outputJunitPath
+    -OutputJunitPath $outputJunitPath `
+    -RequestedTestIds @($TestId) `
+    -EnabledWorkloads $enabledWorkloads.ToArray() `
+    -WorkloadConnections $workloadConnections
 
   Write-Output "Maester run completed. Validated exact HTML report: $outputHtmlPath (SHA-256: $($validatedAssessment.ReportSha256))"
 
@@ -606,6 +911,7 @@ try {
   # ──────────────────────────────────────────────
 
   $archivePublication = 'Disabled'
+  $archiveBlobName = ''
   $latestPublication = 'Disabled'
   $webAppPublication = 'Disabled'
 
@@ -619,6 +925,7 @@ try {
       Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
       Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
       $archivePublication = 'Published'
+      $archiveBlobName = $datedArchiveBlob
       Write-Output "Uploaded archived report (gzip): $datedArchiveBlob"
     }
     catch {
@@ -666,14 +973,17 @@ try {
       CatalogVersion      = $validatedAssessment.CatalogVersion
       ReportSchemaVersion = $validatedAssessment.ReportSchemaVersion
       Counts              = $validatedAssessment.Counts
+      Workloads           = $validatedAssessment.Workloads
+      SkipReasons         = $validatedAssessment.SkipReasons
       ReportSha256        = $validatedAssessment.ReportSha256
       JunitSha256         = $validatedAssessment.JunitSha256
     }
     Publication    = [ordered]@{
-      Archive = $archivePublication
-      Latest  = $latestPublication
-      WebApp  = $webAppPublication
-      Mail    = 'Disabled'
+      Archive         = $archivePublication
+      ArchiveBlobName = $archiveBlobName
+      Latest          = $latestPublication
+      WebApp          = $webAppPublication
+      Mail            = 'Disabled'
     }
   }
   Write-Output ("MAESTER_ASSESSMENT_RECEIPT_V1:" + ($assessmentReceipt | ConvertTo-Json -Depth 10 -Compress))

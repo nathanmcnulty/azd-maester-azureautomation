@@ -44,13 +44,13 @@ An already-bound runbook skips PATCH. Any pre-existing `Edit` state still stops 
 
 ## Explicit runtime target and paired rollback
 
-To keep an existing runtime environment (for example `PowerShell-76-Maester` with Maester 2.2.0 and Pester 6.2.0) intact during a Maester 3.0.0 rollout, set an explicit runtime target in the selected `azd` environment before provisioning:
+Maester 3.0.0 defaults to `PowerShell-76-Maester-300` so an existing `PowerShell-76-Maester` 2.2.0 runtime (with Maester 2.2.0 and Pester 6.2.0) remains intact for rollback. You can also set an explicit runtime target in the selected `azd` environment before provisioning:
 
 ```powershell
 azd env set AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-300
 ```
 
-Process-only overrides are rejected. Rolling back from Maester 3.0.0 to effective 2.2.0 must restore the 2.2.0 runbook bytes and rebind the retained 2.2.0 runtime (`PowerShell-76-Maester`) as a **pair**, without revoking existing tenant grants or rewriting the weekly schedule/association.
+Replacing a different published runbook (such as 2.2.0) on an existing deployment requires explicitly setting `AUTOMATION_MIGRATE_MAESTER_300=true` after verifying no scheduled job or Automation variable configures `MailRecipient`. Process-only overrides are rejected. Rolling back from Maester 3.0.0 to effective 2.2.0 must restore the actual 2.2.0 runbook bytes and rebind the retained 2.2.0 runtime (`PowerShell-76-Maester`) as a **pair**, without revoking existing tenant grants or rewriting the weekly schedule/association.
 
 ## Explicit validation-job control
 

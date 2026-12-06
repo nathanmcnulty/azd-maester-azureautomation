@@ -44,7 +44,7 @@ attached.
 
 ## Hosted runtime baseline
 
-The template defaults to `PowerShell-76-Maester` (configurable via `AUTOMATION_RUNTIME_ENVIRONMENT_NAME` to retain an existing runtime during rollout) with PowerShell 7.6 on .NET 10 LTS
+The template defaults to `PowerShell-76-Maester-300` (configurable via `AUTOMATION_RUNTIME_ENVIRONMENT_NAME`, keeping any existing `PowerShell-76-Maester` 2.2.0 runtime intact for rollback) with PowerShell 7.6 on .NET 10 LTS
 and the eight exact package versions and hashes above. Package-import
 observations do not establish runbook execution on this runtime. Microsoft documents
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);

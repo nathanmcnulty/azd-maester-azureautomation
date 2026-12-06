@@ -6,6 +6,73 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
     . (Join-Path $script:repoRoot 'scripts/PreservationMetadata.ps1')
     $script:runbookContent = Get-Content -LiteralPath (Join-Path $script:repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
     $script:packages = Get-AutomationEvidencePackages -RunbookContent $script:runbookContent
+
+    function New-ValidAssessmentReceiptObject {
+      param(
+        [string]$JobId = '22222222-2222-4222-8222-222222222222',
+        [datetimeoffset]$Now = [datetimeoffset]::UtcNow,
+        [string]$Archive = 'Published',
+        [string]$ArchiveBlobName = 'maester-report-2026-12-06-120000.html.gz',
+        [string]$Latest = 'Published',
+        [hashtable]$ExtraWorkloads = @{},
+        [hashtable]$ExtraPackages = @{}
+      )
+      $pkgs = [ordered]@{}
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) {
+        $pkgs[$name] = $script:packages[$name]
+      }
+      foreach ($k in $ExtraPackages.Keys) { $pkgs[$k] = $ExtraPackages[$k] }
+      $workloads = [ordered]@{
+        Entra = [ordered]@{
+          Enabled        = $true
+          Connected      = $true
+          CompletedCount = 8
+          SkippedCount   = 2
+          CompletedIds   = @('MT.1068', 'MT.1069')
+          SkipReasons    = [ordered]@{ ServiceNotConnected = 2 }
+        }
+      }
+      foreach ($k in $ExtraWorkloads.Keys) { $workloads[$k] = $ExtraWorkloads[$k] }
+      [ordered]@{
+        SchemaVersion  = 2
+        Kind           = 'Maester.AssessmentReceipt'
+        RequestedJobId = $JobId
+        StartedAt      = $Now.AddSeconds(-30).ToString('o')
+        CompletedAt    = $Now.ToString('o')
+        Runtime        = [ordered]@{
+          PowerShell   = '7.6.6'
+          DotNet       = '10.0.0'
+          Edition      = 'Core'
+          PesterLoaded = $false
+          Packages     = $pkgs
+        }
+        Assessment     = [ordered]@{
+          Outcome             = 'Completed'
+          CatalogVersion      = '3.0.0'
+          ReportSchemaVersion = '2.1'
+          Counts              = [ordered]@{
+            TotalCount       = 10
+            PassedCount      = 6
+            FailedCount      = 2
+            ErrorCount       = 0
+            SkippedCount     = 2
+            NotRunCount      = 0
+            InvestigateCount = 0
+          }
+          Workloads           = $workloads
+          SkipReasons         = [ordered]@{ ServiceNotConnected = 2 }
+          ReportSha256        = ('a' * 64)
+          JunitSha256         = ('b' * 64)
+        }
+        Publication    = [ordered]@{
+          Archive         = $Archive
+          ArchiveBlobName = $ArchiveBlobName
+          Latest          = $Latest
+          WebApp          = 'Disabled'
+          Mail            = 'Disabled'
+        }
+      }
+    }
   }
 
   AfterAll {
@@ -30,7 +97,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
     }
   }
 
-  Context 'Package lock and typed assessment evidence' {
+  Context 'Package lock, typed assessment evidence, workload coverage, and complete storage delivery' {
     It 'extracts the 8 locked packages with Maester 3.0.0 and no Pester' {
       $script:packages.Count | Should -Be 8
       $script:packages['Maester'] | Should -BeExactly '3.0.0'
@@ -62,24 +129,11 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
     It 'accepts a valid job-bound assessment receipt and rejects tampered or mismatched fields' {
       $jobId = '22222222-2222-4222-8222-222222222222'
       $now = [datetimeoffset]::UtcNow
-      $corePkgs = [ordered]@{}
-      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) {
-        $corePkgs[$name] = $script:packages[$name]
-      }
-      $receiptObj = [ordered]@{
-        SchemaVersion = 2; Kind = 'Maester.AssessmentReceipt'; RequestedJobId = $jobId
-        StartedAt = $now.AddSeconds(-30).ToString('o'); CompletedAt = $now.ToString('o')
-        Runtime = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.0'; Edition = 'Core'; PesterLoaded = $false; Packages = $corePkgs }
-        Assessment = [ordered]@{
-          Outcome = 'Completed'; CatalogVersion = '3.0.0'; ReportSchemaVersion = '2.1'
-          Counts = [ordered]@{ TotalCount = 10; PassedCount = 6; FailedCount = 2; ErrorCount = 0; SkippedCount = 2; NotRunCount = 0; InvestigateCount = 0 }
-          ReportSha256 = ('a' * 64); JunitSha256 = ('b' * 64)
-        }
-        Publication = [ordered]@{ Archive = 'Published'; Latest = 'Published'; WebApp = 'Disabled'; Mail = 'Disabled' }
-      }
+      $receiptObj = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now
       $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receiptObj | ConvertTo-Json -Depth 10 -Compress)
       $evidence = Read-AutomationJobEvidence -Output "Running...`n$line`nDone" -JobContent $script:runbookContent `
         -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectStorage
+      $evidence.WorkloadCoverageVerified | Should -BeTrue
       $evidence.Receipt.Assessment.CatalogVersion | Should -BeExactly '3.0.0'
       $evidence.Receipt.Publication.Mail | Should -BeExactly 'Disabled'
 
@@ -101,6 +155,169 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       { Read-AutomationJobEvidence -Output $dupJson -JobContent $script:runbookContent `
           -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
     }
+
+    It 'rejects ExpectStorage when Archive is Warning, Disabled, or missing ArchiveBlobName' -ForEach @(
+      @{ Archive = 'Warning'; Blob = '' }
+      @{ Archive = 'Disabled'; Blob = '' }
+      @{ Archive = 'Published'; Blob = '' }
+      @{ Archive = 'Published'; Blob = 'bad.txt' }
+    ) {
+      $jobId = '22222222-2222-4222-8222-222222222222'
+      $now = [datetimeoffset]::UtcNow
+      $receiptObj = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now -Archive $Archive -ArchiveBlobName $Blob -Latest 'Published'
+      $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receiptObj | ConvertTo-Json -Depth 10 -Compress)
+      { Read-AutomationJobEvidence -Output $line -JobContent $script:runbookContent `
+          -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectStorage } | Should -Throw '*publication*'
+    }
+
+    It 'requires identified completed rows for core Entra and each expected enabled workload' {
+      $jobId = '22222222-2222-4222-8222-222222222222'
+      $now = [datetimeoffset]::UtcNow
+      $noExchange = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now
+      $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($noExchange | ConvertTo-Json -Depth 10 -Compress)
+      { Read-AutomationJobEvidence -Output $line -JobContent $script:runbookContent `
+          -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectExchangeImport } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
+
+      # Missing requested test ID fails
+      { Read-AutomationJobEvidence -Output $line -JobContent $script:runbookContent `
+          -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectedTestIds @('MT.9999') } | Should -Throw '*requestedTestNotCompleted*'
+
+      # Exchange enabled + connected + completed row passes
+      $withExchange = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now `
+        -ExtraPackages @{ ExchangeOnlineManagement = $script:packages['ExchangeOnlineManagement'] } `
+        -ExtraWorkloads @{ Exchange = [ordered]@{ Enabled = $true; Connected = $true; CompletedCount = 1; SkippedCount = 0; CompletedIds = @('EXO.1001'); SkipReasons = [ordered]@{} } }
+      $exLine = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($withExchange | ConvertTo-Json -Depth 10 -Compress)
+      $ev = Read-AutomationJobEvidence -Output $exLine -JobContent $script:runbookContent `
+        -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectExchangeImport -ExpectStorage
+      $ev.WorkloadCoverageVerified | Should -BeTrue
+    }
+  }
+
+  Context 'Loopback HTTP validation entry point: raw text/plain JSON output and job-specific runbookContent' {
+    It 'parses RuntimeValidationOnly single-object JSON served as text/plain and detects concurrent runbookContent drift' {
+      $modules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') | ForEach-Object {
+        @{ Name = $_; Version = $script:packages[$_]; Path = "/tmp/$_/$($script:packages[$_])/$_.psd1"; ModuleBase = "/tmp/$_/$($script:packages[$_])" }
+      }
+      $runtimeJson = (@{
+        Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.6'
+        DotNetVersion = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Modules = $modules
+      } | ConvertTo-Json -Depth 10 -Compress)
+
+      $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+      $tcp.Start()
+      $port = ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
+      $tcp.Stop()
+
+      $prefix = "http://127.0.0.1:$port/"
+      $listener = [System.Net.HttpListener]::new()
+      $listener.Prefixes.Add($prefix)
+      $listener.Start()
+
+      $serverScript = {
+        param($Listener, $ExpectedContent, $JobContent, $RuntimeJson)
+        while ($Listener.IsListening) {
+          try {
+            $ctx = $Listener.GetContext()
+          }
+          catch { break }
+          $path = $ctx.Request.Url.AbsolutePath
+          $method = $ctx.Request.HttpMethod
+          $body = ''
+          $ctype = 'application/json'
+          if ($method -eq 'GET' -and $path -like '*/runbooks/maester-runbook') {
+            $body = (@{
+              id = $path; type = 'Microsoft.Automation/automationAccounts/runbooks'
+              properties = @{ state = 'Published'; runbookType = 'PowerShell' }
+            } | ConvertTo-Json -Depth 10 -Compress)
+          }
+          elseif ($method -eq 'GET' -and $path -like '*/runbooks/maester-runbook/content') {
+            $ctype = 'text/powershell'
+            $body = $ExpectedContent
+          }
+          elseif ($method -eq 'PUT' -and $path -like '*/jobs/*') {
+            $body = '{"properties":{"status":"New"}}'
+          }
+          elseif ($method -eq 'GET' -and $path -like '*/jobs/*/streams') {
+            $body = '{"value":[]}'
+          }
+          elseif ($method -eq 'GET' -and $path -like '*/jobs/*/runbookContent') {
+            $ctype = 'text/powershell'
+            $body = $JobContent
+          }
+          elseif ($method -eq 'GET' -and $path -like '*/jobs/*/output') {
+            # Serve single-object JSON as text/plain (the exact shape Invoke-RestMethod corrupted).
+            $ctype = 'text/plain'
+            $body = $RuntimeJson
+          }
+          elseif ($method -eq 'GET' -and $path -like '*/jobs/*') {
+            $body = '{"properties":{"status":"Completed"}}'
+          }
+          $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+          $ctx.Response.ContentType = $ctype
+          $ctx.Response.ContentLength64 = $bytes.Length
+          $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+          $ctx.Response.OutputStream.Close()
+        }
+      }
+
+      # 1. Passing run: pre-job content and job-specific /runbookContent match; output is text/plain JSON.
+      $ps1 = [powershell]::Create().AddScript($serverScript).AddArgument($listener).AddArgument($script:runbookContent).AddArgument($script:runbookContent).AddArgument($runtimeJson)
+      $handle1 = $ps1.BeginInvoke()
+      try {
+        function az { 'fake-token' }
+        function Get-AzCliSubscriptionContext { param($SubscriptionId, $TenantId) [pscustomobject]@{ tenantId = '11111111-1111-4111-8111-111111111111' } }
+        Mock Import-Module {}
+        Mock Start-Sleep {}
+        $realIrm = Get-Command Microsoft.PowerShell.Utility\Invoke-RestMethod
+        $realIwr = Get-Command Microsoft.PowerShell.Utility\Invoke-WebRequest
+        Mock Invoke-RestMethod {
+          param($Method, $Uri, $Headers, $Body, $ContentType, $MaximumRedirection, $TimeoutSec)
+          $mapped = ([string]$Uri).Replace('https://management.azure.com/', $prefix)
+          $p = @{ Method = $Method; Uri = $mapped; Headers = $Headers }
+          if ($null -ne $Body) { $p['Body'] = $Body }
+          if ($ContentType) { $p['ContentType'] = $ContentType }
+          & $realIrm @p
+        }
+        Mock Invoke-WebRequest {
+          param($Method, $Uri, $Headers, $MaximumRedirection, $TimeoutSec)
+          $mapped = ([string]$Uri).Replace('https://management.azure.com/', $prefix)
+          & $realIwr -Method $Method -Uri $mapped -Headers $Headers -MaximumRedirection 0 -TimeoutSec 10
+        }
+
+        $res = & (Join-Path $script:repoRoot 'scripts/Invoke-RunbookValidation.ps1') `
+          -SubscriptionId 'sub-lab' -TenantId '11111111-1111-4111-8111-111111111111' `
+          -ResourceGroupName 'rg-lab' -AutomationAccountName 'aa-lab' `
+          -RuntimeValidationOnly -PassThru
+        $res.ValidationPassed | Should -BeTrue
+        $res.Evidence.Scope | Should -BeExactly 'RuntimeImportsOnly'
+        $res.Evidence.Runtime.Modules['Maester'] | Should -BeExactly '3.0.0'
+      }
+      finally {
+        $listener.Stop()
+        $listener.Close()
+        try { $ps1.EndInvoke($handle1) } catch {}
+        $ps1.Dispose()
+      }
+
+      # 2. Concurrent publication drift: pre-job content matches, but /jobs/{jobId}/runbookContent drifted.
+      $listener2 = [System.Net.HttpListener]::new()
+      $listener2.Prefixes.Add($prefix)
+      $listener2.Start()
+      $ps2 = [powershell]::Create().AddScript($serverScript).AddArgument($listener2).AddArgument($script:runbookContent).AddArgument($script:runbookContent + "`n# concurrently replaced").AddArgument($runtimeJson)
+      $handle2 = $ps2.BeginInvoke()
+      try {
+        { & (Join-Path $script:repoRoot 'scripts/Invoke-RunbookValidation.ps1') `
+            -SubscriptionId 'sub-lab' -TenantId '11111111-1111-4111-8111-111111111111' `
+            -ResourceGroupName 'rg-lab' -AutomationAccountName 'aa-lab' `
+            -RuntimeValidationOnly -PassThru } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
+      }
+      finally {
+        $listener2.Stop()
+        $listener2.Close()
+        try { $ps2.EndInvoke($handle2) } catch {}
+        $ps2.Dispose()
+      }
+    }
   }
 
   Context 'Explicit runtime target resolution' {
@@ -108,9 +325,9 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       Remove-Item Env:AUTOMATION_RUNTIME_ENVIRONMENT_NAME -ErrorAction SilentlyContinue
     }
 
-    It 'defaults to PowerShell-76-Maester and accepts an explicit retained-rollback target name' {
-      Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{} | Should -BeExactly 'PowerShell-76-Maester'
-      Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{ AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester-300' } | Should -BeExactly 'PowerShell-76-Maester-300'
+    It 'defaults to PowerShell-76-Maester-300 and accepts an explicit retained-rollback target name' {
+      Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{} | Should -BeExactly 'PowerShell-76-Maester-300'
+      Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{ AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester-Custom' } | Should -BeExactly 'PowerShell-76-Maester-Custom'
     }
 
     It 'rejects process-only, conflicting, or unsafe runtime target names' {
@@ -122,7 +339,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
     }
   }
 
-  Context 'Reviewed least-privilege Graph consent' {
+  Context 'Reviewed least-privilege Graph consent with paginated inventory, extra grants, and drift protection' {
     It 'keeps Minimal (8) and Extended (19) strictly read-only without Mail.Send by default' {
       $minimal = Get-MaesterReviewedGraphRoles -PermissionProfile Minimal
       $extended = Get-MaesterReviewedGraphRoles -PermissionProfile Extended
@@ -135,11 +352,50 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       $extended | Should -Not -Contain 'AgentIdentity.Read.All'
     }
 
-    It 'computes deterministic plan hashes, enforces approval on missing roles, and allows idempotent reruns' {
+    It 'paginates assignments, filters to enabled Application roles, includes preExistingExtra in plan hash, and enforces approval' {
       $tenant = '11111111-1111-4111-8111-111111111111'
       $principal = '22222222-2222-4222-8222-222222222222'
-      $plan = New-MaesterGraphConsentPlan -TenantId $tenant -PrincipalObjectId $principal -PermissionProfile Minimal -ExistingRoleValues @('Directory.Read.All')
+      $graphSpId = '33333333-3333-4333-8333-333333333333'
+      $inventory = Get-MaesterGraphRoleInventory -TenantId $tenant -PrincipalObjectId $principal -InvokeRequest {
+        param($Method, $Uri, $TenantId)
+        if ($Uri.Contains('/servicePrincipals?')) {
+          return [pscustomobject]@{
+            value = @([pscustomobject]@{
+              id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'
+              appRoles = @(
+                [pscustomobject]@{ id = 'r-dir'; value = 'Directory.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+                [pscustomobject]@{ id = 'r-extra'; value = 'AuditLog.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+                [pscustomobject]@{ id = 'r-disabled'; value = 'Reports.Read.All'; isEnabled = $false; allowedMemberTypes = @('Application') }
+              )
+            })
+          }
+        }
+        if ($Uri -like '*skiptoken=p2*') {
+          return [pscustomobject]@{
+            value = @(
+              [pscustomobject]@{ id = 'assign-extra'; principalId = $principal; resourceId = $graphSpId; appRoleId = 'r-extra' }
+            )
+          }
+        }
+        return [pscustomobject]@{
+          value = @(
+            [pscustomobject]@{ id = 'assign-dir'; principalId = $principal; resourceId = $graphSpId; appRoleId = 'r-dir' }
+          )
+          '@odata.nextLink' = "https://graph.microsoft.com/v1.0/servicePrincipals/$principal/appRoleAssignments?`$skiptoken=p2"
+        }
+      }
+
+      $inventory.ResourceServicePrincipalId | Should -BeExactly $graphSpId
+      $inventory.PreExistingAssignmentIds | Should -Be @('assign-dir', 'assign-extra')
+      $inventory.PreExistingRoleValues | Should -Contain 'Directory.Read.All'
+      $inventory.PreExistingRoleValues | Should -Contain 'AuditLog.Read.All'
+      $inventory.EnabledRolesByValue.ContainsKey('Reports.Read.All') | Should -BeFalse
+
+      $plan = New-MaesterGraphConsentPlan -TenantId $tenant -PrincipalObjectId $principal -PermissionProfile Minimal `
+        -ExistingRoleValues $inventory.PreExistingRoleValues -ResourceServicePrincipalId $inventory.ResourceServicePrincipalId
       $plan.removalPolicy | Should -BeExactly 'PreserveExistingGrants'
+      $plan.existing | Should -Be @('Directory.Read.All')
+      $plan.preExistingExtra | Should -Be @('AuditLog.Read.All')
       $plan.missing.Count | Should -Be 7
       $plan.missing | Should -Not -Contain 'Directory.Read.All'
       $plan.planHash | Should -Match '^[0-9a-f]{64}$'
@@ -147,9 +403,9 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       { Assert-MaesterGraphConsentApproval -Plan $plan -ApprovedPlanHash '' } | Should -Throw '*requires approval of plan hash*'
       { Assert-MaesterGraphConsentApproval -Plan $plan -ApprovedPlanHash $plan.planHash } | Should -Not -Throw
 
-      # Tampered plan must fail even with original hash
+      # Tampered preExistingExtra must fail even with original hash
       $tampered = $plan | ConvertTo-Json -Depth 10 | ConvertFrom-Json
-      $tampered.includeMailSend = $true
+      $tampered.preExistingExtra = @()
       { Assert-MaesterGraphConsentApproval -Plan $tampered -ApprovedPlanHash $plan.planHash } | Should -Throw '*modified after generation*'
 
       # Zero missing roles needs no approval hash on rerun

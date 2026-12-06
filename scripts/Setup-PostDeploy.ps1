@@ -257,32 +257,54 @@ if ($null -ne $existingResourcesValue -and
     (($existingResourcesValue -eq 'true') -ne $existingAutomationResources)) {
   throw 'The live Automation resources differ from the verified preprovision state.'
 }
-if ($preserveExistingAccess) {
-  Write-Host 'Verified existing Automation deployment; preserving all permissions, setup receipts, and Easy Auth settings.'
-}
-elseif ($PlanOnly) {
-  $graphSpLookup = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'" -TenantId $TenantId
-  if (@($graphSpLookup.value).Count -ne 1) {
-    throw 'Exactly one Microsoft Graph service principal must be returned to compute the consent plan.'
+if ($PlanOnly) {
+  $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
+    param($method, $uri, $tenant)
+    Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
   }
-  $graphSp = $graphSpLookup.value[0]
-  $roleIdToValue = @{}
-  foreach ($role in @($graphSp.appRoles)) {
-    if ($role.id -and $role.value) { $roleIdToValue[$role.id] = [string]$role.value }
-  }
-  $existingAssignments = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$principalId/appRoleAssignments?`$top=999" -TenantId $TenantId
-  $existingRoleValues = @($existingAssignments.value | Where-Object { $_.resourceId -eq $graphSp.id } | ForEach-Object { $roleIdToValue[$_.appRoleId] } | Where-Object { $_ })
   $consentPlan = New-MaesterGraphConsentPlan `
     -TenantId $TenantId `
     -PrincipalObjectId $principalId `
     -PermissionProfile $PermissionProfile `
     -IncludeMailSend:$IncludeMailSend `
-    -ExistingRoleValues $existingRoleValues
+    -ExistingRoleValues $graphInventory.PreExistingRoleValues `
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId
   Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
-  Write-Host "Graph consent plan generated (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write."
+  if ($preserveExistingAccess) {
+    Write-Host "Graph consent plan generated in preservation mode (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write (including runtime PATCH and runbook publish)."
+  }
+  else {
+    Write-Host "Graph consent plan generated (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write."
+  }
   return $consentPlan
 }
+elseif ($preserveExistingAccess) {
+  Write-Host 'Verified existing Automation deployment; preserving all permissions, setup receipts, and Easy Auth settings.'
+}
 else {
+  # ──────────────────────────────────────────────
+  # Compute and verify Graph consent plan BEFORE any write
+  # ──────────────────────────────────────────────
+
+  # Never infer Mail.Send from MAIL_RECIPIENT; require explicit IncludeMailSend opt-in.
+  $requireGraphConsentPlan = -not [string]::IsNullOrWhiteSpace($ApprovedGraphPlanHash) -or
+    (ConvertTo-BoolOrDefault -Value $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN -Default $true)
+  $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
+    param($method, $uri, $tenant)
+    Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
+  }
+  $consentPlan = New-MaesterGraphConsentPlan `
+    -TenantId $TenantId `
+    -PrincipalObjectId $principalId `
+    -PermissionProfile $PermissionProfile `
+    -IncludeMailSend:$IncludeMailSend `
+    -ExistingRoleValues $graphInventory.PreExistingRoleValues `
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId
+  if ($requireGraphConsentPlan) {
+    Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
+    Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
+  }
+
   # ──────────────────────────────────────────────
   # Storage Blob Data Reader for signed-in user
   # ──────────────────────────────────────────────
@@ -334,39 +356,31 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_MI_PRINCIPAL_ID' -Value $principalId
 
   # ──────────────────────────────────────────────
-  # Grant Graph API permissions (reviewed least-privilege)
+  # Grant Graph API permissions (exact approved delta only)
   # ──────────────────────────────────────────────
 
-  # Never infer Mail.Send from MAIL_RECIPIENT; require explicit IncludeMailSend opt-in.
-  $requireGraphConsentPlan = -not [string]::IsNullOrWhiteSpace($ApprovedGraphPlanHash) -or
-    (ConvertTo-BoolOrDefault -Value $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN -Default $false)
-  if ($requireGraphConsentPlan) {
-    $graphSpLookup = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'" -TenantId $TenantId
-    if (@($graphSpLookup.value).Count -ne 1) {
-      throw 'Exactly one Microsoft Graph service principal must be returned to compute the consent plan.'
+  $graphCreatedAssignmentIds = @()
+  $graphPreExistingAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
+  if (@($consentPlan.missing).Count -gt 0) {
+    $grantParams = @{
+      TenantId                   = $TenantId
+      PrincipalObjectId          = $principalId
+      AppRoleValues              = @($consentPlan.missing)
+      ExpectedExistingRoleValues = @($consentPlan.existing)
+      StrictDelta                = $true
+      PassThru                   = $true
     }
-    $graphSp = $graphSpLookup.value[0]
-    $roleIdToValue = @{}
-    foreach ($role in @($graphSp.appRoles)) {
-      if ($role.id -and $role.value) { $roleIdToValue[$role.id] = [string]$role.value }
+    $grantResult = & (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') @grantParams
+    if ($null -ne $grantResult -and $grantResult.PSObject.Properties['CreatedAssignmentIds']) {
+      $graphCreatedAssignmentIds = @($grantResult.CreatedAssignmentIds)
     }
-    $existingAssignments = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$principalId/appRoleAssignments?`$top=999" -TenantId $TenantId
-    $existingRoleValues = @($existingAssignments.value | Where-Object { $_.resourceId -eq $graphSp.id } | ForEach-Object { $roleIdToValue[$_.appRoleId] } | Where-Object { $_ })
-    $consentPlan = New-MaesterGraphConsentPlan `
-      -TenantId $TenantId `
-      -PrincipalObjectId $principalId `
-      -PermissionProfile $PermissionProfile `
-      -IncludeMailSend:$IncludeMailSend `
-      -ExistingRoleValues $existingRoleValues
-    Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
-    Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
+  }
+  else {
+    Write-Host 'All reviewed Microsoft Graph permissions are already assigned; no Graph app role assignments were created.'
   }
 
-  & (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') `
-    -TenantId $TenantId `
-    -PrincipalObjectId $principalId `
-    -PermissionProfile $PermissionProfile `
-    -IncludeMailSend ([bool]$IncludeMailSend)
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($graphCreatedAssignmentIds)
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
 
   Write-Host "Automation account '$automationAccountName' managed identity is configured for Maester Graph permissions."
 

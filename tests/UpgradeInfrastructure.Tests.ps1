@@ -70,7 +70,10 @@ BeforeAll {
       Responses = @{
         accounts = [pscustomobject]@{ value = @($fixture.Account) }; jobSchedules = [pscustomobject]@{ value = $fixture.JobSchedules }
         schedules = [pscustomobject]@{ value = $fixture.Schedules }; runbooks = [pscustomobject]@{ value = $fixture.Runbooks }
+        variables = [pscustomobject]@{ value = @() }; runtimeEnvironments = [pscustomobject]@{ value = @() }
+        packages = [pscustomobject]@{ value = @() }
       }
+      PublishedContent = $null
       FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}
     }
   }
@@ -106,11 +109,17 @@ BeforeAll {
         }
         if ($command -like '*/runbooks/maester-runbook/content?*') {
           $outputPath = $args[([array]::IndexOf($args, '--output-file') + 1)]
-          [IO.File]::WriteAllText($outputPath, (Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw))
+          $contentToWrite = if ($null -ne $global:maesterUpgradeScenario.PublishedContent) {
+            $global:maesterUpgradeScenario.PublishedContent
+          } else {
+            Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
+          }
+          [IO.File]::WriteAllText($outputPath, $contentToWrite)
           return
         }
         if ($command -like '*resourceGroups/rg-test?api-version=2021-04-01*') { return (@{ id = '/subscriptions/sub-test/resourceGroups/rg-test'; name = 'rg-test'; type = 'Microsoft.Resources/resourceGroups' } | ConvertTo-Json -Compress) }
-        $kind = if ($command -match '/(jobSchedules|schedules|runbooks)\?') { $Matches[1] }
+        $kind = if ($command -match '/runtimeEnvironments/[^/]+/packages\?') { 'packages' }
+          elseif ($command -match '/(jobSchedules|schedules|runbooks|variables|runtimeEnvironments)\?') { $Matches[1] }
           elseif ($command -match '/automationAccounts\?') { 'accounts' } else { 'account' }
         if ($global:maesterUpgradeScenario.FailKind -eq $kind) { $global:LASTEXITCODE = 1; return '' }
         if ($global:maesterUpgradeScenario.RawKind -eq $kind) { return $global:maesterUpgradeScenario.RawResponse }
@@ -375,6 +384,69 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     $scenario = New-UpgradePreProvisionScenario; $scenario.Values.AUTOMATION_EXISTING_RESOURCES = 'true'
     $scenario.Responses.schedules.value = @()
     { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*disappeared*'
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+  }
+
+  It 'fails closed before ARM when MailRecipient is set in azd env, jobSchedule parameters, or Automation variables' -ForEach @(
+    @{ Case = 'azd-env'; Pattern = '*compatibility.v3.mailUnsupported*' }
+    @{ Case = 'mail-send'; Pattern = '*compatibility.v3.mailUnsupported*' }
+    @{ Case = 'job-schedule'; Pattern = '*existingScheduleMailUnsupported*' }
+    @{ Case = 'variable'; Pattern = '*existingVariableMailUnsupported*' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    switch ($Case) {
+      'azd-env'      { $scenario.Values.MAIL_RECIPIENT = 'secops@contoso.com' }
+      'mail-send'    { $scenario.Values.INCLUDE_MAIL_SEND = 'true' }
+      'job-schedule' { $scenario.Responses.jobSchedules.value[1].properties.parameters.MailRecipient = '"secops@contoso.com"' }
+      'variable'     { $scenario.Responses.variables.value = @([pscustomobject]@{ name = 'MailRecipient'; properties = [pscustomobject]@{ value = '"secops@contoso.com"' } }) }
+    }
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw $Pattern
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+  }
+
+  It 'leaves existing 2.2.0 published source intact until AUTOMATION_MIGRATE_MAESTER_300=true is explicitly selected' {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.PublishedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Invoke-MaesterAutomationRunbook-2.2.0.ps1') -Raw
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*explicitMigrationRequired*'
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+
+    # Explicit migration to distinct PowerShell-76-Maester-300 runtime succeeds and leaves PowerShell-76-Maester untouched
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.Responses.runtimeEnvironments.value = @([pscustomobject]@{ name = 'PowerShell-76-Maester' })
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Not -Throw
+    ($global:maesterUpgradeCalls -join '|') | Should -Match 'AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-300'
+  }
+
+  It 'refuses to overwrite a retained 2.2.0/Pester runtime or a runtime consumed by another runbook' -ForEach @(
+    @{ Case = 'pester'; Pattern = '*retainedRuntimeProtected*' }
+    @{ Case = 'maester-220'; Pattern = '*retainedRuntimeProtected*' }
+    @{ Case = 'other-consumer'; Pattern = '*runtimeConsumerConflict*' }
+    @{ Case = 'unmigrated-bound'; Pattern = '*retainedRuntimeInUse*' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.Values.AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester'
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.Responses.runtimeEnvironments.value = @([pscustomobject]@{ name = 'PowerShell-76-Maester' })
+    switch ($Case) {
+      'pester' {
+        $scenario.Responses.packages.value = @([pscustomobject]@{ name = 'Pester'; properties = [pscustomobject]@{ version = '6.2.0' } })
+      }
+      'maester-220' {
+        $scenario.Responses.packages.value = @([pscustomobject]@{ name = 'Maester'; properties = [pscustomobject]@{ version = '2.2.0' } })
+      }
+      'other-consumer' {
+        $scenario.Responses.runbooks.value += [pscustomobject]@{
+          id = "$script:upgradeAccountId/runbooks/other-runbook"; name = 'other-runbook'
+          type = 'Microsoft.Automation/automationAccounts/runbooks'
+          properties = [pscustomobject]@{ state = 'Published'; runbookType = 'PowerShell'; runtimeEnvironment = 'PowerShell-76-Maester' }
+        }
+      }
+      'unmigrated-bound' {
+        $scenario.PublishedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Invoke-MaesterAutomationRunbook-2.2.0.ps1') -Raw
+        $scenario.Responses.runbooks.value[0].properties['runtimeEnvironment'] = 'PowerShell-76-Maester'
+      }
+    }
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw $Pattern
     ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
   }
 }

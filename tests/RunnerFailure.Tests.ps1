@@ -30,10 +30,15 @@ $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
 $TestId = @()
 $Tag = @()
+$includeExchange = $false
+$includeTeams = $false
+$includeAzure = $false
+$exoConnected = $false
+$teamsConnected = $false
 $MailRecipient = 'user@contoso.com'
 '@ + "`n" + $validatorAst.Extent.Text + "`n" + @'
 function New-TestReport {
-  param([object[]]$Tests)
+  param([object[]]$Tests, [switch]$StringZeroCounts)
   $passed = @($Tests | Where-Object Result -CEQ 'Passed').Count
   $failed = @($Tests | Where-Object Result -CEQ 'Failed').Count
   $err = @($Tests | Where-Object Result -CEQ 'Error').Count
@@ -44,14 +49,36 @@ function New-TestReport {
     CatalogVersion   = '3.0.0'
     SchemaVersion    = '2.1'
     TotalCount       = $Tests.Count
-    PassedCount      = $passed
-    FailedCount      = $failed
+    PassedCount      = if ($StringZeroCounts) { '0' } else { $passed }
+    FailedCount      = if ($StringZeroCounts) { '0' } else { $failed }
     ErrorCount       = $err
     SkippedCount     = $skipped
     NotRunCount      = $notRun
-    InvestigateCount = $investigate
+    InvestigateCount = if ($StringZeroCounts) { '0' } else { $investigate }
     Tests            = $Tests
   }
+}
+
+function New-BoundHtmlReport {
+  param($Report)
+  $json = $Report | ConvertTo-Json -Depth 10 -Compress
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+  return "<!doctype html><html><body><div id=`"root`"></div><script id=`"report-data`" type=`"application/json`">$b64</script></body></html>"
+}
+
+function New-BoundJunitXml {
+  param($Report)
+  $cases = foreach ($t in @($Report.Tests)) {
+    $cls = if ($t.PSObject.Properties['Block'] -and $t.Block) { [Security.SecurityElement]::Escape([string]$t.Block) } else { 'Entra' }
+    $name = if ($t.PSObject.Properties['Name'] -and $t.Name) { [Security.SecurityElement]::Escape("$cls.$($t.Name)") } else { [Security.SecurityElement]::Escape([string]$t.Id) }
+    switch ($t.Result) {
+      'Failed'  { "<testcase classname=`"$cls`" name=`"$name`"><failure message=`"finding`"/></testcase>" }
+      'Skipped' { "<testcase classname=`"$cls`" name=`"$name`"><skipped message=`"skipped`"/></testcase>" }
+      'NotRun'  { "<testcase classname=`"$cls`" name=`"$name`"><skipped message=`"notrun`"/></testcase>" }
+      default   { "<testcase classname=`"$cls`" name=`"$name`"/>" }
+    }
+  }
+  return "<testsuites><testsuite name=`"Maester`" tests=`"$($Report.Tests.Count)`" errors=`"0`">$($cases -join '')</testsuite></testsuites>"
 }
 
 function Invoke-Maester {
@@ -63,36 +90,54 @@ function Invoke-Maester {
     Write-Error 'simulated emitted nonterminating error'
   }
   $tests = switch ($env:RUNNER_TEST_MODE) {
-    'missing' { @([pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }) }
+    'missing' { @([pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }) }
     'native-error' {
       @(
-        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
-        [pscustomobject]@{ Id = 'MT.1002'; Result = 'Error'; ReasonCode = 'Exception' }
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1002'; Block = 'Entra'; Name = 'MT.1002: Check 2'; Format = 'Native'; Result = 'Error'; ReasonCode = 'Exception' }
       )
     }
     'missing-pester' {
       @(
-        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
-        [pscustomobject]@{ Id = 'LEGACY.1'; Result = 'Error'; ReasonCode = 'PesterNotAvailable' }
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'LEGACY.1'; Block = 'Entra'; Name = 'LEGACY.1: Legacy'; Format = 'Pester'; Result = 'Error'; ReasonCode = 'PesterNotAvailable' }
       )
     }
     'zero-completed' {
       @(
-        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+      )
+    }
+    'string-zero-counts' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
       )
     }
     default {
       @(
-        [pscustomobject]@{ Id = 'MT.1001'; Result = 'Passed'; ReasonCode = $null }
-        [pscustomobject]@{ Id = 'MT.1002'; Result = 'Failed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1002'; Block = 'Entra'; Name = 'MT.1002: Check 2'; Format = 'Native'; Result = 'Failed'; ReasonCode = $null }
       )
     }
   }
-  $report = New-TestReport -Tests $tests
+  $report = New-TestReport -Tests $tests -StringZeroCounts:($env:RUNNER_TEST_MODE -eq 'string-zero-counts')
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
-    Set-Content -LiteralPath $OutputHtmlFile -Value '<html>exact security finding</html>'
+    $html = switch ($env:RUNNER_TEST_MODE) {
+      'arbitrary-html' { '<html>exact security finding</html>' }
+      'mismatched-html' {
+        $otherReport = New-TestReport -Tests @([pscustomobject]@{ Id = 'MT.9999'; Block = 'Entra'; Name = 'Other'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null })
+        New-BoundHtmlReport -Report $otherReport
+      }
+      default { New-BoundHtmlReport -Report $report }
+    }
+    $junit = switch ($env:RUNNER_TEST_MODE) {
+      'arbitrary-junit' { '<testsuites><testsuite tests="2"/></testsuites>' }
+      'mismatched-junit' { '<testsuites><testsuite tests="2" errors="0"><testcase classname="Entra" name="Entra.MT.1001: Check 1"/><testcase classname="Entra" name="Entra.MT.1002: Check 2"/></testsuite></testsuites>' }
+      default { New-BoundJunitXml -Report $report }
+    }
+    Set-Content -LiteralPath $OutputHtmlFile -Value $html
     Set-Content -LiteralPath $OutputJsonFile -Value ($report | ConvertTo-Json -Depth 10)
-    Set-Content -LiteralPath $Config.Output.TestResult.Path -Value '<testsuites><testsuite tests="2"/></testsuites>'
+    Set-Content -LiteralPath $Config.Output.TestResult.Path -Value $junit
   }
   return $report
 }
@@ -183,6 +228,48 @@ function Set-BlobContent {
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
   }
 
+  It 'rejects string-valued zero counts with one skipped row before publication' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'string-zero-counts'
+    $env:RUNNER_TEST_MODE = 'string-zero-counts'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match 'must be an integer matching'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'rejects arbitrary or mismatched HTML report content before publication' -ForEach @(
+    @{ Mode = 'arbitrary-html'; Pattern = 'missing a unique embedded report-data payload' }
+    @{ Mode = 'mismatched-html'; Pattern = 'HTML rows disagree with the returned result' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match $Pattern
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
+  It 'rejects arbitrary or mismatched JUnit XML before publication' -ForEach @(
+    @{ Mode = 'arbitrary-junit'; Pattern = 'testcase count .* disagrees' }
+    @{ Mode = 'mismatched-junit'; Pattern = 'outcome counts disagree' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match $Pattern
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+  }
+
   It 'preserves genuine policy findings and publishes the exact validated HTML path without invocation-time mail' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'finding'
     $env:RUNNER_TEST_MODE = 'result'
@@ -195,7 +282,7 @@ function Set-BlobContent {
     @($output) -join "`n" | Should -Match 'Invocation-time MailRecipient is disabled'
     $publishedPath = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') -Raw).Trim()
     $publishedPath | Should -BeExactly (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'maester-report.html')
-    Get-Content -LiteralPath $publishedPath -Raw | Should -Match 'exact security finding'
+    Get-Content -LiteralPath $publishedPath -Raw | Should -Match 'report-data'
   }
 
   It 'exits nonzero when publishing the latest report fails' {

@@ -30,6 +30,8 @@ param(
 
   [switch]$ExpectTeamsImport,
 
+  [switch]$ExpectAzure,
+
   [switch]$PassThru
 )
 
@@ -38,6 +40,39 @@ $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'Maester.AutomationEvidence.psm1') -Force
+
+function Get-AutomationRawTextResponse {
+  param(
+    [Parameter(Mandatory)][string]$Uri,
+    [Parameter(Mandatory)][hashtable]$Headers,
+    [switch]$AllowJsonStringUnwrap
+  )
+
+  $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers $Headers -MaximumRedirection 0 -TimeoutSec 30
+  $raw = if ($null -eq $response -or $null -eq $response.Content) {
+    ''
+  }
+  elseif ($response.Content -is [byte[]]) {
+    [Text.Encoding]::UTF8.GetString($response.Content)
+  }
+  else {
+    [string]$response.Content
+  }
+
+  if ($AllowJsonStringUnwrap -and $response -and $response.Headers) {
+    $contentTypeValues = $response.Headers['Content-Type']
+    $contentType = if ($contentTypeValues) { (@($contentTypeValues) -join ';') } else { '' }
+    $trimmed = $raw.Trim()
+    if ($contentType -match '(?i)application/json' -and $trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
+      $decoded = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop
+      if ($decoded -is [string]) {
+        return $decoded
+      }
+    }
+  }
+
+  return $raw
+}
 
 $azAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 if (-not $TenantId) { $TenantId = $azAccount.tenantId }
@@ -53,7 +88,7 @@ $expectedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-Mae
 $runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
 try {
   $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
-  $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  $publishedContent = Get-AutomationRawTextResponse -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -AllowJsonStringUnwrap
 }
 catch {
   throw 'validation.publishedContentUnavailable: cannot verify the exact published runbook before starting a job.'
@@ -154,10 +189,25 @@ if ($status -ne 'Completed') {
   throw "Runbook job did not complete successfully. Final status: $status"
 }
 
-$jobOutput = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders)
+try {
+  $jobRunbookContent = Get-AutomationRawTextResponse -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -AllowJsonStringUnwrap
+}
+catch {
+  throw 'validation.jobContentUnavailable: cannot verify the exact job-specific runbook content executed by Azure Automation.'
+}
+if ([string]::IsNullOrWhiteSpace($jobRunbookContent)) {
+  throw 'validation.jobContentUnavailable: job-specific runbook content was empty.'
+}
+
+try {
+  $jobOutput = Get-AutomationRawTextResponse -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders
+}
+catch {
+  throw "validation.jobOutputUnavailable: cannot read raw job output: $($_.Exception.Message)"
+}
 $evidence = Read-AutomationJobEvidence `
   -Output $jobOutput `
-  -JobContent $publishedContent `
+  -JobContent $jobRunbookContent `
   -ExpectedContent $expectedContent `
   -JobId $jobId `
   -NotBefore $startedAt `
@@ -165,7 +215,9 @@ $evidence = Read-AutomationJobEvidence `
   -ExpectStorage:$ExpectStorage `
   -ExpectWebApp:$ExpectWebApp `
   -ExpectExchangeImport:$ExpectExchangeImport `
-  -ExpectTeamsImport:$ExpectTeamsImport
+  -ExpectTeamsImport:$ExpectTeamsImport `
+  -ExpectAzure:$ExpectAzure `
+  -ExpectedTestIds $TestId
 
 Write-Host 'Runbook validation completed successfully with verified job-bound evidence.'
 
