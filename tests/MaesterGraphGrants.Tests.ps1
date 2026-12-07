@@ -241,44 +241,111 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
     }
   }
 
-  It 'applies only the approved delta, stops on drift before any POST, and returns created IDs separately from pre-existing IDs' {
-    InModuleScope Maester-SetupHelpers {
-      $global:MaesterGrantTestState.Assignments.Add([pscustomobject]@{
-        id = 'preexisting-id-1'; principalId = $global:MaesterGrantTestState.Principal
-        resourceId = $global:MaesterGrantTestState.Resource; appRoleId = 'role-Directory.Read.All'
-      })
-      Mock Invoke-RestMethod {
-        param($Method, $Uri, $Headers, $Body)
-        $global:MaesterGrantTestState.Requests.Add([pscustomobject]@{ Method = $Method; Uri = $Uri; Body = $Body; Authorization = $Headers.Authorization })
-        if ($Uri -like '*/organization?*') { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $global:MaesterGrantTestState.Tenant }) } }
-        if (([string]$Uri).StartsWith('https://graph.microsoft.com/v1.0/servicePrincipals?')) {
-          return [pscustomobject]@{ value = @([pscustomobject]@{ id = $global:MaesterGrantTestState.Resource; appId = $global:MaesterGrantTestState.GraphAppId; appRoles = $global:MaesterGrantTestState.Roles }) }
-        }
-        if ($Method -eq 'POST') {
-          $assignment = $Body | ConvertFrom-Json
-          $assignment | Add-Member -NotePropertyName id -NotePropertyValue "created-$($assignment.appRoleId)"
-          $global:MaesterGrantTestState.Assignments.Add($assignment)
-          return $assignment
-        }
-        return [pscustomobject]@{ value = @($global:MaesterGrantTestState.Assignments.ToArray()) }
+  It 'keeps vendored Grant-MaesterGraphPermissions.ps1 byte-identical to azd-components.lock.json' {
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    $lock = Get-Content -LiteralPath (Join-Path $repoRoot 'azd-components.lock.json') -Raw | ConvertFrom-Json
+    $entry = @($lock.components | ForEach-Object { $_.files } | Where-Object { $_.target -eq 'scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1' }) | Select-Object -First 1
+    $entry | Should -Not -BeNullOrEmpty
+    $actualHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot $entry.target) -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualHash | Should -BeExactly $entry.sha256.ToLowerInvariant()
+  }
+
+  It 'enforces exact full-inventory drift, recoverable IDs, and durable partial-POST persistence in local adapter Invoke-MaesterApprovedGraphGrants' {
+    $repoRoot = Split-Path $PSScriptRoot -Parent
+    Import-Module (Join-Path $repoRoot 'scripts/Maester-GraphConsent.psm1') -Force
+    try {
+      $tenantId = '11111111-1111-4111-8111-111111111111'
+      $principalId = '22222222-2222-4222-8222-222222222222'
+      $graphSpId = '33333333-3333-4333-8333-333333333333'
+      $roles = @(
+        [pscustomobject]@{ id = 'role-dir'; value = 'Directory.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+        [pscustomobject]@{ id = 'role-rep'; value = 'Reports.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+        [pscustomobject]@{ id = 'role-pol'; value = 'Policy.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+        [pscustomobject]@{ id = 'role-extra'; value = 'AuditLog.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+        [pscustomobject]@{ id = 'role-priv'; value = 'RoleManagement.ReadWrite.Directory'; isEnabled = $true; allowedMemberTypes = @('Application') }
+      )
+      $baseline = @(
+        [pscustomobject]@{ id = 'pre-1'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-dir' }
+        [pscustomobject]@{ id = 'pre-extra'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-extra' }
+      )
+      $plan = [pscustomobject]@{
+        schemaVersion              = '1.0'
+        maesterVersion             = '3.0.0'
+        tenantId                   = $tenantId
+        principalObjectId          = $principalId
+        resourceServicePrincipalId = $graphSpId
+        permissionProfile          = 'Minimal'
+        includeMailSend            = $false
+        desired                    = @('Directory.Read.All', 'Reports.Read.All', 'Policy.Read.All')
+        existing                   = @('Directory.Read.All')
+        preExistingExtra           = @('AuditLog.Read.All')
+        missing                    = @('Policy.Read.All', 'Reports.Read.All')
+        removalPolicy              = 'PreserveExistingGrants'
       }
 
-      # Drift: expected pre-existing role missing -> stops before any POST
-      { & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
-          -AppRoleValues 'Reports.Read.All' -ExpectedExistingRoleValues 'Policy.Read.All' -StrictDelta -PassThru } | Should -Throw '*Graph permission drift detected*'
-      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 0
+      # 1. Drift scenarios: unrelated privileged role added, approved extra removed, or assignment replaced with new ID
+      foreach ($driftCase in @(
+        @{ Name = 'added-privileged'; Live = @($baseline + @([pscustomobject]@{ id = 'priv-1'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-priv' })) }
+        @{ Name = 'removed-extra'; Live = @($baseline[0]) }
+        @{ Name = 'replaced-id'; Live = @([pscustomobject]@{ id = 'pre-1-replaced'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-dir' }, $baseline[1]) }
+      )) {
+        $driftState = @{ PostCount = 0; LiveSet = $driftCase.Live; GraphSpId = $graphSpId; Roles = $roles }
+        $invoker = {
+          param($method, $uri, $tenant, $body)
+          if ($uri.StartsWith('https://graph.microsoft.com/v1.0/servicePrincipals?')) {
+            return [pscustomobject]@{ value = @([pscustomobject]@{ id = $driftState.GraphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $driftState.Roles }) }
+          }
+          if ($method -eq 'POST') { $driftState.PostCount++; throw 'POST should never be called on drift' }
+          return [pscustomobject]@{ value = $driftState.LiveSet }
+        }.GetNewClosure()
+        { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId $principalId -Plan $plan `
+            -ExpectedPreExistingAssignments $baseline -InvokeRequest $invoker } | Should -Throw '*drifted from the approved full inventory*'
+        $driftState.PostCount | Should -Be 0
+      }
 
-      # Drift: approved delta role already assigned -> stops before any POST
-      { & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
-          -AppRoleValues 'Directory.Read.All' -ExpectedExistingRoleValues 'Directory.Read.All' -StrictDelta -PassThru } | Should -Throw '*Graph permission drift detected*'
-      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 0
+      # 2. POST omitting ID: recovers via readback if unique, and persists incrementally on partial failure
+      $stateAssignments = [System.Collections.Generic.List[object]]::new()
+      foreach ($b in $baseline) { $stateAssignments.Add($b) }
+      $persistedSnapshots = [System.Collections.Generic.List[object]]::new()
+      $partialState = @{ Assignments = $stateAssignments; PostCallIndex = 0; GraphSpId = $graphSpId; PrincipalId = $principalId; Roles = $roles }
+      $partialInvoker = {
+        param($method, $uri, $tenant, $body)
+        if ($uri.StartsWith('https://graph.microsoft.com/v1.0/servicePrincipals?')) {
+          return [pscustomobject]@{ value = @([pscustomobject]@{ id = $partialState.GraphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $partialState.Roles }) }
+        }
+        if ($method -eq 'POST') {
+          $partialState.PostCallIndex++
+          if ($partialState.PostCallIndex -eq 1) {
+            # Simulate POST returning empty body (no id), but readback reveals the created assignment ID
+            $partialState.Assignments.Add([pscustomobject]@{ id = 'recovered-pol-id'; principalId = $partialState.PrincipalId; resourceId = $partialState.GraphSpId; appRoleId = $body.appRoleId })
+            return [pscustomobject]@{}
+          }
+          throw 'simulated second POST failure'
+        }
+        return [pscustomobject]@{ value = @($partialState.Assignments.ToArray()) }
+      }.GetNewClosure()
+      $onCreated = { param($ids) $persistedSnapshots.Add(@($ids)) }.GetNewClosure()
+      { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId $principalId -Plan $plan `
+          -ExpectedPreExistingAssignments $baseline -InvokeRequest $partialInvoker `
+          -OnAssignmentCreated $onCreated } | Should -Throw '*simulated second POST failure*'
+      $persistedSnapshots.Count | Should -Be 1
+      $persistedSnapshots[0] | Should -Be @('recovered-pol-id')
 
-      # Valid approved delta: posts ONLY Reports.Read.All and returns created vs pre-existing IDs separately
-      $result = & $global:MaesterGrantTestPath -TenantId $global:MaesterGrantTestState.Tenant -PrincipalObjectId $global:MaesterGrantTestState.Principal `
-        -AppRoleValues 'Reports.Read.All' -ExpectedExistingRoleValues 'Directory.Read.All' -StrictDelta -PassThru
-      @($global:MaesterGrantTestState.Requests | Where-Object Method -eq 'POST').Count | Should -Be 1
-      $result.CreatedAssignmentIds | Should -Be @('created-role-Reports.Read.All')
-      $result.PreExistingAssignmentIds | Should -Be @('preexisting-id-1')
+      # 3. POST omitting ID with NO recoverable ID on readback must fail closed (never omit created ID)
+      $unrecState = @{ Baseline = $baseline; GraphSpId = $graphSpId; Roles = $roles }
+      $unrecoverableInvoker = {
+        param($method, $uri, $tenant, $body)
+        if ($uri.StartsWith('https://graph.microsoft.com/v1.0/servicePrincipals?')) {
+          return [pscustomobject]@{ value = @([pscustomobject]@{ id = $unrecState.GraphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $unrecState.Roles }) }
+        }
+        if ($method -eq 'POST') { return [pscustomobject]@{} }
+        return [pscustomobject]@{ value = $unrecState.Baseline }
+      }.GetNewClosure()
+      { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId $principalId -Plan $plan `
+          -ExpectedPreExistingAssignments $baseline -InvokeRequest $unrecoverableInvoker } | Should -Throw '*no recoverable assignment ID*'
+    }
+    finally {
+      Remove-Module Maester-GraphConsent -Force -ErrorAction SilentlyContinue
     }
   }
 

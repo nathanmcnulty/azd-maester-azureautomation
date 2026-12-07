@@ -22,11 +22,21 @@ Execute this plan only in an explicitly authorized, disposable environment under
 
 ## 2. Runbook, package, and identity readback + reviewed Graph consent
 
-1. Provision the disposable lab infrastructure (`azd provision`) with `Run-AzdPostProvision.ps1 -PlanOnly` (the actual post-provision wrapper) first:
-   - Confirm `-PlanOnly` exits before any Azure, Graph, Storage RBAC, validation, or summary write (in both fresh and preservation modes).
+1. Provision the disposable lab infrastructure (`azd provision`) with `MAESTER_PLAN_ONLY=true` set in the environment first (the `azure.yaml` postprovision hook passes no `-PlanOnly` CLI argument, so `MAESTER_PLAN_ONLY=true` selects `Run-AzdPostProvision.ps1`'s plan branch; note that ARM provision itself still deploys infrastructure):
+   ```powershell
+   $env:MAESTER_PLAN_ONLY = 'true'
+   azd provision
+   ```
+   - Confirm the wrapper exits before any postprovision Azure, Graph, Storage RBAC, validation, or summary write (in both fresh and preservation modes).
    - Record the emitted Graph consent plan JSON and `planHash` for the Automation managed identity `principalId` in the selected tenant, including `existing`, `preExistingExtra`, and `missing` deltas computed from the complete paginated Graph inventory.
    - Confirm `desired` contains only the 8 `Minimal` read-only roles (or 19 `Extended` read-only roles if selected), `includeMailSend = false`, and `removalPolicy = 'PreserveExistingGrants'`.
-2. Approve the exact plan hash (`azd env set MAESTER_APPROVED_GRAPH_PLAN_HASH <planHash>`) and complete `Run-AzdPostProvision.ps1` (normal publish and schedule attachment path). Confirm only the approved `missing` delta was posted and `GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS` is recorded separately from `GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS`.
+2. Approve the exact plan hash, clear `MAESTER_PLAN_ONLY`, and complete the apply path via `Run-AzdPostProvision.ps1`:
+   ```powershell
+   azd env set MAESTER_APPROVED_GRAPH_PLAN_HASH <planHash>
+   Remove-Item Env:MAESTER_PLAN_ONLY -ErrorAction SilentlyContinue
+   ./scripts/Run-AzdPostProvision.ps1
+   ```
+   Confirm only the approved `missing` delta was posted, live full-inventory drift check passed, and `GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS` was durably recorded on each POST separately from `GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS`.
 3. Perform exact ARM and Graph readback:
    - **Packages**: `GET .../runtimeEnvironments/PowerShell-76-Maester-300/packages?api-version=2024-10-23` -> verify `Succeeded` provisioning state, exact versions, and absence of `Pester`.
    - **Runbook**: `GET .../runbooks/maester-runbook?api-version=2024-10-23` and `.../content?api-version=2024-10-23` -> verify `state == 'Published'`, `runtimeEnvironment == 'PowerShell-76-Maester-300'`, and BOM/CRLF-normalized SHA-256 matches local `scripts/Invoke-MaesterAutomationRunbook.ps1`.
@@ -59,26 +69,32 @@ Execute this plan only in an explicitly authorized, disposable environment under
      -ResourceGroupName $env:AZURE_RESOURCE_GROUP `
      -AutomationAccountName "aa-$($env:AZURE_ENV_NAME)" `
      -ExpectStorage `
+     -VerifyStorageReadback `
+     -StorageAccountName $env:STORAGE_ACCOUNT_NAME `
      -PassThru
    ```
    (Add `-ExpectExchangeImport`, `-ExpectTeamsImport`, and/or `-ExpectAzure` for each enabled optional workload.)
+   - `-ExpectStorage` verifies the job receipt's publication status and archive filename pattern (`Evidence.StorageReceiptVerified == true`, `Evidence.StorageReadbackVerified == false`).
+   - `-VerifyStorageReadback` executes a **distinct authenticated storage readback acceptance check** (`Test-AutomationStorageReadback`) and returns `StorageReadback` (`Kind == 'Maester.StorageReadbackEvidence'`, `StorageReadbackVerified == true`) separately from job-output receipt validation.
    - Verify job finishes `Completed`, job-specific `/jobs/{jobId}/runbookContent` matches local source, and `Evidence.Receipt` passes strict validation:
      - `RequestedJobId` equals Job 2's GUID
      - `Runtime.PesterLoaded == false` and `Runtime.Packages.Maester == '3.0.0'`
      - `Assessment.CatalogVersion == '3.0.0'`, `ReportSchemaVersion == '2.1'`
      - `Counts.ErrorCount == 0` and `(PassedCount + FailedCount + InvestigateCount) > 0`
-     - `Assessment.Workloads.Entra.CompletedCount > 0` (and `Connected == true`, `CompletedCount > 0` for each enabled integration) plus recorded `SkipReasons`
+     - `Assessment.Workloads.Entra.CompletedCount > 0` (catalog-backed `Graph` / Entra rows only — non-Entra rows such as `AD-CFG-01` do not satisfy the Entra gate) and `Connected == true`, `CompletedCount > 0` for each enabled integration, plus recorded `SkipReasons`
      - `Publication.Archive == 'Published'`, `Publication.ArchiveBlobName` non-empty, `Publication.Latest == 'Published'`, `Publication.Mail == 'Disabled'`
 
-## 5. Report bytes and receipt verification (both blobs required)
+## 5. Report bytes and receipt verification (distinct authenticated readback result)
 
-1. Download **both** `latest/latest.html` and the matching `archive/<ArchiveBlobName>` (`maester-report-<timestamp>.html.gz`) from the lab storage account (`stmaester...`).
-2. Verify blob metadata (`Content-Type: text/html` on `latest.html`; `Content-Type: application/gzip` and `Content-Encoding: gzip` on the archive blob).
-3. Compute SHA-256 of `latest.html` and of the gzip-decompressed archive blob; verify **both** match `Evidence.Receipt.Assessment.ReportSha256` byte-for-byte.
+1. Verify `StorageReadback` from `-VerifyStorageReadback` (or invoke `Test-AutomationStorageReadback` directly) against **both** `latest/latest.html` and the matching `archive/<ArchiveBlobName>` (`maester-report-<timestamp>.html.gz`) in the lab storage account (`stmaester...`).
+2. Confirm blob metadata (`Content-Type: text/html` on `latest.html`; `Content-Type: application/gzip` and `Content-Encoding: gzip` on the archive blob).
+3. Confirm `StorageReadback.LatestSha256` and `StorageReadback.ArchiveDecompressedSha256` **both** match `Evidence.Receipt.Assessment.ReportSha256` byte-for-byte.
 4. Confirm no JSON or JUnit files were uploaded to storage containers.
 5. If optional Web App was enabled, verify `index.html` bytes match `ReportSha256` and Easy Auth restricts access to the configured security group.
 
 ## 6. Paired rollback rehearsal to effective 2.2.0
+
+> **Prerequisite — retained exact 2.2.0 baseline:** Paired rollback rehearsal requires starting from a **verified working Maester 2.2.0 deployment** and retaining its actual published 2.2.0 runbook source + `PowerShell-76-Maester` runtime environment pair. A fresh Maester 3.0.0 deployment supplies no 2.2.0 baseline and cannot substitute for an upgrade+rollback rehearsal.
 
 1. Confirm the retained 2.2.0 runtime environment `PowerShell-76-Maester` (containing `Maester 2.2.0` SHA-256 `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c` and `Pester 6.2.0`) remained untouched alongside `PowerShell-76-Maester-300`.
 2. Restore the **actual 2.2.0 published runbook bytes** (captured pre-upgrade / from `origin/main` via draft upload + publish) and rebind `maester-runbook` via runtime-only PATCH (`api-version=2024-10-23`, body `{"properties":{"runtimeEnvironment":"PowerShell-76-Maester"}}`) as a **pair**.

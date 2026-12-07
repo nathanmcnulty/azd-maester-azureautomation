@@ -420,4 +420,75 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       $setupText | Should -Match 'INCLUDE_MAIL_SEND'
     }
   }
+
+  Context 'Encrypted MailRecipient guard and distinct authenticated storage readback' {
+    It 'fails closed when Automation variable MailRecipient is encrypted and its value is hidden' {
+      $encryptedVar = [pscustomobject]@{
+        name       = 'MailRecipient'
+        properties = [pscustomobject]@{ isEncrypted = $true; value = $null }
+      }
+      { Assert-Maester300UpgradeCompatibility `
+          -EnvironmentValues @{} `
+          -RuntimeEnvironmentName 'PowerShell-76-Maester-300' `
+          -HasExistingAccount $true `
+          -AllowMaester300Migration $true `
+          -Variables @($encryptedVar) `
+          -PublishedContent '# v2' `
+          -LocalContent '# v3' `
+          -Stage 'preprovision' } | Should -Throw '*compatibility.v3.existingVariableMailUnsupported*encrypted*'
+    }
+
+    It 'verifies distinct authenticated archive and latest blob readback against receipt ReportSha256 and rejects tampered bytes or metadata' {
+      $reportBytes = [Text.Encoding]::UTF8.GetBytes('<!doctype html><html><body>verified</body></html>')
+      $expectedSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($reportBytes)).ToLowerInvariant()
+      $ms = [IO.MemoryStream]::new()
+      try {
+        $gz = [IO.Compression.GzipStream]::new($ms, [IO.Compression.CompressionMode]::Compress, $true)
+        try { $gz.Write($reportBytes, 0, $reportBytes.Length) } finally { $gz.Dispose() }
+        $gzBytes = $ms.ToArray()
+      }
+      finally { $ms.Dispose() }
+
+      $readback = Test-AutomationStorageReadback `
+        -StorageAccountName 'stmaesterlab01' `
+        -ArchiveBlobName 'maester-report-2026-12-07-040000.html.gz' `
+        -ExpectedReportSha256 $expectedSha `
+        -FetchBlob {
+          param($container, $blob)
+          if ($container -eq 'latest' -and $blob -eq 'latest.html') {
+            return [pscustomobject]@{ Bytes = $reportBytes; ContentType = 'text/html'; ContentEncoding = '' }
+          }
+          if ($container -eq 'archive' -and $blob -eq 'maester-report-2026-12-07-040000.html.gz') {
+            return [pscustomobject]@{ Bytes = $gzBytes; ContentType = 'application/gzip'; ContentEncoding = 'gzip' }
+          }
+          throw "Unexpected blob $container/$blob"
+        }
+      $readback.Kind | Should -BeExactly 'Maester.StorageReadbackEvidence'
+      $readback.StorageReadbackVerified | Should -BeTrue
+      $readback.LatestSha256 | Should -BeExactly $expectedSha
+      $readback.ArchiveDecompressedSha256 | Should -BeExactly $expectedSha
+
+      # Reject mismatched latest.html bytes
+      { Test-AutomationStorageReadback `
+          -StorageAccountName 'stmaesterlab01' `
+          -ArchiveBlobName 'maester-report-2026-12-07-040000.html.gz' `
+          -ExpectedReportSha256 $expectedSha `
+          -FetchBlob {
+            param($container, $blob)
+            if ($container -eq 'latest') { return [pscustomobject]@{ Bytes = [Text.Encoding]::UTF8.GetBytes('<html>tampered</html>'); ContentType = 'text/html'; ContentEncoding = '' } }
+            return [pscustomobject]@{ Bytes = $gzBytes; ContentType = 'application/gzip'; ContentEncoding = 'gzip' }
+          } } | Should -Throw '*storageReadback.latestHashMismatch*'
+
+      # Reject missing gzip Content-Encoding on archive
+      { Test-AutomationStorageReadback `
+          -StorageAccountName 'stmaesterlab01' `
+          -ArchiveBlobName 'maester-report-2026-12-07-040000.html.gz' `
+          -ExpectedReportSha256 $expectedSha `
+          -FetchBlob {
+            param($container, $blob)
+            if ($container -eq 'latest') { return [pscustomobject]@{ Bytes = $reportBytes; ContentType = 'text/html'; ContentEncoding = '' } }
+            return [pscustomobject]@{ Bytes = $gzBytes; ContentType = 'application/gzip'; ContentEncoding = '' }
+          } } | Should -Throw '*storageReadback.archiveContentEncoding*'
+    }
+  }
 }

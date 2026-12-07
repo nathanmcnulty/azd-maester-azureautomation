@@ -240,8 +240,9 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
     $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
     $global:upgradeFixture.GraphMockAssignments = [pscustomobject]@{ value = $assignmentObjects }
     $global:upgradeFixture.GraphMockReturnUser = [bool]$ReturnSignedInUser
+    $global:upgradeFixture.GrantedAppRoleValues = @()
     Mock Invoke-GraphRestRequest {
-      param($Method, $Uri, $TenantId)
+      param($Method, $Uri, $TenantId, $Body)
       $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
       if ($Uri -like '*/me?*') {
         if ($global:upgradeFixture.GraphMockReturnUser) {
@@ -250,6 +251,12 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
         return $null
       }
       if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $global:upgradeFixture.GraphGrantCalls++
+        $roleVal = ([string]$Body.appRoleId) -replace '^role-', ''
+        $global:upgradeFixture.GrantedAppRoleValues += $roleVal
+        return [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+      }
       if ($Uri -like '*/appRoleAssignments*') { return $global:upgradeFixture.GraphMockAssignments }
       return $null
     }
@@ -973,9 +980,11 @@ Describe 'Existing upgrade postdeployment preservation' {
     Set-UpgradeRawJobSchedule
     Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
     Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# older published content'
+    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# older published content')))
     Invoke-UpgradeSetup
     Invoke-UpgradeSetup
     @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' }).Count | Should -Be 1
@@ -992,9 +1001,11 @@ Describe 'Existing upgrade postdeployment preservation' {
 
   It 'checks complete live schedule runbook and association inventories before the first publication write' {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
     Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# old'
+    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# old')))
     Invoke-UpgradeSetup
     $firstWrite = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^(PUT|POST) |^azd env set' })
     $firstWrite | Should -BeGreaterThan 0
@@ -1005,13 +1016,36 @@ Describe 'Existing upgrade postdeployment preservation' {
 
   It 'leaves the live association and receipts unchanged when authorized local publication fails' {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
     Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.PublishedContent = '# old'
+    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# old')))
     $global:upgradeFixture.FailPublication = $true
     { Invoke-UpgradeSetup } | Should -Throw '*simulated local publication failure*'
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match 'azd env set -e test AUTOMATION_OWNED_'
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
+  }
+
+  It 'blocks replacing changed published runbook in normal mode without AUTOMATION_MIGRATE_MAESTER_300=true' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    Set-UpgradeGraphInventoryMock
+    $global:upgradeFixture.PublishedContent = '# older published content'
+    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# older published content')))
+    { Invoke-UpgradeSetup } | Should -Throw '*compatibility.v3.explicitMigrationRequired*'
+    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' -or $_ -like 'POST */publish?*' }).Count | Should -Be 0
+  }
+
+  It 'blocks replacing published runbook when source changed between preflight and apply' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    Set-UpgradeGraphInventoryMock
+    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# preflight version')))
+    $global:upgradeFixture.PublishedContent = '# changed after preflight'
+    { Invoke-UpgradeSetup } | Should -Throw '*compatibility.v3.publishedSourceChanged*'
+    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' -or $_ -like 'POST */publish?*' }).Count | Should -Be 0
   }
 
   It 'fails before mutation for malformed explicit mode values' -ForEach @('yes', '1', ' true ') {
@@ -1326,7 +1360,7 @@ Describe 'Existing upgrade postdeployment preservation' {
       return [pscustomobject]@{ value = @() }
     }
     Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash
-    $global:upgradeFixture.GraphGrantCalls | Should -Be 1
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 18
     $global:upgradeFixture.GrantedAppRoleValues.Count | Should -Be 18
     $global:upgradeFixture.GrantedAppRoleValues | Should -Not -Contain 'Directory.Read.All'
     $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'created-'

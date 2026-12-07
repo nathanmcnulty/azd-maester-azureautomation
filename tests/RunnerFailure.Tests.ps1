@@ -62,23 +62,31 @@ function New-TestReport {
 function New-BoundHtmlReport {
   param($Report)
   $json = $Report | ConvertTo-Json -Depth 10 -Compress
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-  return "<!doctype html><html><body><div id=`"root`"></div><script id=`"report-data`" type=`"application/json`">$b64</script></body></html>"
+  $utf8Bytes = [Text.Encoding]::UTF8.GetBytes($json)
+  $ms = [IO.MemoryStream]::new()
+  try {
+    $gz = [IO.Compression.GzipStream]::new($ms, [IO.Compression.CompressionMode]::Compress, $true)
+    try { $gz.Write($utf8Bytes, 0, $utf8Bytes.Length) } finally { $gz.Dispose() }
+    $b64 = [Convert]::ToBase64String($ms.ToArray())
+  }
+  finally { $ms.Dispose() }
+  return "<!doctype html><html><body><div id=`"root`"></div><script type=`"application/octet-stream`" id=`"maester-report-data`" data-encoding=`"gzip+base64`">$b64</script></body></html>"
 }
 
 function New-BoundJunitXml {
   param($Report)
   $cases = foreach ($t in @($Report.Tests)) {
+    if ($t.Result -ceq 'NotRun') { continue }
     $cls = if ($t.PSObject.Properties['Block'] -and $t.Block) { [Security.SecurityElement]::Escape([string]$t.Block) } else { 'Entra' }
     $name = if ($t.PSObject.Properties['Name'] -and $t.Name) { [Security.SecurityElement]::Escape("$cls.$($t.Name)") } else { [Security.SecurityElement]::Escape([string]$t.Id) }
     switch ($t.Result) {
       'Failed'  { "<testcase classname=`"$cls`" name=`"$name`"><failure message=`"finding`"/></testcase>" }
       'Skipped' { "<testcase classname=`"$cls`" name=`"$name`"><skipped message=`"skipped`"/></testcase>" }
-      'NotRun'  { "<testcase classname=`"$cls`" name=`"$name`"><skipped message=`"notrun`"/></testcase>" }
       default   { "<testcase classname=`"$cls`" name=`"$name`"/>" }
     }
   }
-  return "<testsuites><testsuite name=`"Maester`" tests=`"$($Report.Tests.Count)`" errors=`"0`">$($cases -join '')</testsuite></testsuites>"
+  $caseList = @($cases)
+  return "<testsuites><testsuite name=`"Maester`" tests=`"$($caseList.Count)`" errors=`"0`">$($caseList -join '')</testsuite></testsuites>"
 }
 
 function Invoke-Maester {
@@ -113,6 +121,11 @@ function Invoke-Maester {
         [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
       )
     }
+    'ad-only-row' {
+      @(
+        [pscustomobject]@{ Id = 'AD-CFG-01'; Block = 'Active Directory'; Name = 'AD-CFG-01: Tombstone'; Service = @('ActiveDirectory'); Tag = @(); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+      )
+    }
     default {
       @(
         [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
@@ -124,6 +137,10 @@ function Invoke-Maester {
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     $html = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-html' { '<html>exact security finding</html>' }
+      'legacy-uncompressed-html' {
+        $rawB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($report | ConvertTo-Json -Depth 10 -Compress)))
+        "<!doctype html><html><body><script id=`"report-data`">$rawB64</script></body></html>"
+      }
       'mismatched-html' {
         $otherReport = New-TestReport -Tests @([pscustomobject]@{ Id = 'MT.9999'; Block = 'Entra'; Name = 'Other'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null })
         New-BoundHtmlReport -Report $otherReport
@@ -133,6 +150,7 @@ function Invoke-Maester {
     $junit = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-junit' { '<testsuites><testsuite tests="2"/></testsuites>' }
       'mismatched-junit' { '<testsuites><testsuite tests="2" errors="0"><testcase classname="Entra" name="Entra.MT.1001: Check 1"/><testcase classname="Entra" name="Entra.MT.1002: Check 2"/></testsuite></testsuites>' }
+      'reused-junit' { '<testsuites><testsuite tests="2" errors="0"><testcase classname="Entra" name="Entra.MT.1001: Check 1"/><testcase classname="Entra" name="Entra.MT.1001: Check 1"><failure message="finding"/></testcase></testsuite></testsuites>' }
       default { New-BoundJunitXml -Report $report }
     }
     Set-Content -LiteralPath $OutputHtmlFile -Value $html
@@ -143,11 +161,23 @@ function Invoke-Maester {
 }
 
 function Get-PlainToken { 'test-token' }
-function Compress-GzipFile { param($InputPath, $OutputPath) Set-Content -LiteralPath $OutputPath -Value 'gz' }
+function Compress-GzipFile {
+  param($InputPath, [byte[]]$InputBytes, $OutputPath)
+  if ($InputBytes) {
+    Set-Content -LiteralPath (Join-Path $tempRoot 'archive-source-sha256') -Value ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($InputBytes)).ToLowerInvariant())
+  }
+  Set-Content -LiteralPath $OutputPath -Value 'gz'
+}
 function Set-BlobContent {
-  param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
+  param($AccountName, $Container, $BlobName, $SourcePath, [byte[]]$SourceBytes, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
   if ($BlobName -eq 'latest.html') {
-    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-source-path') -Value $SourcePath
+    if ($SourceBytes) {
+      [IO.File]::WriteAllBytes((Join-Path $tempRoot 'latest-published-bytes.html'), $SourceBytes)
+      Set-Content -LiteralPath (Join-Path $tempRoot 'latest-source-sha256') -Value ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SourceBytes)).ToLowerInvariant())
+    }
+    elseif ($SourcePath) {
+      Set-Content -LiteralPath (Join-Path $tempRoot 'latest-source-path') -Value $SourcePath
+    }
     if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
   }
 }
@@ -240,8 +270,9 @@ function Set-BlobContent {
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
   }
 
-  It 'rejects arbitrary or mismatched HTML report content before publication' -ForEach @(
-    @{ Mode = 'arbitrary-html'; Pattern = 'missing a unique embedded report-data payload' }
+  It 'rejects arbitrary, legacy-uncompressed, or mismatched HTML report content before publication' -ForEach @(
+    @{ Mode = 'arbitrary-html'; Pattern = 'missing a unique embedded maester-report-data' }
+    @{ Mode = 'legacy-uncompressed-html'; Pattern = 'missing a unique embedded maester-report-data' }
     @{ Mode = 'mismatched-html'; Pattern = 'HTML rows disagree with the returned result' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
@@ -252,12 +283,13 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Match $Pattern
-    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
   }
 
-  It 'rejects arbitrary or mismatched JUnit XML before publication' -ForEach @(
+  It 'rejects arbitrary, mismatched, or reused JUnit XML before publication' -ForEach @(
     @{ Mode = 'arbitrary-junit'; Pattern = 'testcase count .* disagrees' }
     @{ Mode = 'mismatched-junit'; Pattern = 'outcome counts disagree' }
+    @{ Mode = 'reused-junit'; Pattern = 'missing a distinct matching testcase' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
     $env:RUNNER_TEST_MODE = $Mode
@@ -267,10 +299,22 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Match $Pattern
-    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
   }
 
-  It 'preserves genuine policy findings and publishes the exact validated HTML path without invocation-time mail' {
+  It 'rejects an Active Directory row (AD-CFG-01) from satisfying the Entra workload gate' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'ad-only-row'
+    $env:RUNNER_TEST_MODE = 'ad-only-row'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match "Enabled workload 'Entra' completed zero assessment rows"
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
+  }
+
+  It 'preserves genuine policy findings and publishes the exact validated byte snapshot without invocation-time mail' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'finding'
     $env:RUNNER_TEST_MODE = 'result'
     $env:RUNNER_TEST_STORAGE = 'test-account'
@@ -280,9 +324,12 @@ function Set-BlobContent {
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
     @($output) -join "`n" | Should -Match 'Invocation-time MailRecipient is disabled'
-    $publishedPath = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') -Raw).Trim()
-    $publishedPath | Should -BeExactly (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'maester-report.html')
-    Get-Content -LiteralPath $publishedPath -Raw | Should -Match 'report-data'
+    $latestSha = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') -Raw).Trim()
+    $archiveSha = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'archive-source-sha256') -Raw).Trim()
+    $latestSha | Should -BeExactly $archiveSha
+    $expectedSha = (Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'maester-report.html') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $latestSha | Should -BeExactly $expectedSha
+    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html') -Raw | Should -Match 'maester-report-data'
   }
 
   It 'exits nonzero when publishing the latest report fails' {
@@ -293,7 +340,7 @@ function Set-BlobContent {
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
-    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-path') | Should -BeTrue
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeTrue
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS'
   }
 

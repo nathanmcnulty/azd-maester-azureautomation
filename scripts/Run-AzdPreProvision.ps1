@@ -149,6 +149,7 @@ $runbooks2024 = @()
 $runtimeEnvironments = @()
 $targetRuntimePackages = @()
 $publishedContent = ''
+$publishedHash = ''
 $localContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
 if ($account) {
   if (-not $ownership.OwnedJobScheduleId) {
@@ -259,6 +260,9 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_JOB_S
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_RUNTIME_ENVIRONMENT_NAME' -Value $runtimeEnvironmentName
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_EXISTING_RESOURCES' -Value $verifiedResources.Existing.ToString().ToLowerInvariant()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_UPGRADE_PRESERVE_ACCESS' -Value $preserveUpgradeAccess.ToString().ToLowerInvariant()
+if (-not [string]::IsNullOrWhiteSpace($publishedHash)) {
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_PREFLIGHT_RUNBOOK_SHA256' -Value $publishedHash
+}
 # Runtime-only upgrades never create an Automation account or consume account quota.
 if ($preserveUpgradeAccess) {
   Write-Host 'Skipping account-creation quota check for verified runtime-only upgrade.'

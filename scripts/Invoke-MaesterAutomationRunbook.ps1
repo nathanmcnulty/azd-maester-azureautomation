@@ -117,7 +117,8 @@ function Assert-MaesterNativeAssessmentResult {
     [Parameter(Mandatory)][string]$OutputJunitPath,
     [string[]]$RequestedTestIds = @(),
     [string[]]$EnabledWorkloads = @('Entra'),
-    [hashtable]$WorkloadConnections = @{ Entra = $true }
+    [hashtable]$WorkloadConnections = @{ Entra = $true },
+    [ref]$VerifiedReportBytes
   )
 
   $ordinal = [StringComparer]::Ordinal
@@ -217,15 +218,65 @@ function Assert-MaesterNativeAssessmentResult {
     }
   }
 
+  $maesterMod = Get-Module -Name Maester | Where-Object { $_.Version -eq [version]'3.0.0' } | Select-Object -First 1
+  $catalogById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ($maesterMod) {
+    $catalogPath = Join-Path $maesterMod.ModuleBase 'Maester.TestCatalog.json'
+    if (-not (Test-Path -LiteralPath $catalogPath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $catalogPath -Algorithm SHA256).Hash -cne 'DC4546EECD832CA249893D7FF64211AA89FFCF7DB6FEF7194CB0300964AAED0A') {
+      throw 'Maester 3.0.0 Maester.TestCatalog.json failed integrity verification.'
+    }
+    $catalogObj = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $catalogPath -Raw) -ErrorAction Stop
+    foreach ($entry in @($catalogObj.tests)) {
+      if ($entry -and $entry.PSObject.Properties['Id'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.Id)) {
+        $catalogById[[string]$entry.Id] = $entry
+      }
+    }
+  }
+
   function Resolve-RowWorkload {
     param($Row)
+    $catEntry = $null
+    if ($catalogById.Count -gt 0 -and $Row.PSObject.Properties['Id'] -and $Row.Id -is [string]) {
+      [void]$catalogById.TryGetValue($Row.Id, [ref]$catEntry)
+    }
+
+    $services = [Collections.Generic.List[string]]::new()
+    if ($null -ne $catEntry -and $catEntry.PSObject.Properties['Service'] -and $null -ne $catEntry.Service) {
+      foreach ($s in @($catEntry.Service)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $services.Add([string]$s) }
+      }
+    }
+    elseif ($Row.PSObject.Properties['Service'] -and $null -ne $Row.Service) {
+      foreach ($s in @($Row.Service)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $services.Add([string]$s) }
+      }
+    }
+
+    if ($services.Count -gt 0) {
+      if ($services -contains 'Teams') { return 'Teams' }
+      if ($services -contains 'ExchangeOnline' -or $services -contains 'SecurityCompliance') { return 'Exchange' }
+      if ($services -contains 'Azure') { return 'Azure' }
+      if ($services -contains 'Graph') { return 'Entra' }
+      return $services[0]
+    }
+
+    $product = if ($null -ne $catEntry -and $catEntry.PSObject.Properties['Product'] -and $catEntry.Product -is [string]) { $catEntry.Product } else { '' }
+    if ($product -ieq 'teams') { return 'Teams' }
+    if ($product -ieq 'exchange') { return 'Exchange' }
+    if ($product -ieq 'azure') { return 'Azure' }
+    if ($product -ieq 'entra') { return 'Entra' }
+    if ($product -ieq 'ad') { return 'ActiveDirectory' }
+
     $block = if ($Row.PSObject.Properties['Block'] -and $Row.Block -is [string]) { $Row.Block } else { '' }
     $tags = if ($Row.PSObject.Properties['Tag'] -and $null -ne $Row.Tag) { @($Row.Tag | ForEach-Object { [string]$_ }) } else { @() }
     $joined = ($block + ' ' + ($tags -join ' ')).Trim()
-    if ($joined -match '(?i)\b(Exchange|EXO|ExchangeOnline|Defender|Compliance|IPPS)\b') { return 'Exchange' }
     if ($joined -match '(?i)\b(Teams|MicrosoftTeams)\b') { return 'Teams' }
+    if ($joined -match '(?i)\b(Exchange|EXO|ExchangeOnline|Defender|Compliance|IPPS)\b') { return 'Exchange' }
     if ($joined -match '(?i)\b(Azure|CIS\.Azure)\b') { return 'Azure' }
-    return 'Entra'
+    if ($joined -match '(?i)\b(Active\s+Directory|ActiveDirectory)\b') { return 'ActiveDirectory' }
+    if ($joined -match '(?i)\b(Entra|EntraID|EIDSCA|Graph|MicrosoftGraph)\b') { return 'Entra' }
+    return 'Other'
   }
 
   $invocationErrors = @($RawOutput | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
@@ -269,27 +320,53 @@ function Assert-MaesterNativeAssessmentResult {
     throw 'Pester loaded during native Maester 3.0.0 execution.'
   }
 
-  # Bind the HTML artifact to the validated run: require a single embedded report-data element
-  # whose Base64 UTF-8 JSON payload strictly matches the validated report rows and counts.
-  $htmlText = Get-Content -LiteralPath $OutputHtmlPath -Raw -Encoding utf8
-  $reportDataMatches = [regex]::Matches($htmlText, '<script\b[^>]*\bid\s*=\s*["'']report-data["''][^>]*>(?<data>[^<]+)</script>', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  # Read the HTML artifact into a single immutable byte snapshot so validation, hashing,
+  # archive compression, latest.html upload, and Web App publishing all use identical bytes.
+  $htmlBytes = [IO.File]::ReadAllBytes($OutputHtmlPath)
+  $reportSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($htmlBytes)).ToLowerInvariant()
+  $htmlText = [Text.Encoding]::UTF8.GetString($htmlBytes)
+
+  # Bind the HTML artifact to the validated run using the real Maester 3.0.0 contract:
+  # a unique <script id="maester-report-data" data-encoding="gzip+base64"> payload whose
+  # gunzipped UTF-8 JSON strictly matches the validated report rows and counts.
+  $reportDataMatches = [regex]::Matches(
+    $htmlText,
+    '<script\b(?<attrs1>[^>]*)\bid\s*=\s*["'']maester-report-data["''](?<attrs2>[^>]*)>(?<data>[^<]+)</script>',
+    [Text.RegularExpressions.RegexOptions]::IgnoreCase
+  )
   if ($reportDataMatches.Count -ne 1) {
-    throw 'Maester HTML report is missing a unique embedded report-data payload.'
+    throw 'Maester HTML report is missing a unique embedded maester-report-data payload.'
+  }
+  $scriptAttrs = $reportDataMatches[0].Groups['attrs1'].Value + ' ' + $reportDataMatches[0].Groups['attrs2'].Value
+  if ($scriptAttrs -notmatch '(?i)\bdata-encoding\s*=\s*["'']gzip\+base64["'']') {
+    throw 'Maester HTML report embedded maester-report-data payload must declare data-encoding="gzip+base64".'
   }
   $encodedReportData = $reportDataMatches[0].Groups['data'].Value.Trim()
   try {
-    $decodedHtmlJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedReportData))
+    $compressedBytes = [Convert]::FromBase64String($encodedReportData)
+    $msIn = [IO.MemoryStream]::new($compressedBytes, $false)
+    try {
+      $gzStream = [IO.Compression.GzipStream]::new($msIn, [IO.Compression.CompressionMode]::Decompress)
+      try {
+        $sr = [IO.StreamReader]::new($gzStream, [Text.Encoding]::UTF8)
+        try {
+          $decodedHtmlJson = $sr.ReadToEnd()
+        }
+        finally { $sr.Dispose() }
+      }
+      finally { $gzStream.Dispose() }
+    }
+    finally { $msIn.Dispose() }
     $htmlReportObject = ConvertFrom-Json -InputObject $decodedHtmlJson -NoEnumerate -ErrorAction Stop
   }
   catch {
-    throw "Maester HTML report embedded report-data payload could not be decoded: $($_.Exception.Message)"
+    throw "Maester HTML report embedded maester-report-data payload could not be decoded: $($_.Exception.Message)"
   }
   $parsedHtml = ConvertFrom-StrictMaesterReport -Report $htmlReportObject -Source 'HTML'
   Assert-StrictReportMatch -Expected $parsedResult -Actual $parsedHtml -Source 'HTML'
 
   # When running with the real pinned Maester 3.0.0 module, also verify exact template rendering
-  # and JUnit XML writer agreement (Container #69 pattern).
-  $maesterMod = Get-Module -Name Maester | Where-Object { $_.Version -eq [version]'3.0.0' } | Select-Object -First 1
+  # against the same immutable byte snapshot (Container #69 pattern).
   if ($maesterMod) {
     $templatePath = Join-Path $maesterMod.ModuleBase 'assets/ReportTemplate.html'
     if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf) -or
@@ -298,31 +375,60 @@ function Assert-MaesterNativeAssessmentResult {
     }
     if (Get-Command -Name 'Maester\Get-MtHtmlReport' -ErrorAction SilentlyContinue) {
       $expectedHtml = Maester\Get-MtHtmlReport -MaesterResults $result -RedactUserIdentity None
-      $expectedHtmlHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedHtml + [Environment]::NewLine)))
-      $actualHtmlHash = (Get-FileHash -LiteralPath $OutputHtmlPath -Algorithm SHA256).Hash
-      if ($actualHtmlHash -cne $expectedHtmlHash) {
+      $expectedHtmlHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedHtml + [Environment]::NewLine))).ToLowerInvariant()
+      if ($reportSha256 -cne $expectedHtmlHash) {
         throw 'Maester HTML report bytes disagree with the validated run.'
       }
     }
   }
 
-  # Safely parse and bind the JUnit XML artifact (prohibiting DTD/external entity resolution).
+  # Read the JUnit XML artifact once into bytes, verify exact agreement with the pinned
+  # Maester 3.0.0 writer when loaded, and perform strict one-to-one testcase reconciliation.
+  $junitBytes = [IO.File]::ReadAllBytes($OutputJunitPath)
+  $junitSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($junitBytes)).ToLowerInvariant()
+
+  if ($maesterMod) {
+    $expectedJunitPath = Join-Path ([IO.Path]::GetDirectoryName($OutputJunitPath)) ([IO.Path]::GetRandomFileName())
+    try {
+      & $maesterMod {
+        param($Result, $Path)
+        Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+      } $result $expectedJunitPath
+      $expectedJunitHash = (Get-FileHash -LiteralPath $expectedJunitPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($junitSha256 -cne $expectedJunitHash) {
+        throw 'Maester JUnit XML bytes disagree with the pinned Maester 3.0.0 writer.'
+      }
+    }
+    finally {
+      if (Test-Path -LiteralPath $expectedJunitPath) { Remove-Item -LiteralPath $expectedJunitPath -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
+  # Safely parse and bind the JUnit XML artifact from the exact hashed byte snapshot
+  # (prohibiting DTD/external entity resolution).
   $xmlSettings = [Xml.XmlReaderSettings]::new()
   $xmlSettings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
   $xmlSettings.XmlResolver = $null
   $junitDoc = [Xml.XmlDocument]::new()
   $junitDoc.XmlResolver = $null
-  $xmlReader = [Xml.XmlReader]::Create($OutputJunitPath, $xmlSettings)
+  $junitMs = [IO.MemoryStream]::new($junitBytes, $false)
   try {
-    $junitDoc.Load($xmlReader)
+    $xmlReader = [Xml.XmlReader]::Create($junitMs, $xmlSettings)
+    try {
+      $junitDoc.Load($xmlReader)
+    }
+    finally {
+      $xmlReader.Dispose()
+    }
   }
   finally {
-    $xmlReader.Dispose()
+    $junitMs.Dispose()
   }
 
+  $expectedJunitRows = @($parsedResult.Rows.Values | Where-Object { $_.Result -cne 'NotRun' })
   $testCases = @($junitDoc.SelectNodes('//testcase'))
-  if ($testCases.Count -ne [int]$parsedResult.Counts.TotalCount) {
-    throw "Maester JUnit XML testcase count ($($testCases.Count)) disagrees with validated TotalCount ($($parsedResult.Counts.TotalCount))."
+  if ($testCases.Count -ne $expectedJunitRows.Count) {
+    throw "Maester JUnit XML testcase count ($($testCases.Count)) disagrees with validated non-NotRun count ($($expectedJunitRows.Count))."
   }
   $junitErrorNodes = @($junitDoc.SelectNodes('//testcase/error'))
   if ($junitErrorNodes.Count -gt 0) {
@@ -341,57 +447,92 @@ function Assert-MaesterNativeAssessmentResult {
   $junitFailures = 0
   $junitSkipped = 0
   $junitPassed = 0
-  $junitCaseByKey = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-  $junitCaseList = [Collections.Generic.List[object]]::new()
+  $junitCaseBuckets = [Collections.Generic.Dictionary[string, Collections.Generic.List[string]]]::new([StringComparer]::Ordinal)
   foreach ($tc in $testCases) {
     $tcName = [string]$tc.GetAttribute('name')
     $tcClass = [string]$tc.GetAttribute('classname')
     $hasFailure = @($tc.SelectNodes('failure')).Count -gt 0
     $hasSkipped = @($tc.SelectNodes('skipped')).Count -gt 0
     $tcOutcome = if ($hasFailure) { $junitFailures++; 'Failed' } elseif ($hasSkipped) { $junitSkipped++; 'Skipped' } else { $junitPassed++; 'Passed' }
-    $junitCaseList.Add([pscustomobject]@{ Name = $tcName; ClassName = $tcClass; Outcome = $tcOutcome })
-    if (-not [string]::IsNullOrEmpty($tcName)) {
-      $junitCaseByKey["$tcClass|$tcName"] = $tcOutcome
+    if ([string]::IsNullOrEmpty($tcName)) {
+      throw 'Maester JUnit XML contains a testcase with an empty name.'
     }
+    $bucketKey = "$tcClass|$tcName"
+    $bucket = $null
+    if (-not $junitCaseBuckets.TryGetValue($bucketKey, [ref]$bucket)) {
+      $bucket = [Collections.Generic.List[string]]::new()
+      $junitCaseBuckets[$bucketKey] = $bucket
+    }
+    $bucket.Add($tcOutcome)
   }
 
   $c = $parsedResult.Counts
   if ($junitFailures -lt [int]$c.FailedCount -or $junitFailures -gt ([int]$c.FailedCount + [int]$c.InvestigateCount) -or
-      $junitSkipped -lt ([int]$c.SkippedCount + [int]$c.NotRunCount) -or $junitSkipped -gt ([int]$c.SkippedCount + [int]$c.NotRunCount + [int]$c.InvestigateCount) -or
+      $junitSkipped -lt [int]$c.SkippedCount -or $junitSkipped -gt ([int]$c.SkippedCount + [int]$c.InvestigateCount) -or
       $junitPassed -lt [int]$c.PassedCount -or $junitPassed -gt ([int]$c.PassedCount + [int]$c.InvestigateCount)) {
     throw 'Maester JUnit XML outcome counts disagree with the validated run.'
   }
 
-  foreach ($row in $parsedResult.Rows.Values) {
-    $rowBlock = if ($row.PSObject.Properties['Block'] -and $row.Block -is [string]) { $row.Block } else { '' }
-    $rowName = if ($row.PSObject.Properties['Name'] -and $row.Name -is [string]) { $row.Name } else { '' }
-    $matchedOutcome = $null
-    if ($rowBlock -and $rowName -and $junitCaseByKey.ContainsKey("$rowBlock|$rowBlock.$rowName")) {
-      $matchedOutcome = $junitCaseByKey["$rowBlock|$rowBlock.$rowName"]
+  function ConvertTo-XmlSafeKeyPart {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    return [regex]::Replace($Text, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+  }
+
+  # Bind each validated non-NotRun row to one distinct JUnit testcase (exact key, consumed once).
+  foreach ($row in $expectedJunitRows) {
+    $rowBlockRaw = if ($row.PSObject.Properties['Block'] -and $row.Block -is [string]) { $row.Block } else { '' }
+    $rowNameRaw = if ($row.PSObject.Properties['Name'] -and $row.Name -is [string]) { $row.Name } else { '' }
+    $rowBlock = ConvertTo-XmlSafeKeyPart $rowBlockRaw
+    $rowName = ConvertTo-XmlSafeKeyPart $rowNameRaw
+    $candidateKeys = [Collections.Generic.List[string]]::new()
+    if ($rowBlock -and $rowName) {
+      $candidateKeys.Add("$rowBlock|$rowBlock.$rowName")
     }
-    elseif ($junitCaseByKey.ContainsKey("$rowBlock|$($row.Id)")) {
-      $matchedOutcome = $junitCaseByKey["$rowBlock|$($row.Id)"]
+    $candidateKeys.Add("$rowBlock|$(ConvertTo-XmlSafeKeyPart $row.Id)")
+
+    $allowedOutcomes = switch ($row.Result) {
+      'Passed'      { @('Passed') }
+      'Failed'      { @('Failed') }
+      'Skipped'     { @('Skipped') }
+      'Investigate' { @('Passed', 'Failed', 'Skipped') }
+      default       { @() }
     }
-    else {
-      $fallbackMatch = @($junitCaseList | Where-Object {
-        $_.Name -ceq $row.Id -or $_.Name -like "*$($row.Id)*"
-      }) | Select-Object -First 1
-      if ($fallbackMatch) { $matchedOutcome = $fallbackMatch.Outcome }
+
+    $matched = $false
+    $mismatchedOutcome = $null
+    foreach ($key in $candidateKeys) {
+      $bucket = $null
+      if ($junitCaseBuckets.TryGetValue($key, [ref]$bucket) -and $bucket.Count -gt 0) {
+        $foundIndex = -1
+        for ($idx = 0; $idx -lt $bucket.Count; $idx++) {
+          if ($bucket[$idx] -cin $allowedOutcomes) {
+            $foundIndex = $idx
+            break
+          }
+        }
+        if ($foundIndex -ge 0) {
+          $bucket.RemoveAt($foundIndex)
+          $matched = $true
+          break
+        }
+        else {
+          $mismatchedOutcome = $bucket[0]
+        }
+      }
     }
-    if ($null -eq $matchedOutcome) {
-      throw "Maester JUnit XML is missing a matching testcase for '$($row.Id)'."
+    if (-not $matched) {
+      if ($null -ne $mismatchedOutcome) {
+        throw "Maester JUnit XML outcome '$mismatchedOutcome' disagrees with validated result '$($row.Result)' for '$($row.Id)'."
+      }
+      throw "Maester JUnit XML is missing a distinct matching testcase for '$($row.Id)'."
     }
-    $outcomeOk = switch ($row.Result) {
-      'Passed'      { $matchedOutcome -ceq 'Passed' }
-      'Failed'      { $matchedOutcome -ceq 'Failed' }
-      'Skipped'     { $matchedOutcome -ceq 'Skipped' }
-      'NotRun'      { $matchedOutcome -ceq 'Skipped' }
-      'Investigate' { $matchedOutcome -cin @('Passed', 'Failed', 'Skipped') }
-      default       { $false }
-    }
-    if (-not $outcomeOk) {
-      throw "Maester JUnit XML outcome '$matchedOutcome' disagrees with validated result '$($row.Result)' for '$($row.Id)'."
-    }
+  }
+
+  $remainingUnbound = 0
+  foreach ($bucket in $junitCaseBuckets.Values) { $remainingUnbound += $bucket.Count }
+  if ($remainingUnbound -ne 0) {
+    throw "Maester JUnit XML contains $remainingUnbound unbound testcase entries."
   }
 
   # Requested-ID and per-workload coverage + skip reason accounting.
@@ -471,8 +612,9 @@ function Assert-MaesterNativeAssessmentResult {
     }
   }
 
-  $reportSha256 = (Get-FileHash -LiteralPath $OutputHtmlPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  $junitSha256 = (Get-FileHash -LiteralPath $OutputJunitPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($null -ne $VerifiedReportBytes) {
+    $VerifiedReportBytes.Value = $htmlBytes
+  }
 
   [pscustomobject]@{
     CatalogVersion      = [string]$result.CatalogVersion
@@ -514,11 +656,13 @@ function Get-PlainToken {
 }
 
 function Set-BlobContent {
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   param(
     [Parameter(Mandatory = $true)][string]$AccountName,
     [Parameter(Mandatory = $true)][string]$Container,
     [Parameter(Mandatory = $true)][string]$BlobName,
-    [Parameter(Mandatory = $true)][string]$SourcePath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Path')][string]$SourcePath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Bytes')][byte[]]$SourceBytes,
     [Parameter(Mandatory = $true)][string]$StorageToken,
     [Parameter(Mandatory = $true)][string]$ContentType,
     [string]$AccessTier = 'Cool',
@@ -538,41 +682,55 @@ function Set-BlobContent {
     $headers['x-ms-blob-content-encoding'] = $ContentEncoding
   }
 
-  Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+  if ($PSCmdlet.ParameterSetName -eq 'Bytes') {
+    Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -Body $SourceBytes -ContentType $ContentType | Out-Null
+  }
+  else {
+    Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
+  }
 }
 
 function Compress-GzipFile {
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   param(
-    [Parameter(Mandatory = $true)][string]$InputPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Path')][string]$InputPath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Bytes')][byte[]]$InputBytes,
     [Parameter(Mandatory = $true)][string]$OutputPath
   )
 
-  $inputStream = [System.IO.File]::OpenRead($InputPath)
+  $outputStream = [System.IO.File]::Create($OutputPath)
   try {
-    $outputStream = [System.IO.File]::Create($OutputPath)
+    $gzipStream = [System.IO.Compression.GzipStream]::new($outputStream, [System.IO.Compression.CompressionMode]::Compress)
     try {
-      $gzipStream = [System.IO.Compression.GzipStream]::new($outputStream, [System.IO.Compression.CompressionMode]::Compress)
-      try {
-        $inputStream.CopyTo($gzipStream)
+      if ($PSCmdlet.ParameterSetName -eq 'Bytes') {
+        $gzipStream.Write($InputBytes, 0, $InputBytes.Length)
       }
-      finally {
-        $gzipStream.Dispose()
+      else {
+        $inputStream = [System.IO.File]::OpenRead($InputPath)
+        try {
+          $inputStream.CopyTo($gzipStream)
+        }
+        finally {
+          $inputStream.Dispose()
+        }
       }
     }
     finally {
-      $outputStream.Dispose()
+      $gzipStream.Dispose()
     }
   }
   finally {
-    $inputStream.Dispose()
+    $outputStream.Dispose()
   }
 }
 
 function Publish-WebAppContent {
+  [CmdletBinding(DefaultParameterSetName = 'Path')]
   param(
     [Parameter(Mandatory = $true)][string]$AppName,
     [Parameter(Mandatory = $true)][string]$AppResourceGroupName,
-    [Parameter(Mandatory = $true)][string]$SourcePath
+    [Parameter(Mandatory = $true, ParameterSetName = 'Path')][string]$SourcePath,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Bytes')][byte[]]$SourceBytes
   )
 
   # Use ARM bearer token for Kudu VFS API (works with SCM basic auth disabled)
@@ -583,7 +741,12 @@ function Publish-WebAppContent {
   }
 
   $kuduUri = "https://$AppName.scm.azurewebsites.net/api/vfs/site/wwwroot/index.html"
-  Invoke-RestMethod -Method Put -Uri $kuduUri -Headers $kuduHeaders -InFile $SourcePath -ContentType 'text/html' -ErrorAction Stop | Out-Null
+  if ($PSCmdlet.ParameterSetName -eq 'Bytes') {
+    Invoke-RestMethod -Method Put -Uri $kuduUri -Headers $kuduHeaders -Body $SourceBytes -ContentType 'text/html' -ErrorAction Stop | Out-Null
+  }
+  else {
+    Invoke-RestMethod -Method Put -Uri $kuduUri -Headers $kuduHeaders -InFile $SourcePath -ContentType 'text/html' -ErrorAction Stop | Out-Null
+  }
 
   Write-Output "Published latest report to Web App '$AppName' as index.html"
 }
@@ -895,6 +1058,7 @@ try {
     Azure    = [bool]$includeAzure
   }
 
+  $verifiedReportBytes = $null
   $validatedAssessment = Assert-MaesterNativeAssessmentResult `
     -RawOutput $rawMaesterOutput `
     -OutputHtmlPath $outputHtmlPath `
@@ -902,7 +1066,8 @@ try {
     -OutputJunitPath $outputJunitPath `
     -RequestedTestIds @($TestId) `
     -EnabledWorkloads $enabledWorkloads.ToArray() `
-    -WorkloadConnections $workloadConnections
+    -WorkloadConnections $workloadConnections `
+    -VerifiedReportBytes ([ref]$verifiedReportBytes)
 
   Write-Output "Maester run completed. Validated exact HTML report: $outputHtmlPath (SHA-256: $($validatedAssessment.ReportSha256))"
 
@@ -922,7 +1087,7 @@ try {
     $datedArchiveBlob = "maester-report-$timestamp.html.gz"
     $compressedArchivePath = Join-Path -Path $tempRoot -ChildPath $datedArchiveBlob
     try {
-      Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
+      Compress-GzipFile -InputBytes $verifiedReportBytes -OutputPath $compressedArchivePath
       Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
       $archivePublication = 'Published'
       $archiveBlobName = $datedArchiveBlob
@@ -934,7 +1099,7 @@ try {
     }
 
     try {
-      Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourcePath $outputHtmlPath -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
+      Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourceBytes $verifiedReportBytes -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
       $latestPublication = 'Published'
       Write-Output "Uploaded latest report pointer: latest.html"
     }
@@ -948,7 +1113,7 @@ try {
   # ──────────────────────────────────────────────
 
   if (-not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
-    Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath
+    Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourceBytes $verifiedReportBytes
     $webAppPublication = 'Published'
   }
   elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {

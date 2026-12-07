@@ -24,6 +24,14 @@ param(
 
   [switch]$ExpectStorage,
 
+  [switch]$VerifyStorageReadback,
+
+  [string]$StorageAccountName = '',
+
+  [string]$ExportContainer = 'archive',
+
+  [string]$DashboardContainer = 'latest',
+
   [switch]$ExpectWebApp,
 
   [switch]$ExpectExchangeImport,
@@ -219,6 +227,30 @@ $evidence = Read-AutomationJobEvidence `
   -ExpectAzure:$ExpectAzure `
   -ExpectedTestIds $TestId
 
+$storageReadback = $null
+if ($VerifyStorageReadback) {
+  if ($RuntimeValidationOnly) {
+    throw 'validation.storageReadbackRequiresAssessment: -VerifyStorageReadback cannot be used with -RuntimeValidationOnly.'
+  }
+  if ([string]::IsNullOrWhiteSpace($StorageAccountName)) {
+    throw 'validation.storageReadbackRequiresAccount: -StorageAccountName is required when -VerifyStorageReadback is specified.'
+  }
+  $storageTokenArgs = @('account', 'get-access-token', '--resource', 'https://storage.azure.com/', '--query', 'accessToken', '-o', 'tsv')
+  if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $storageTokenArgs += @('--tenant', $TenantId) }
+  $storageAccessToken = (& az @storageTokenArgs).Trim()
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storageAccessToken)) {
+    throw 'validation.storageTokenUnavailable: Could not acquire an authenticated Azure Storage access token for blob readback.'
+  }
+  $storageReadback = Test-AutomationStorageReadback `
+    -StorageAccountName $StorageAccountName `
+    -ArchiveBlobName $evidence.Receipt.Publication.ArchiveBlobName `
+    -ExpectedReportSha256 $evidence.Receipt.Assessment.ReportSha256 `
+    -ExportContainer $ExportContainer `
+    -DashboardContainer $DashboardContainer `
+    -StorageToken $storageAccessToken
+  Write-Host "Authenticated private storage readback verified for latest.html and $($storageReadback.ArchiveBlobName)."
+}
+
 Write-Host 'Runbook validation completed successfully with verified job-bound evidence.'
 
 $result = [pscustomobject]@{
@@ -230,6 +262,7 @@ $result = [pscustomobject]@{
   AutomationAccountName = $AutomationAccountName
   RunbookName           = $RunbookName
   Evidence              = $evidence
+  StorageReadback       = $storageReadback
   CompletedAt           = (Get-Date).ToString('o')
 }
 

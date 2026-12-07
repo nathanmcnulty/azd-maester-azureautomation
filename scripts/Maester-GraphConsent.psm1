@@ -258,4 +258,145 @@ function Assert-MaesterGraphConsentApproval {
   }
 }
 
-Export-ModuleMember -Function Get-MaesterReviewedGraphRoles, Get-MaesterGraphAssignmentList, Get-MaesterGraphRoleInventory, New-MaesterGraphConsentPlan, Assert-MaesterGraphConsentApproval
+function ConvertTo-MaesterAssignmentSignatureSet {
+  param([AllowEmptyCollection()][object[]]$Assignments = @())
+  $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+  foreach ($a in @($Assignments)) {
+    if ($null -eq $a) { continue }
+    $id = if ($a.PSObject.Properties['id']) { [string]$a.id } else { '' }
+    $roleId = if ($a.PSObject.Properties['appRoleId']) { [string]$a.appRoleId } else { '' }
+    if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($roleId)) {
+      throw 'Graph app role assignment inventory entry is missing a non-empty id or appRoleId.'
+    }
+    if (-not $set.Add("$id|$roleId")) {
+      throw "Graph app role assignment inventory contains a duplicate assignment entry '$id|$roleId'."
+    }
+  }
+  return ,$set
+}
+
+function Invoke-MaesterApprovedGraphGrants {
+  <#
+  .SYNOPSIS
+    Narrowly scoped local authoring adapter for Maester 3.0.0 Graph appRoleAssignments.
+    Reuses Get-MaesterGraphAssignmentList/Get-MaesterGraphRoleInventory (no duplicated paginator),
+    enforces exact full-inventory drift detection before writes, requires recoverable created IDs,
+    and durably persists each created ID immediately (including partial runs).
+    Shared-component prerequisite: upstream azd-reference Grant-MaesterGraphPermissions.ps1 remains
+    byte-identical to azd-components.lock.json until reviewed and bumped upstream.
+  #>
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$TenantId,
+    [Parameter(Mandatory)][string]$PrincipalObjectId,
+    [Parameter(Mandatory)]$Plan,
+    [AllowEmptyString()][string]$ApprovedPlanHash = '',
+    [switch]$RequireApproval,
+    [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$ExpectedPreExistingAssignments,
+    [scriptblock]$InvokeRequest,
+    [scriptblock]$OnAssignmentCreated
+  )
+
+  $principalGuid = [guid]::Empty
+  if (-not [guid]::TryParse($PrincipalObjectId, [ref]$principalGuid) -or $principalGuid -eq [guid]::Empty) {
+    throw 'PrincipalObjectId must be a non-empty GUID.'
+  }
+  $PrincipalObjectId = $principalGuid.ToString()
+
+  if ($RequireApproval) {
+    Assert-MaesterGraphConsentApproval -Plan $Plan -ApprovedPlanHash $ApprovedPlanHash
+  }
+
+  $missingRoles = @($Plan.missing | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+  if ($missingRoles.Count -eq 0) {
+    return [pscustomobject]@{
+      CreatedAssignmentIds     = @()
+      PreExistingAssignmentIds = @($ExpectedPreExistingAssignments | ForEach-Object { [string]$_.id } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+      GrantedRoles             = @()
+    }
+  }
+
+  # Re-read live paginated inventory immediately before any POST and require exact full-set equality.
+  $liveInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $PrincipalObjectId -InvokeRequest $InvokeRequest
+  if ($Plan.PSObject.Properties['resourceServicePrincipalId'] -and -not [string]::IsNullOrWhiteSpace([string]$Plan.resourceServicePrincipalId) -and
+      $liveInventory.ResourceServicePrincipalId -cne [string]$Plan.resourceServicePrincipalId) {
+    throw 'Microsoft Graph service principal identity changed between consent plan and apply.'
+  }
+
+  $expectedSigSet = ConvertTo-MaesterAssignmentSignatureSet -Assignments $ExpectedPreExistingAssignments
+  $liveSigSet = ConvertTo-MaesterAssignmentSignatureSet -Assignments $liveInventory.PreExistingAssignments
+  if (-not $expectedSigSet.SetEquals($liveSigSet)) {
+    throw 'Graph app role assignments drifted from the approved full inventory before apply (added, removed, or replaced assignment detected). Rebuild and re-approve the consent plan.'
+  }
+
+  $knownIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+  foreach ($existing in @($liveInventory.PreExistingAssignments)) {
+    if ($existing.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$existing.id)) {
+      $null = $knownIds.Add([string]$existing.id)
+    }
+  }
+
+  $createdIds = [System.Collections.Generic.List[string]]::new()
+  $grantedRoles = [System.Collections.Generic.List[string]]::new()
+  $collectionUri = "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments"
+
+  foreach ($roleValue in $missingRoles) {
+    if (-not $liveInventory.EnabledRolesByValue.ContainsKey($roleValue)) {
+      throw "Approved Graph app role '$roleValue' was not found as an enabled Application role on Microsoft Graph."
+    }
+    $roleObj = $liveInventory.EnabledRolesByValue[$roleValue]
+    $roleId = [string]$roleObj.id
+    $payload = @{
+      principalId = $PrincipalObjectId
+      resourceId  = $liveInventory.ResourceServicePrincipalId
+      appRoleId   = $roleId
+    }
+
+    $postResponse = if ($InvokeRequest) {
+      & $InvokeRequest 'POST' $collectionUri $TenantId $payload
+    }
+    else {
+      Invoke-GraphRestRequest -Method POST -Uri $collectionUri -TenantId $TenantId -Body $payload
+    }
+
+    $createdId = ''
+    if ($null -ne $postResponse -and $postResponse.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$postResponse.id)) {
+      $createdId = [string]$postResponse.id
+    }
+    else {
+      # POST response omitted an ID: attempt exact single-match readback via the shared paginator.
+      $readbackAll = @(Get-MaesterGraphAssignmentList -TenantId $TenantId -PrincipalObjectId $PrincipalObjectId -InvokeRequest $InvokeRequest)
+      $candidates = @($readbackAll | Where-Object {
+        $null -ne $_ -and
+        $_.PSObject.Properties['principalId'] -and [string]$_.principalId -eq $PrincipalObjectId -and
+        $_.PSObject.Properties['resourceId'] -and [string]$_.resourceId -eq $liveInventory.ResourceServicePrincipalId -and
+        $_.PSObject.Properties['appRoleId'] -and [string]$_.appRoleId -eq $roleId -and
+        $_.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$_.id) -and
+        -not $knownIds.Contains([string]$_.id)
+      })
+      if ($candidates.Count -ne 1) {
+        throw "Graph appRoleAssignment POST for '$roleValue' returned no recoverable assignment ID (readback matched $($candidates.Count) new assignments); aborting to preserve exact cleanup ownership."
+      }
+      $createdId = [string]$candidates[0].id
+    }
+
+    if (-not $knownIds.Add($createdId)) {
+      throw "Graph appRoleAssignment POST for '$roleValue' returned a duplicate assignment ID '$createdId'."
+    }
+    $createdIds.Add($createdId)
+    $grantedRoles.Add($roleValue)
+
+    # Persist durably after every successful POST so partial runs never lose created IDs.
+    if ($OnAssignmentCreated) {
+      & $OnAssignmentCreated @($createdIds.ToArray())
+    }
+  }
+
+  return [pscustomobject]@{
+    CreatedAssignmentIds     = @($createdIds.ToArray())
+    PreExistingAssignmentIds = @($liveInventory.PreExistingAssignmentIds)
+    GrantedRoles             = @($grantedRoles.ToArray())
+  }
+}
+
+Export-ModuleMember -Function Get-MaesterReviewedGraphRoles, Get-MaesterGraphAssignmentList, Get-MaesterGraphRoleInventory, New-MaesterGraphConsentPlan, Assert-MaesterGraphConsentApproval, Invoke-MaesterApprovedGraphGrants

@@ -311,6 +311,8 @@ function Read-AutomationJobEvidence {
         Scope                    = 'RuntimeImportsOnly'
         MailDeliveryVerified     = $false
         WorkloadCoverageVerified = $false
+        StorageReceiptVerified   = $false
+        StorageReadbackVerified  = $false
         RunbookSha256            = $source
         Runtime                  = @{
           PowerShell   = $r.PowerShellVersion
@@ -336,6 +338,8 @@ function Read-AutomationJobEvidence {
       Scope                    = 'NativeAssessmentHealthAndPublication'
       MailDeliveryVerified     = $false
       WorkloadCoverageVerified = $true
+      StorageReceiptVerified   = [bool]$ExpectStorage
+      StorageReadbackVerified  = $false
       RunbookSha256            = $source
       Receipt                  = $r
     }
@@ -345,4 +349,133 @@ function Read-AutomationJobEvidence {
   }
 }
 
-Export-ModuleMember -Function Get-AutomationEvidenceSource, Get-AutomationEvidencePackages, Assert-AutomationEvidenceRuntime, Assert-AutomationAssessmentReceipt, Read-AutomationJobEvidence
+function Test-AutomationStorageReadback {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$StorageAccountName,
+    [Parameter(Mandatory)][string]$ArchiveBlobName,
+    [Parameter(Mandatory)][string]$ExpectedReportSha256,
+    [string]$ExportContainer = 'archive',
+    [string]$DashboardContainer = 'latest',
+    [string]$StorageToken = '',
+    [string]$BlobEndpointOverride = '',
+    [scriptblock]$FetchBlob
+  )
+
+  $ErrorActionPreference = 'Stop'
+  if ($ExpectedReportSha256 -cnotmatch '^[0-9a-f]{64}\z') {
+    throw 'storageReadback.invalidExpectedSha256: ExpectedReportSha256 must be a 64-character lowercase hex digest.'
+  }
+  if ([string]::IsNullOrWhiteSpace($ArchiveBlobName) -or $ArchiveBlobName -cnotmatch '^[A-Za-z0-9._-]+\.html\.gz\z') {
+    throw 'storageReadback.invalidArchiveBlobName: ArchiveBlobName must match ^[A-Za-z0-9._-]+\.html\.gz$.'
+  }
+  if ([string]::IsNullOrWhiteSpace($StorageAccountName) -or $StorageAccountName -cnotmatch '^[a-z0-9]{3,24}\z') {
+    throw 'storageReadback.invalidStorageAccountName: StorageAccountName must be a valid Azure Storage account name.'
+  }
+
+  $baseUri = if (-not [string]::IsNullOrWhiteSpace($BlobEndpointOverride)) {
+    $BlobEndpointOverride.TrimEnd('/')
+  }
+  else {
+    "https://$StorageAccountName.blob.core.windows.net"
+  }
+
+  $readBlob = {
+    param([string]$Container, [string]$BlobName)
+    if ($FetchBlob) {
+      return (& $FetchBlob $Container $BlobName)
+    }
+    if ([string]::IsNullOrWhiteSpace($StorageToken)) {
+      throw 'storageReadback.missingToken: Authenticated storage bearer token is required.'
+    }
+    $uri = "$baseUri/$Container/$BlobName"
+    $headers = @{
+      'Authorization' = "Bearer $StorageToken"
+      'x-ms-version'  = '2021-12-02'
+      'x-ms-date'     = [datetime]::UtcNow.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $client = [System.Net.Http.HttpClient]::new()
+    try {
+      $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uri)
+      foreach ($k in $headers.Keys) { $null = $request.Headers.TryAddWithoutValidation($k, $headers[$k]) }
+      $response = $client.SendAsync($request).GetAwaiter().GetResult()
+      if (-not $response.IsSuccessStatusCode) {
+        throw "storageReadback.httpError: Authenticated read of '$Container/$BlobName' returned HTTP $([int]$response.StatusCode)."
+      }
+      $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+      $contentType = if ($response.Content.Headers.ContentType) { [string]$response.Content.Headers.ContentType.MediaType } else { '' }
+      $contentEncoding = ($response.Content.Headers.ContentEncoding -join ',')
+      return [pscustomobject]@{
+        Bytes           = $bytes
+        ContentType     = $contentType
+        ContentEncoding = $contentEncoding
+      }
+    }
+    finally {
+      $client.Dispose()
+    }
+  }
+
+  # 1. Authenticated latest.html readback
+  $latestObj = & $readBlob $DashboardContainer 'latest.html'
+  if ($null -eq $latestObj -or $latestObj.Bytes -isnot [byte[]] -or $latestObj.Bytes.Length -eq 0) {
+    throw 'storageReadback.latestEmpty: Authenticated read of latest.html returned empty bytes.'
+  }
+  if ([string]$latestObj.ContentType -notmatch '(?i)^text/html\b') {
+    throw "storageReadback.latestContentType: Expected text/html for latest.html, got '$($latestObj.ContentType)'."
+  }
+  $latestSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($latestObj.Bytes)).ToLowerInvariant()
+  if ($latestSha256 -cne $ExpectedReportSha256) {
+    throw "storageReadback.latestHashMismatch: latest.html SHA-256 ($latestSha256) disagrees with receipt ReportSha256 ($ExpectedReportSha256)."
+  }
+
+  # 2. Authenticated archive .html.gz readback + gunzip verification
+  $archiveObj = & $readBlob $ExportContainer $ArchiveBlobName
+  if ($null -eq $archiveObj -or $archiveObj.Bytes -isnot [byte[]] -or $archiveObj.Bytes.Length -eq 0) {
+    throw "storageReadback.archiveEmpty: Authenticated read of '$ExportContainer/$ArchiveBlobName' returned empty bytes."
+  }
+  if ([string]$archiveObj.ContentType -notmatch '(?i)^application/gzip\b') {
+    throw "storageReadback.archiveContentType: Expected application/gzip for '$ArchiveBlobName', got '$($archiveObj.ContentType)'."
+  }
+  if ([string]$archiveObj.ContentEncoding -notmatch '(?i)\bgzip\b') {
+    throw "storageReadback.archiveContentEncoding: Expected Content-Encoding gzip for '$ArchiveBlobName', got '$($archiveObj.ContentEncoding)'."
+  }
+
+  $msIn = [IO.MemoryStream]::new($archiveObj.Bytes, $false)
+  $msOut = [IO.MemoryStream]::new()
+  try {
+    $gz = [IO.Compression.GzipStream]::new($msIn, [IO.Compression.CompressionMode]::Decompress)
+    try {
+      $gz.CopyTo($msOut)
+    }
+    finally { $gz.Dispose() }
+    $decompressedBytes = $msOut.ToArray()
+  }
+  finally {
+    $msOut.Dispose()
+    $msIn.Dispose()
+  }
+
+  $archiveDecompressedSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($decompressedBytes)).ToLowerInvariant()
+  if ($archiveDecompressedSha256 -cne $ExpectedReportSha256) {
+    throw "storageReadback.archiveHashMismatch: Decompressed '$ArchiveBlobName' SHA-256 ($archiveDecompressedSha256) disagrees with receipt ReportSha256 ($ExpectedReportSha256)."
+  }
+
+  return [ordered]@{
+    Kind                      = 'Maester.StorageReadbackEvidence'
+    StorageReadbackVerified   = $true
+    StorageAccountName        = $StorageAccountName
+    ArchiveContainer          = $ExportContainer
+    ArchiveBlobName           = $ArchiveBlobName
+    ArchiveContentType        = [string]$archiveObj.ContentType
+    ArchiveContentEncoding    = [string]$archiveObj.ContentEncoding
+    ArchiveDecompressedSha256 = $archiveDecompressedSha256
+    LatestContainer           = $DashboardContainer
+    LatestBlobName            = 'latest.html'
+    LatestContentType         = [string]$latestObj.ContentType
+    LatestSha256              = $latestSha256
+    ExpectedReportSha256      = $ExpectedReportSha256
+  }
+}
+
+Export-ModuleMember -Function Get-AutomationEvidenceSource, Get-AutomationEvidencePackages, Assert-AutomationEvidenceRuntime, Assert-AutomationAssessmentReceipt, Read-AutomationJobEvidence, Test-AutomationStorageReadback

@@ -14,16 +14,7 @@ param(
   [string[]]$AppRoleValues,
 
   [Parameter(Mandatory = $false)]
-  [bool]$IncludeMailSend = $true,
-
-  [Parameter(Mandatory = $false)]
-  [string[]]$ExpectedExistingRoleValues,
-
-  [Parameter(Mandatory = $false)]
-  [switch]$StrictDelta,
-
-  [Parameter(Mandatory = $false)]
-  [switch]$PassThru
+  [bool]$IncludeMailSend = $true
 )
 
 $minimalAppRoleValues = @(
@@ -135,37 +126,6 @@ $requestedRoles = @(
     $match[0]
   }
 )
-
-$preExistingGraphAssignments = @($existingAssignmentList | Where-Object {
-  $_.principalId -eq $PrincipalObjectId -and $_.resourceId -eq $resourceServicePrincipal.id
-})
-$preExistingAssignmentIds = @($preExistingGraphAssignments | Where-Object {
-  $_.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$_.id)
-} | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
-
-if ($PSBoundParameters.ContainsKey('ExpectedExistingRoleValues')) {
-  foreach ($expectedValue in @($ExpectedExistingRoleValues | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
-    $expectedRole = @($appRoles | Where-Object { $_.value -eq $expectedValue })
-    if ($expectedRole.Count -ne 1) {
-      throw "Graph permission drift detected: expected pre-existing role '$expectedValue' is not an enabled application role on Microsoft Graph."
-    }
-    $stillPresent = @($preExistingGraphAssignments | Where-Object { $_.appRoleId -eq $expectedRole[0].id }).Count -gt 0
-    if (-not $stillPresent) {
-      throw "Graph permission drift detected: pre-existing role '$expectedValue' was removed after the consent plan was computed. Rebuild and approve a fresh plan before retrying."
-    }
-  }
-}
-
-if ($StrictDelta) {
-  foreach ($role in $requestedRoles) {
-    $alreadyAssigned = @($preExistingGraphAssignments | Where-Object { $_.appRoleId -eq $role.id }).Count -gt 0
-    if ($alreadyAssigned) {
-      throw "Graph permission drift detected: approved delta role '$($role.value)' is already assigned. Rebuild and approve a fresh plan before retrying."
-    }
-  }
-}
-
-$createdAssignments = [System.Collections.Generic.List[object]]::new()
 $createdAssignment = $false
 foreach ($role in $requestedRoles) {
   $alreadyAssigned = @($existingAssignmentList | Where-Object {
@@ -182,17 +142,7 @@ foreach ($role in $requestedRoles) {
     appRoleId   = $role.id
   } | ConvertTo-Json
 
-  $createdResponse = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId
-  $createdId = if ($null -ne $createdResponse -and $createdResponse.PSObject.Properties['id'] -and $createdResponse.id) {
-    [string]$createdResponse.id
-  } else { '' }
-  $createdAssignments.Add([pscustomobject]@{
-    id          = $createdId
-    appRoleId   = [string]$role.id
-    roleValue   = [string]$role.value
-    resourceId  = [string]$resourceServicePrincipal.id
-    principalId = $PrincipalObjectId
-  })
+  Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId | Out-Null
   $createdAssignment = $true
 }
 
@@ -216,12 +166,3 @@ if ($createdAssignment) {
 }
 
 Write-Host 'Graph app role assignment completed.'
-
-if ($PassThru) {
-  return [pscustomobject]@{
-    ResourceServicePrincipalId = [string]$resourceServicePrincipal.id
-    CreatedAssignments         = $createdAssignments.ToArray()
-    CreatedAssignmentIds       = @($createdAssignments | Where-Object { -not [string]::IsNullOrWhiteSpace($_.id) } | ForEach-Object { $_.id })
-    PreExistingAssignmentIds   = @($preExistingAssignmentIds)
-  }
-}

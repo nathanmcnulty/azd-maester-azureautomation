@@ -356,31 +356,42 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_MI_PRINCIPAL_ID' -Value $principalId
 
   # ──────────────────────────────────────────────
-  # Grant Graph API permissions (exact approved delta only)
+  # Grant Graph API permissions (exact approved delta only via local adapter)
   # ──────────────────────────────────────────────
 
   $graphCreatedAssignmentIds = @()
   $graphPreExistingAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
+
   if (@($consentPlan.missing).Count -gt 0) {
-    $grantParams = @{
-      TenantId                   = $TenantId
-      PrincipalObjectId          = $principalId
-      AppRoleValues              = @($consentPlan.missing)
-      ExpectedExistingRoleValues = @($consentPlan.existing)
-      StrictDelta                = $true
-      PassThru                   = $true
-    }
-    $grantResult = & (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') @grantParams
+    $grantResult = Invoke-MaesterApprovedGraphGrants `
+      -TenantId $TenantId `
+      -PrincipalObjectId $principalId `
+      -Plan $consentPlan `
+      -ApprovedPlanHash $ApprovedGraphPlanHash `
+      -RequireApproval:$requireGraphConsentPlan `
+      -ExpectedPreExistingAssignments @($graphInventory.PreExistingAssignments) `
+      -InvokeRequest {
+        param($method, $uri, $tenant, $body)
+        if ($method -eq 'POST') {
+          Invoke-GraphRestRequest -Method POST -Uri $uri -TenantId $tenant -Body $body
+        }
+        else {
+          Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
+        }
+      } `
+      -OnAssignmentCreated {
+        param($createdIdsSoFar)
+        Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($createdIdsSoFar)
+      }
     if ($null -ne $grantResult -and $grantResult.PSObject.Properties['CreatedAssignmentIds']) {
       $graphCreatedAssignmentIds = @($grantResult.CreatedAssignmentIds)
     }
   }
   else {
     Write-Host 'All reviewed Microsoft Graph permissions are already assigned; no Graph app role assignments were created.'
+    Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @()
   }
-
-  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($graphCreatedAssignmentIds)
-  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
 
   Write-Host "Automation account '$automationAccountName' managed identity is configured for Maester Graph permissions."
 
@@ -608,6 +619,16 @@ if ($existingAutomationResources) {
   $publishLocalContent = $normalizedOriginalContent -cne $expectedRunbookContent
   if ($preserveExistingAccess -and $publishLocalContent) {
     throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. Reconcile the runbook before upgrading."
+  }
+  if ($publishLocalContent) {
+    $allowMigration = Get-MaesterUpgradeBoolean -Name 'AUTOMATION_MIGRATE_MAESTER_300' -Value ([string]$deploymentValues['AUTOMATION_MIGRATE_MAESTER_300'])
+    if (-not $allowMigration) {
+      throw 'compatibility.v3.explicitMigrationRequired: Published maester-runbook differs from local Maester 3.0.0 source. Set AUTOMATION_MIGRATE_MAESTER_300=true in the selected azd environment before replacing an existing runbook.'
+    }
+    $preflightHash = ([string]$deploymentValues['AUTOMATION_PREFLIGHT_RUNBOOK_SHA256']).Trim().ToUpperInvariant()
+    if ($preflightHash -notmatch '^[0-9A-F]{64}$' -or $originalHash -cne $preflightHash) {
+      throw "compatibility.v3.publishedSourceChanged: Published maester-runbook SHA-256 ($originalHash) does not match the preflight-verified source digest ('$preflightHash'). Re-run preprovision and review the live runbook before applying."
+    }
   }
 }
 if ($publishLocalContent) {

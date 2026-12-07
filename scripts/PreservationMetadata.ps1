@@ -219,10 +219,17 @@ function Assert-Maester300UpgradeCompatibility {
     }
   }
 
-  # 2. Inspect Automation variables for MailRecipient.
+  # 2. Inspect Automation variables for MailRecipient (fail closed if encrypted/hidden).
   foreach ($variable in @($Variables)) {
     if ($null -eq $variable -or -not $variable.PSObject.Properties['name']) { continue }
     if ([string]$variable.name -ieq 'MailRecipient') {
+      $isEncrypted = $false
+      if ($variable.PSObject.Properties['properties'] -and $variable.properties -and $variable.properties.PSObject.Properties['isEncrypted']) {
+        $isEncrypted = [bool]$variable.properties.isEncrypted
+      }
+      if ($isEncrypted) {
+        throw 'compatibility.v3.existingVariableMailUnsupported: The Automation variable MailRecipient is encrypted (value hidden by Azure Automation). Maester 3.0.0 does not support invocation-time email delivery; remove or clear MailRecipient before upgrading, or stay on Maester 2.2.0.'
+      }
       $varVal = if ($variable.PSObject.Properties['properties'] -and $variable.properties -and $variable.properties.PSObject.Properties['value']) {
         $variable.properties.value
       } else { $null }
