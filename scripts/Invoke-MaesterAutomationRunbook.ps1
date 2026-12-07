@@ -236,46 +236,67 @@ function Assert-MaesterNativeAssessmentResult {
 
   function Resolve-RowWorkload {
     param($Row)
-    $catEntry = $null
-    if ($catalogById.Count -gt 0 -and $Row.PSObject.Properties['Id'] -and $Row.Id -is [string]) {
-      [void]$catalogById.TryGetValue($Row.Id, [ref]$catEntry)
+    $rowId = if ($Row.PSObject.Properties['Id'] -and $Row.Id -is [string]) { $Row.Id } else { '' }
+    $rowBlock = if ($Row.PSObject.Properties['Block'] -and $Row.Block -is [string]) { $Row.Block } else { '' }
+    $rowFormat = if ($Row.PSObject.Properties['Format'] -and $Row.Format -is [string]) { $Row.Format } else { '' }
+
+    # When the pinned Maester 3.0.0 catalog is loaded, require an exact catalog entry AND
+    # matching row provenance (Block and Format) before granting credit to any required
+    # workload (Entra, Exchange, Teams, Azure). Unknown IDs or mismatched provenance always
+    # classify as 'Other' so spoofed or custom rows with Block='Entra' cannot satisfy gates.
+    if ($catalogById.Count -gt 0) {
+      $catEntry = $null
+      if ([string]::IsNullOrWhiteSpace($rowId) -or -not $catalogById.TryGetValue($rowId, [ref]$catEntry)) {
+        return 'Other'
+      }
+      $catBlock = if ($catEntry.PSObject.Properties['Block'] -and $catEntry.Block -is [string]) { $catEntry.Block } else { '' }
+      $catFormat = if ($catEntry.PSObject.Properties['Format'] -and $catEntry.Format -is [string]) { $catEntry.Format } else { '' }
+      if ((-not [string]::IsNullOrEmpty($catBlock) -and $rowBlock -cne $catBlock) -or
+          (-not [string]::IsNullOrEmpty($catFormat) -and -not [string]::IsNullOrEmpty($rowFormat) -and $rowFormat -cne $catFormat)) {
+        return 'Other'
+      }
+
+      $services = [Collections.Generic.List[string]]::new()
+      if ($catEntry.PSObject.Properties['Service'] -and $null -ne $catEntry.Service) {
+        foreach ($s in @($catEntry.Service)) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $services.Add([string]$s) }
+        }
+      }
+      if ($services.Count -gt 0) {
+        if ($services -contains 'Teams') { return 'Teams' }
+        if ($services -contains 'ExchangeOnline' -or $services -contains 'SecurityCompliance') { return 'Exchange' }
+        if ($services -contains 'Azure') { return 'Azure' }
+        if ($services -contains 'Graph') { return 'Entra' }
+        return 'Other'
+      }
+
+      $product = if ($catEntry.PSObject.Properties['Product'] -and $catEntry.Product -is [string]) { $catEntry.Product } else { '' }
+      if ($product -ieq 'teams') { return 'Teams' }
+      if ($product -ieq 'exchange') { return 'Exchange' }
+      if ($product -ieq 'azure') { return 'Azure' }
+      if ($product -ieq 'entra') { return 'Entra' }
+      return 'Other'
     }
 
-    $services = [Collections.Generic.List[string]]::new()
-    if ($null -ne $catEntry -and $catEntry.PSObject.Properties['Service'] -and $null -ne $catEntry.Service) {
-      foreach ($s in @($catEntry.Service)) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $services.Add([string]$s) }
-      }
+    # Offline mock/unit-test fallback when Maester 3.0.0 module is not loaded:
+    # still require a recognized built-in ID prefix AND explicit Service metadata (never
+    # classify an unknown ID with Block='Entra' as Entra).
+    if ($rowId -cnotmatch '^(MT|EIDSCA|CISA|CIS|ORCA|EXO)\.[A-Za-z0-9._-]+\z') {
+      return 'Other'
     }
-    elseif ($Row.PSObject.Properties['Service'] -and $null -ne $Row.Service) {
+    $rowServices = [Collections.Generic.List[string]]::new()
+    if ($Row.PSObject.Properties['Service'] -and $null -ne $Row.Service) {
       foreach ($s in @($Row.Service)) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $services.Add([string]$s) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$s)) { $rowServices.Add([string]$s) }
       }
     }
-
-    if ($services.Count -gt 0) {
-      if ($services -contains 'Teams') { return 'Teams' }
-      if ($services -contains 'ExchangeOnline' -or $services -contains 'SecurityCompliance') { return 'Exchange' }
-      if ($services -contains 'Azure') { return 'Azure' }
-      if ($services -contains 'Graph') { return 'Entra' }
-      return $services[0]
+    if ($rowServices.Count -gt 0) {
+      if ($rowServices -contains 'Teams') { return 'Teams' }
+      if ($rowServices -contains 'ExchangeOnline' -or $rowServices -contains 'SecurityCompliance') { return 'Exchange' }
+      if ($rowServices -contains 'Azure') { return 'Azure' }
+      if ($rowServices -contains 'Graph') { return 'Entra' }
+      return 'Other'
     }
-
-    $product = if ($null -ne $catEntry -and $catEntry.PSObject.Properties['Product'] -and $catEntry.Product -is [string]) { $catEntry.Product } else { '' }
-    if ($product -ieq 'teams') { return 'Teams' }
-    if ($product -ieq 'exchange') { return 'Exchange' }
-    if ($product -ieq 'azure') { return 'Azure' }
-    if ($product -ieq 'entra') { return 'Entra' }
-    if ($product -ieq 'ad') { return 'ActiveDirectory' }
-
-    $block = if ($Row.PSObject.Properties['Block'] -and $Row.Block -is [string]) { $Row.Block } else { '' }
-    $tags = if ($Row.PSObject.Properties['Tag'] -and $null -ne $Row.Tag) { @($Row.Tag | ForEach-Object { [string]$_ }) } else { @() }
-    $joined = ($block + ' ' + ($tags -join ' ')).Trim()
-    if ($joined -match '(?i)\b(Teams|MicrosoftTeams)\b') { return 'Teams' }
-    if ($joined -match '(?i)\b(Exchange|EXO|ExchangeOnline|Defender|Compliance|IPPS)\b') { return 'Exchange' }
-    if ($joined -match '(?i)\b(Azure|CIS\.Azure)\b') { return 'Azure' }
-    if ($joined -match '(?i)\b(Active\s+Directory|ActiveDirectory)\b') { return 'ActiveDirectory' }
-    if ($joined -match '(?i)\b(Entra|EntraID|EIDSCA|Graph|MicrosoftGraph)\b') { return 'Entra' }
     return 'Other'
   }
 
@@ -578,6 +599,8 @@ function Assert-MaesterNativeAssessmentResult {
   }
 
   $requestedList = @($RequestedTestIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  $requestedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($reqId in $requestedList) { $null = $requestedSet.Add($reqId) }
   if ($requestedList.Count -gt 0) {
     foreach ($reqId in $requestedList) {
       $reqRow = $null
@@ -600,13 +623,25 @@ function Assert-MaesterNativeAssessmentResult {
   $serializedWorkloads = [ordered]@{}
   foreach ($wl in $workloads.Keys) {
     if ($workloads[$wl].Enabled -or $workloads[$wl].CompletedCount -gt 0 -or $workloads[$wl].SkippedCount -gt 0) {
-      $idsSorted = @($workloads[$wl].CompletedIds | Sort-Object -Unique | Select-Object -First 20)
+      $allUniqueCompleted = @($workloads[$wl].CompletedIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+      $completedIdsList = [Collections.Generic.List[string]]::new()
+      if ($allUniqueCompleted.Count -gt 0) {
+        $selectedIds = if ($requestedSet.Count -gt 0) {
+          $requestedCompleted = @($allUniqueCompleted | Where-Object { $requestedSet.Contains($_) })
+          $sampleRemaining = @($allUniqueCompleted | Where-Object { -not $requestedSet.Contains($_) } | Select-Object -First 20)
+          @($requestedCompleted + $sampleRemaining | Sort-Object -Unique)
+        }
+        else {
+          @($allUniqueCompleted | Select-Object -First 20)
+        }
+        foreach ($cid in $selectedIds) { $completedIdsList.Add([string]$cid) }
+      }
       $serializedWorkloads[$wl] = [ordered]@{
         Enabled        = [bool]$workloads[$wl].Enabled
         Connected      = [bool]$workloads[$wl].Connected
         CompletedCount = [int]$workloads[$wl].CompletedCount
         SkippedCount   = [int]$workloads[$wl].SkippedCount
-        CompletedIds   = $idsSorted
+        CompletedIds   = $completedIdsList
         SkipReasons    = $workloads[$wl].SkipReasons
       }
     }

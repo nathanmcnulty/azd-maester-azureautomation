@@ -144,9 +144,17 @@ function Test-Qualification$outcome {
     "Offline native qualification fixture for $outcome." | Set-Content -LiteralPath (Join-Path $custom.FullName "Test.QUAL.$outcome.md")
   }
   $valid = Invoke-NativeAssessment -Parameters @{ Path = $custom.FullName; SkipBuiltIn = $true; TestId = 'QUAL.Passed', 'QUAL.Failed' } -ReportDirectory (Join-Path $root valid)
-  $validated = Assert-MaesterNativeAssessmentResult -RawOutput $valid.RawOutput -OutputHtmlPath $valid.HtmlPath -OutputJsonPath $valid.JsonPath -OutputJunitPath $valid.JunitPath
-  if ($validated.Counts.PassedCount -ne 1 -or $validated.Counts.FailedCount -ne 1) {
-    throw 'Production native validator returned unexpected counts.'
+  $verifiedBytes = $null
+  $validated = Assert-MaesterNativeAssessmentResult -RawOutput $valid.RawOutput -OutputHtmlPath $valid.HtmlPath -OutputJsonPath $valid.JsonPath -OutputJunitPath $valid.JunitPath -RequestedTestIds @('QUAL.Passed', 'QUAL.Failed') -VerifiedReportBytes ([ref]$verifiedBytes)
+  if ($validated.Counts.PassedCount -ne 1 -or $validated.Counts.FailedCount -ne 1 -or $null -eq $verifiedBytes -or $verifiedBytes.Length -le 0) {
+    throw 'Production native validator returned unexpected counts or empty verified byte snapshot.'
+  }
+  $nonEntraRejected = try {
+    Assert-MaesterNativeAssessmentResult -RawOutput $valid.RawOutput -OutputHtmlPath $valid.HtmlPath -OutputJsonPath $valid.JsonPath -OutputJunitPath $valid.JunitPath | Out-Null
+    ''
+  } catch { $_.Exception.Message }
+  if ($nonEntraRejected -notlike "*Enabled workload 'Entra' completed zero assessment rows*") {
+    throw "Production gate unexpectedly allowed non-catalog custom rows to satisfy Entra workload gate: $nonEntraRejected"
   }
   $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
   $failed = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Failed' -Outcome 'Failed'

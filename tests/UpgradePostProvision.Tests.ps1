@@ -1356,6 +1356,7 @@ Describe 'Existing upgrade postdeployment preservation' {
       if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
       if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
       if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
       if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
       return [pscustomobject]@{ value = @() }
     }
@@ -1365,5 +1366,126 @@ Describe 'Existing upgrade postdeployment preservation' {
     $global:upgradeFixture.GrantedAppRoleValues | Should -Not -Contain 'Directory.Read.All'
     $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'created-'
     $global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'pre-Directory\.Read\.All'
+  }
+
+  It 'rejects role-same/new-ID assignment drift between PlanOnly and apply before any grant or Storage RBAC write' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All') -ReturnSignedInUser
+
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.existingAssignmentIdentities | Should -Contain 'pre-Directory.Read.All|role-Directory.Read.All'
+
+    # Rotate assignment ID for the exact same role between PlanOnly and apply
+    $global:upgradeFixture.GraphMockAssignments = [pscustomobject]@{
+      value = @(
+        [pscustomobject]@{ id = 'pre-Directory.Read.All-rotated'; principalId = $global:upgradeFixture.Account.identity.principalId; resourceId = '55555555-5555-4555-8555-555555555555'; appRoleId = 'role-Directory.Read.All' }
+      )
+    }
+    $global:upgradeFixture.Calls.Clear()
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash } | Should -Throw '*requires approval of plan hash*'
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
+  }
+
+  It 'preserves created Graph assignment ownership across partial failure, retry, and no-op rerun through Setup-PostDeploy' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    $global:upgradeFixture.Values.PERMISSION_PROFILE = 'Minimal'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+
+    $allProfileRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended)
+    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 2))
+    $missingTwo = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 2))
+    $missingTwo.Count | Should -Be 2
+
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allProfileRoles | ForEach-Object { [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
+    $liveList = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $preAssigned) {
+      $liveList.Add([pscustomobject]@{ id = "pre-$r"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$r" })
+    }
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.PartialFailSecondPost = $true
+    $global:upgradeFixture.PartialPostCount = 0
+    $global:upgradeFixture.LiveAssignmentsList = $liveList
+
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId, $Body)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') { return $null }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $global:upgradeFixture.PartialPostCount++
+        if ($global:upgradeFixture.PartialFailSecondPost -and $global:upgradeFixture.PartialPostCount -eq 2) {
+          throw 'simulated partial POST failure on second role'
+        }
+        $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+        $global:upgradeFixture.LiveAssignmentsList.Add($created)
+        return $created
+      }
+      if ($Uri -like '*/appRoleAssignments*') {
+        return [pscustomobject]@{ value = @($global:upgradeFixture.LiveAssignmentsList.ToArray()) }
+      }
+      return $null
+    }
+
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+
+    # 1. Partial failure: POST #1 succeeds and is persisted; POST #2 throws
+    $plan1 = Invoke-UpgradeWrapper -PlanOnly
+    $plan1.missing.Count | Should -Be 2
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan1.planHash } | Should -Throw '*simulated partial POST failure on second role*'
+    $createdAfterPartial = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $preAfterPartial = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterPartial | Should -Be @("created-role-$($missingTwo[0])")
+    $preAfterPartial.Count | Should -Be $preAssigned.Count
+    $preAfterPartial | Should -Not -Contain "created-role-$($missingTwo[0])"
+
+    # 2. Retry: rebuild plan for the remaining 1 role and apply; first created ID MUST NOT be reclassified as pre-existing
+    $global:upgradeFixture.PartialFailSecondPost = $false
+    $plan2 = Invoke-UpgradeWrapper -PlanOnly
+    $plan2.missing | Should -Be @($missingTwo[1])
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan2.planHash
+    $createdAfterRetry = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $preAfterRetry = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterRetry | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
+    $preAfterRetry.Count | Should -Be $preAssigned.Count
+    $preAfterRetry | Should -Not -Contain "created-role-$($missingTwo[0])"
+
+    # 3. No-op rerun: missing.Count == 0 MUST preserve created ownership (never clear to empty)
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'true'
+    Invoke-UpgradeWrapper
+    $createdAfterNoop = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $preAfterNoop = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterNoop | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
+    $preAfterNoop.Count | Should -Be $preAssigned.Count
   }
 }

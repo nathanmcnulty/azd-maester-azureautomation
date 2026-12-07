@@ -126,10 +126,15 @@ function Invoke-Maester {
         [pscustomobject]@{ Id = 'AD-CFG-01'; Block = 'Active Directory'; Name = 'AD-CFG-01: Tombstone'; Service = @('ActiveDirectory'); Tag = @(); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
       )
     }
+    'unknown-entra-block' {
+      @(
+        [pscustomobject]@{ Id = 'CUSTOM.9999'; Block = 'Entra'; Name = 'CUSTOM.9999: Spoofed Entra block'; Service = @('Graph'); Tag = @('Entra'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+      )
+    }
     default {
       @(
-        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
-        [pscustomobject]@{ Id = 'MT.1002'; Block = 'Entra'; Name = 'MT.1002: Check 2'; Format = 'Native'; Result = 'Failed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra ID'; Name = 'MT.1001: Check 1'; Service = @('Graph'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1002'; Block = 'Entra ID'; Name = 'MT.1002: Check 2'; Service = @('Graph'); Format = 'Native'; Result = 'Failed'; ReasonCode = $null }
       )
     }
   }
@@ -302,9 +307,12 @@ function Set-BlobContent {
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
   }
 
-  It 'rejects an Active Directory row (AD-CFG-01) from satisfying the Entra workload gate' {
-    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'ad-only-row'
-    $env:RUNNER_TEST_MODE = 'ad-only-row'
+  It 'rejects an Active Directory row (AD-CFG-01) or unknown ID with Block=Entra from satisfying the Entra workload gate' -ForEach @(
+    @{ Mode = 'ad-only-row' }
+    @{ Mode = 'unknown-entra-block' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
     $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null

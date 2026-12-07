@@ -175,6 +175,47 @@ function Get-MaesterGraphRoleInventory {
   }
 }
 
+function ConvertTo-MaesterCanonicalAssignmentIdentities {
+  [CmdletBinding()]
+  param(
+    [AllowEmptyCollection()][object[]]$Assignments = @()
+  )
+
+  $identities = [System.Collections.Generic.List[string]]::new()
+  foreach ($a in @($Assignments)) {
+    if ($null -eq $a) { continue }
+    if ($a -is [string]) {
+      if ($a -cnotmatch '^[^|\s]+\|[^|\s]+\z') {
+        throw "Graph app role assignment identity '$a' is malformed; expected 'id|appRoleId'."
+      }
+      $identities.Add($a)
+      continue
+    }
+    $id = if ($a.PSObject.Properties['id']) { [string]$a.id } else { '' }
+    $roleId = if ($a.PSObject.Properties['appRoleId']) { [string]$a.appRoleId } else { '' }
+    if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($roleId)) {
+      throw 'Graph app role assignment inventory entry is missing a non-empty id or appRoleId.'
+    }
+    $identities.Add("$id|$roleId")
+  }
+
+  $sorted = $identities.ToArray()
+  [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+  return ,$sorted
+}
+
+function Test-MaesterCanonicalIdentitySequenceEqual {
+  param(
+    [string[]]$Expected,
+    [string[]]$Actual
+  )
+  if ($Expected.Length -ne $Actual.Length) { return $false }
+  for ($i = 0; $i -lt $Expected.Length; $i++) {
+    if ($Expected[$i] -cne $Actual[$i]) { return $false }
+  }
+  return $true
+}
+
 function New-MaesterGraphConsentPlan {
   [CmdletBinding()]
   param(
@@ -183,7 +224,8 @@ function New-MaesterGraphConsentPlan {
     [Parameter(Mandatory)][ValidateSet('Minimal', 'Extended')][string]$PermissionProfile,
     [Parameter(Mandatory = $false)][switch]$IncludeMailSend,
     [Parameter(Mandatory = $false)][AllowEmptyCollection()][string[]]$ExistingRoleValues = @(),
-    [Parameter(Mandatory = $false)][AllowEmptyString()][string]$ResourceServicePrincipalId = ''
+    [Parameter(Mandatory = $false)][AllowEmptyString()][string]$ResourceServicePrincipalId = '',
+    [Parameter(Mandatory = $false)][AllowEmptyCollection()][object[]]$ExistingAssignments = @()
   )
 
   if ($TenantId -eq [guid]::Empty -or $PrincipalObjectId -eq [guid]::Empty) {
@@ -195,20 +237,22 @@ function New-MaesterGraphConsentPlan {
   $existingDesired = @($desired | Where-Object { $_ -in $allExisting } | Sort-Object -Unique)
   $preExistingExtra = @($allExisting | Where-Object { $_ -notin $desired } | Sort-Object -Unique)
   $missing = @($desired | Where-Object { $_ -notin $allExisting } | Sort-Object -Unique)
+  [string[]]$existingAssignmentIdentities = ConvertTo-MaesterCanonicalAssignmentIdentities -Assignments $ExistingAssignments
 
   $payload = [ordered]@{
-    schemaVersion              = '1.0'
-    maesterVersion             = '3.0.0'
-    tenantId                   = $TenantId.ToString()
-    principalObjectId          = $PrincipalObjectId.ToString()
-    resourceServicePrincipalId = [string]$ResourceServicePrincipalId
-    permissionProfile          = $PermissionProfile
-    includeMailSend            = [bool]$IncludeMailSend
-    desired                    = $desired
-    existing                   = $existingDesired
-    preExistingExtra           = $preExistingExtra
-    missing                    = $missing
-    removalPolicy              = 'PreserveExistingGrants'
+    schemaVersion                = '1.0'
+    maesterVersion               = '3.0.0'
+    tenantId                     = $TenantId.ToString()
+    principalObjectId            = $PrincipalObjectId.ToString()
+    resourceServicePrincipalId   = [string]$ResourceServicePrincipalId
+    permissionProfile            = $PermissionProfile
+    includeMailSend              = [bool]$IncludeMailSend
+    desired                      = $desired
+    existing                     = $existingDesired
+    preExistingExtra             = $preExistingExtra
+    existingAssignmentIdentities = $existingAssignmentIdentities
+    missing                      = $missing
+    removalPolicy                = 'PreserveExistingGrants'
   }
   $canonical = $payload | ConvertTo-Json -Depth 20 -Compress -WarningAction Stop
   $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))).ToLowerInvariant()
@@ -234,13 +278,17 @@ function Assert-MaesterGraphConsentApproval {
     $existing += @($Plan.preExistingExtra)
   }
   $resourceSpId = if ($Plan.PSObject.Properties['resourceServicePrincipalId']) { [string]$Plan.resourceServicePrincipalId } else { '' }
+  $existingIdentities = if ($Plan.PSObject.Properties['existingAssignmentIdentities'] -and $null -ne $Plan.existingAssignmentIdentities) {
+    @($Plan.existingAssignmentIdentities)
+  } else { @() }
   $recomputed = New-MaesterGraphConsentPlan `
     -TenantId $Plan.tenantId `
     -PrincipalObjectId $Plan.principalObjectId `
     -PermissionProfile $Plan.permissionProfile `
     -IncludeMailSend:([bool]$Plan.includeMailSend) `
     -ExistingRoleValues $existing `
-    -ResourceServicePrincipalId $resourceSpId
+    -ResourceServicePrincipalId $resourceSpId `
+    -ExistingAssignments $existingIdentities
 
   if ($Plan.schemaVersion -cne '1.0' -or
       $Plan.maesterVersion -cne '3.0.0' -or
@@ -258,30 +306,13 @@ function Assert-MaesterGraphConsentApproval {
   }
 }
 
-function ConvertTo-MaesterAssignmentSignatureSet {
-  param([AllowEmptyCollection()][object[]]$Assignments = @())
-  $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-  foreach ($a in @($Assignments)) {
-    if ($null -eq $a) { continue }
-    $id = if ($a.PSObject.Properties['id']) { [string]$a.id } else { '' }
-    $roleId = if ($a.PSObject.Properties['appRoleId']) { [string]$a.appRoleId } else { '' }
-    if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($roleId)) {
-      throw 'Graph app role assignment inventory entry is missing a non-empty id or appRoleId.'
-    }
-    if (-not $set.Add("$id|$roleId")) {
-      throw "Graph app role assignment inventory contains a duplicate assignment entry '$id|$roleId'."
-    }
-  }
-  return ,$set
-}
-
 function Invoke-MaesterApprovedGraphGrants {
   <#
   .SYNOPSIS
     Narrowly scoped local authoring adapter for Maester 3.0.0 Graph appRoleAssignments.
     Reuses Get-MaesterGraphAssignmentList/Get-MaesterGraphRoleInventory (no duplicated paginator),
-    enforces exact full-inventory drift detection before writes, requires recoverable created IDs,
-    and durably persists each created ID immediately (including partial runs).
+    enforces exact full-inventory drift detection before writes (including duplicates and assignment IDs),
+    requires recoverable created IDs, and durably persists each created ID immediately (including partial runs).
     Shared-component prerequisite: upstream azd-reference Grant-MaesterGraphPermissions.ps1 remains
     byte-identical to azd-components.lock.json until reviewed and bumped upstream.
   #>
@@ -316,17 +347,24 @@ function Invoke-MaesterApprovedGraphGrants {
     }
   }
 
-  # Re-read live paginated inventory immediately before any POST and require exact full-set equality.
+  # Re-read live paginated inventory immediately before any POST and require exact full-sequence equality
+  # (accounting for assignment IDs, extras, and duplicate entries).
   $liveInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $PrincipalObjectId -InvokeRequest $InvokeRequest
   if ($Plan.PSObject.Properties['resourceServicePrincipalId'] -and -not [string]::IsNullOrWhiteSpace([string]$Plan.resourceServicePrincipalId) -and
       $liveInventory.ResourceServicePrincipalId -cne [string]$Plan.resourceServicePrincipalId) {
     throw 'Microsoft Graph service principal identity changed between consent plan and apply.'
   }
 
-  $expectedSigSet = ConvertTo-MaesterAssignmentSignatureSet -Assignments $ExpectedPreExistingAssignments
-  $liveSigSet = ConvertTo-MaesterAssignmentSignatureSet -Assignments $liveInventory.PreExistingAssignments
-  if (-not $expectedSigSet.SetEquals($liveSigSet)) {
-    throw 'Graph app role assignments drifted from the approved full inventory before apply (added, removed, or replaced assignment detected). Rebuild and re-approve the consent plan.'
+  $expectedIdentities = ConvertTo-MaesterCanonicalAssignmentIdentities -Assignments $ExpectedPreExistingAssignments
+  $liveIdentities = ConvertTo-MaesterCanonicalAssignmentIdentities -Assignments $liveInventory.PreExistingAssignments
+  if (-not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $expectedIdentities -Actual $liveIdentities)) {
+    throw 'Graph app role assignments drifted from the approved full inventory before apply (added, removed, duplicated, or replaced assignment detected). Rebuild and re-approve the consent plan.'
+  }
+  if ($Plan.PSObject.Properties['existingAssignmentIdentities'] -and $null -ne $Plan.existingAssignmentIdentities) {
+    $planIdentities = ConvertTo-MaesterCanonicalAssignmentIdentities -Assignments @($Plan.existingAssignmentIdentities)
+    if (-not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $planIdentities -Actual $liveIdentities)) {
+      throw 'Graph app role assignments drifted from the reviewed consent plan assignment identities before apply. Rebuild and re-approve the consent plan.'
+    }
   }
 
   $knownIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)

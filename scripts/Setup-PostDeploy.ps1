@@ -268,7 +268,8 @@ if ($PlanOnly) {
     -PermissionProfile $PermissionProfile `
     -IncludeMailSend:$IncludeMailSend `
     -ExistingRoleValues $graphInventory.PreExistingRoleValues `
-    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId `
+    -ExistingAssignments @($graphInventory.PreExistingAssignments)
   Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
   if ($preserveExistingAccess) {
     Write-Host "Graph consent plan generated in preservation mode (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write (including runtime PATCH and runbook publish)."
@@ -299,7 +300,8 @@ else {
     -PermissionProfile $PermissionProfile `
     -IncludeMailSend:$IncludeMailSend `
     -ExistingRoleValues $graphInventory.PreExistingRoleValues `
-    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId `
+    -ExistingAssignments @($graphInventory.PreExistingAssignments)
   if ($requireGraphConsentPlan) {
     Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
     Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
@@ -357,11 +359,54 @@ else {
 
   # ──────────────────────────────────────────────
   # Grant Graph API permissions (exact approved delta only via local adapter)
+  # Preserve tracked created assignment ownership across retries and no-op reruns
+  # for the same tenant, principal, and Microsoft Graph resource SP.
   # ──────────────────────────────────────────────
 
-  $graphCreatedAssignmentIds = @()
-  $graphPreExistingAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
+  $priorCreatedIds = @()
+  $storedOwnerTenant = [string]$deploymentValues['GRAPH_OWNERSHIP_TENANT_ID']
+  $storedOwnerPrincipal = [string]$deploymentValues['GRAPH_OWNERSHIP_PRINCIPAL_ID']
+  $storedOwnerResource = [string]$deploymentValues['GRAPH_OWNERSHIP_RESOURCE_SP_ID']
+  $sameOwnershipScope = (
+    ($storedOwnerTenant -ieq $TenantId) -and
+    ($storedOwnerPrincipal -ieq $principalId) -and
+    ($storedOwnerResource -ieq $graphInventory.ResourceServicePrincipalId)
+  )
+  if (-not $sameOwnershipScope -and
+      [string]::IsNullOrWhiteSpace($storedOwnerTenant) -and
+      [string]::IsNullOrWhiteSpace($storedOwnerPrincipal) -and
+      [string]::IsNullOrWhiteSpace($storedOwnerResource) -and
+      ([string]$deploymentValues['AUTOMATION_MI_PRINCIPAL_ID'] -ieq $principalId) -and
+      ([string]$deploymentValues['AZURE_TENANT_ID'] -ieq $TenantId)) {
+    $sameOwnershipScope = $true
+  }
+
+  $rawPriorCreated = ([string]$deploymentValues['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']).Trim()
+  if ($sameOwnershipScope -and -not [string]::IsNullOrWhiteSpace($rawPriorCreated)) {
+    if ($rawPriorCreated.StartsWith('[')) {
+      try {
+        $parsedPrior = ConvertFrom-Json -InputObject $rawPriorCreated -ErrorAction Stop
+        $priorCreatedIds = @($parsedPrior | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+      }
+      catch {
+        $priorCreatedIds = @()
+      }
+    }
+    else {
+      $priorCreatedIds = @($rawPriorCreated -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    }
+  }
+
+  $liveAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
+  $carriedCreatedAssignmentIds = @($priorCreatedIds | Where-Object { $_ -in $liveAssignmentIds } | Sort-Object -Unique)
+  $graphPreExistingAssignmentIds = @($liveAssignmentIds | Where-Object { $_ -notin $carriedCreatedAssignmentIds } | Sort-Object -Unique)
+  $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds)
+
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_TENANT_ID' -Value $TenantId
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_PRINCIPAL_ID' -Value $principalId
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_RESOURCE_SP_ID' -Value $graphInventory.ResourceServicePrincipalId
   Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($graphCreatedAssignmentIds)
 
   if (@($consentPlan.missing).Count -gt 0) {
     $grantResult = Invoke-MaesterApprovedGraphGrants `
@@ -382,15 +427,15 @@ else {
       } `
       -OnAssignmentCreated {
         param($createdIdsSoFar)
-        Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($createdIdsSoFar)
+        $combined = @($carriedCreatedAssignmentIds + @($createdIdsSoFar) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+        Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($combined)
       }
     if ($null -ne $grantResult -and $grantResult.PSObject.Properties['CreatedAssignmentIds']) {
-      $graphCreatedAssignmentIds = @($grantResult.CreatedAssignmentIds)
+      $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds + @($grantResult.CreatedAssignmentIds) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
     }
   }
   else {
     Write-Host 'All reviewed Microsoft Graph permissions are already assigned; no Graph app role assignments were created.'
-    Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @()
   }
 
   Write-Host "Automation account '$automationAccountName' managed identity is configured for Maester Graph permissions."

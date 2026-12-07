@@ -343,6 +343,32 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
       }.GetNewClosure()
       { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId $principalId -Plan $plan `
           -ExpectedPreExistingAssignments $baseline -InvokeRequest $unrecoverableInvoker } | Should -Throw '*no recoverable assignment ID*'
+
+      # 4. Plan hash binds complete sorted assignment identities (including extras and duplicates)
+      $planBase = New-MaesterGraphConsentPlan -TenantId $tenantId -PrincipalObjectId $principalId -PermissionProfile Minimal `
+        -ExistingRoleValues @('Directory.Read.All', 'AuditLog.Read.All') -ResourceServicePrincipalId $graphSpId `
+        -ExistingAssignments $baseline
+      $planReplacedId = New-MaesterGraphConsentPlan -TenantId $tenantId -PrincipalObjectId $principalId -PermissionProfile Minimal `
+        -ExistingRoleValues @('Directory.Read.All', 'AuditLog.Read.All') -ResourceServicePrincipalId $graphSpId `
+        -ExistingAssignments @(
+          [pscustomobject]@{ id = 'pre-1-rotated'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-dir' }
+          $baseline[1]
+        )
+      $planDuplicate = New-MaesterGraphConsentPlan -TenantId $tenantId -PrincipalObjectId $principalId -PermissionProfile Minimal `
+        -ExistingRoleValues @('Directory.Read.All', 'AuditLog.Read.All') -ResourceServicePrincipalId $graphSpId `
+        -ExistingAssignments @($baseline[0], $baseline[0], $baseline[1])
+      $planReplacedExtra = New-MaesterGraphConsentPlan -TenantId $tenantId -PrincipalObjectId $principalId -PermissionProfile Minimal `
+        -ExistingRoleValues @('Directory.Read.All', 'AuditLog.Read.All') -ResourceServicePrincipalId $graphSpId `
+        -ExistingAssignments @(
+          $baseline[0]
+          [pscustomobject]@{ id = 'pre-extra-rotated'; principalId = $principalId; resourceId = $graphSpId; appRoleId = 'role-extra' }
+        )
+
+      $planReplacedId.planHash | Should -Not -BeExactly $planBase.planHash
+      $planDuplicate.planHash | Should -Not -BeExactly $planBase.planHash
+      $planReplacedExtra.planHash | Should -Not -BeExactly $planBase.planHash
+      { Assert-MaesterGraphConsentApproval -Plan $planReplacedId -ApprovedPlanHash $planBase.planHash } | Should -Throw '*requires approval of plan hash*'
+      { Assert-MaesterGraphConsentApproval -Plan $planDuplicate -ApprovedPlanHash $planBase.planHash } | Should -Throw '*requires approval of plan hash*'
     }
     finally {
       Remove-Module Maester-GraphConsent -Force -ErrorAction SilentlyContinue

@@ -491,4 +491,163 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
           } } | Should -Throw '*storageReadback.archiveContentEncoding*'
     }
   }
+
+  Context 'End-to-end producer-to-reader contract (mixed full-discovery and 21+ explicit test IDs)' {
+    BeforeAll {
+      $script:producerHelper = Join-Path $TestDrive 'Invoke-ProducerGate.ps1'
+      $runnerPath = Join-Path $script:repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
+      $tokens = $null; $parseErrors = $null
+      $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$parseErrors)
+      if ($parseErrors.Count) { throw 'Runbook has parse errors.' }
+      $validatorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-MaesterNativeAssessmentResult' }, $true)
+      $helperScript = @'
+param(
+  [Parameter(Mandatory)][string]$ReportJsonPath,
+  [Parameter(Mandatory)][string]$HtmlPath,
+  [Parameter(Mandatory)][string]$JunitPath,
+  [string]$RequestedTestIdsCsv = ''
+)
+$ErrorActionPreference = 'Stop'
+'@ + "`n" + $validatorAst.Extent.Text + "`n" + @'
+$report = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $ReportJsonPath -Raw) -NoEnumerate
+$reqIds = if ([string]::IsNullOrWhiteSpace($RequestedTestIdsCsv)) { @() } else { @($RequestedTestIdsCsv -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
+$validated = Assert-MaesterNativeAssessmentResult -RawOutput @($report) -OutputHtmlPath $HtmlPath -OutputJsonPath $ReportJsonPath -OutputJunitPath $JunitPath `
+  -RequestedTestIds $reqIds -EnabledWorkloads @('Entra') -WorkloadConnections @{ Entra = $true }
+$validated | ConvertTo-Json -Depth 12 -Compress
+'@
+      Set-Content -LiteralPath $script:producerHelper -Value $helperScript
+
+      function Write-ProducerArtifacts {
+        param([object[]]$Rows, [string]$Dir)
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $report = [pscustomobject]@{
+          CatalogVersion   = '3.0.0'
+          SchemaVersion    = '2.1'
+          TotalCount       = $Rows.Count
+          PassedCount      = @($Rows | Where-Object Result -CEQ 'Passed').Count
+          FailedCount      = @($Rows | Where-Object Result -CEQ 'Failed').Count
+          ErrorCount       = @($Rows | Where-Object Result -CEQ 'Error').Count
+          SkippedCount     = @($Rows | Where-Object Result -CEQ 'Skipped').Count
+          NotRunCount      = @($Rows | Where-Object Result -CEQ 'NotRun').Count
+          InvestigateCount = @($Rows | Where-Object Result -CEQ 'Investigate').Count
+          Tests            = $Rows
+        }
+        $json = $report | ConvertTo-Json -Depth 10 -Compress
+        $utf8 = [Text.Encoding]::UTF8.GetBytes($json)
+        $ms = [IO.MemoryStream]::new()
+        try {
+          $gz = [IO.Compression.GzipStream]::new($ms, [IO.Compression.CompressionMode]::Compress, $true)
+          try { $gz.Write($utf8, 0, $utf8.Length) } finally { $gz.Dispose() }
+          $b64 = [Convert]::ToBase64String($ms.ToArray())
+        } finally { $ms.Dispose() }
+        $html = "<!doctype html><html><body><script type=`"application/octet-stream`" id=`"maester-report-data`" data-encoding=`"gzip+base64`">$b64</script></body></html>"
+        $cases = foreach ($r in $Rows) {
+          if ($r.Result -ceq 'NotRun') { continue }
+          $cls = [Security.SecurityElement]::Escape([string]$r.Block)
+          $nm = [Security.SecurityElement]::Escape("$($r.Block).$($r.Name)")
+          switch ($r.Result) {
+            'Failed'  { "<testcase classname=`"$cls`" name=`"$nm`"><failure message=`"finding`"/></testcase>" }
+            'Skipped' { "<testcase classname=`"$cls`" name=`"$nm`"><skipped message=`"skipped`"/></testcase>" }
+            default   { "<testcase classname=`"$cls`" name=`"$nm`"/>" }
+          }
+        }
+        $caseList = @($cases)
+        $junit = "<testsuites><testsuite name=`"Maester`" tests=`"$($caseList.Count)`" errors=`"0`">$($caseList -join '')</testsuite></testsuites>"
+        $htmlPath = Join-Path $Dir 'report.html'
+        $jsonPath = Join-Path $Dir 'report.json'
+        $junitPath = Join-Path $Dir 'report.xml'
+        Set-Content -LiteralPath $htmlPath -Value $html
+        Set-Content -LiteralPath $jsonPath -Value $json
+        Set-Content -LiteralPath $junitPath -Value $junit
+        return [pscustomobject]@{ Report = $report; HtmlPath = $htmlPath; JsonPath = $jsonPath; JunitPath = $junitPath }
+      }
+    }
+
+    It 'accepts mixed full-discovery including skipped ActiveDirectory rows from producer through Read-AutomationJobEvidence' {
+      $rows = @(
+        [pscustomobject]@{ Id = 'MT.1068'; Block = 'Entra ID'; Name = 'MT.1068: Tenant creation'; Service = @('Graph'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'MT.1069'; Block = 'Entra ID'; Name = 'MT.1069: Group creation'; Service = @('Graph'); Format = 'Native'; Result = 'Failed'; ReasonCode = $null }
+        [pscustomobject]@{ Id = 'AD-CFG-01'; Block = 'Active Directory'; Name = 'AD-CFG-01: Tombstone'; Service = @('ActiveDirectory'); Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+        [pscustomobject]@{ Id = 'AD-CFG-02'; Block = 'Active Directory'; Name = 'AD-CFG-02: Recycle Bin'; Service = @('ActiveDirectory'); Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+        [pscustomobject]@{ Id = 'MT.1080'; Block = 'SharePoint'; Name = 'MT.1080: SPO check'; Service = @('SharePointOnline'); Format = 'Native'; Result = 'Skipped'; ReasonCode = 'ServiceNotConnected' }
+      )
+      $art = Write-ProducerArtifacts -Rows $rows -Dir (Join-Path $TestDrive 'mixed-discovery')
+      $rawOut = & pwsh -NoProfile -File $script:producerHelper -ReportJsonPath $art.JsonPath -HtmlPath $art.HtmlPath -JunitPath $art.JunitPath
+      $LASTEXITCODE | Should -Be 0
+      $validated = ($rawOut -join '') | ConvertFrom-Json -AsHashtable
+      $validated.Workloads.ContainsKey('ActiveDirectory') | Should -BeFalse
+      $validated.Workloads['Other'].SkippedCount | Should -Be 3
+      $validated.Workloads['Entra'].CompletedCount | Should -Be 2
+
+      $jobId = '44444444-4444-4444-8444-444444444444'
+      $now = [datetimeoffset]::UtcNow
+      $pkgs = [ordered]@{}
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
+      $receipt = [ordered]@{
+        SchemaVersion  = 2
+        Kind           = 'Maester.AssessmentReceipt'
+        RequestedJobId = $jobId
+        StartedAt      = $now.AddSeconds(-10).ToString('o')
+        CompletedAt    = $now.ToString('o')
+        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Packages = $pkgs }
+        Assessment     = [ordered]@{
+          Outcome             = 'Completed'
+          CatalogVersion      = $validated.CatalogVersion
+          ReportSchemaVersion = $validated.ReportSchemaVersion
+          Counts              = $validated.Counts
+          Workloads           = $validated.Workloads
+          SkipReasons         = $validated.SkipReasons
+          ReportSha256        = $validated.ReportSha256
+          JunitSha256         = $validated.JunitSha256
+        }
+        Publication    = [ordered]@{ Archive = 'Published'; ArchiveBlobName = 'maester-report-2026-12-07-043000.html.gz'; Latest = 'Published'; WebApp = 'Disabled'; Mail = 'Disabled' }
+      }
+      $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 10 -Compress)
+      $ev = Read-AutomationJobEvidence -Output $line -JobContent $script:runbookContent -ExpectedContent $script:runbookContent `
+        -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectStorage
+      $ev.WorkloadCoverageVerified | Should -BeTrue
+      $ev.Receipt.Assessment.Workloads['Other'].SkippedCount | Should -Be 3
+    }
+
+    It 'preserves all 25 explicitly requested test IDs from producer through Read-AutomationJobEvidence without 20-item truncation' {
+      $requestedIds = @(1..25 | ForEach-Object { "MT.$(1000 + $_)" })
+      $rows = @($requestedIds | ForEach-Object {
+        [pscustomobject]@{ Id = $_; Block = 'Entra ID'; Name = "$($_): Explicit check"; Service = @('Graph'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+      })
+      $art = Write-ProducerArtifacts -Rows $rows -Dir (Join-Path $TestDrive 'explicit-25')
+      $rawOut = & pwsh -NoProfile -File $script:producerHelper -ReportJsonPath $art.JsonPath -HtmlPath $art.HtmlPath -JunitPath $art.JunitPath -RequestedTestIdsCsv ($requestedIds -join ',')
+      $LASTEXITCODE | Should -Be 0
+      $validated = ($rawOut -join '') | ConvertFrom-Json -AsHashtable
+      @($validated.Workloads['Entra'].CompletedIds).Count | Should -Be 25
+
+      $jobId = '55555555-5555-4555-8555-555555555555'
+      $now = [datetimeoffset]::UtcNow
+      $pkgs = [ordered]@{}
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
+      $receipt = [ordered]@{
+        SchemaVersion  = 2
+        Kind           = 'Maester.AssessmentReceipt'
+        RequestedJobId = $jobId
+        StartedAt      = $now.AddSeconds(-10).ToString('o')
+        CompletedAt    = $now.ToString('o')
+        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Packages = $pkgs }
+        Assessment     = [ordered]@{
+          Outcome             = 'Completed'
+          CatalogVersion      = $validated.CatalogVersion
+          ReportSchemaVersion = $validated.ReportSchemaVersion
+          Counts              = $validated.Counts
+          Workloads           = $validated.Workloads
+          SkipReasons         = $validated.SkipReasons
+          ReportSha256        = $validated.ReportSha256
+          JunitSha256         = $validated.JunitSha256
+        }
+        Publication    = [ordered]@{ Archive = 'Published'; ArchiveBlobName = 'maester-report-2026-12-07-043500.html.gz'; Latest = 'Published'; WebApp = 'Disabled'; Mail = 'Disabled' }
+      }
+      $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 10 -Compress)
+      $ev = Read-AutomationJobEvidence -Output $line -JobContent $script:runbookContent -ExpectedContent $script:runbookContent `
+        -JobId $jobId -NotBefore $now.AddMinutes(-1) -ExpectStorage -ExpectedTestIds $requestedIds
+      $ev.WorkloadCoverageVerified | Should -BeTrue
+      @($ev.Receipt.Assessment.Workloads['Entra'].CompletedIds).Count | Should -Be 25
+    }
+  }
 }
