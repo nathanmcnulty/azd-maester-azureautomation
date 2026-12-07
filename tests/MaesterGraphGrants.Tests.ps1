@@ -369,6 +369,24 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
       $planReplacedExtra.planHash | Should -Not -BeExactly $planBase.planHash
       { Assert-MaesterGraphConsentApproval -Plan $planReplacedId -ApprovedPlanHash $planBase.planHash } | Should -Throw '*requires approval of plan hash*'
       { Assert-MaesterGraphConsentApproval -Plan $planDuplicate -ApprovedPlanHash $planBase.planHash } | Should -Throw '*requires approval of plan hash*'
+
+      # 5. Post-hash mutations of Plan.desired or Plan.missing must be rejected even with intact planHash
+      $mutatedDesired = $planBase | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+      $mutatedDesired.desired = @($mutatedDesired.desired + @('RoleManagement.ReadWrite.Directory'))
+      { Assert-MaesterGraphConsentApproval -Plan $mutatedDesired -ApprovedPlanHash $planBase.planHash } | Should -Throw '*modified after generation*'
+
+      $mutatedMissing = $planBase | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+      $mutatedMissing.missing = @($mutatedMissing.missing + @('RoleManagement.ReadWrite.Directory'))
+      { Assert-MaesterGraphConsentApproval -Plan $mutatedMissing -ApprovedPlanHash $planBase.planHash } | Should -Throw '*modified after generation*'
+
+      # 6. Explicit adapter TenantId or PrincipalObjectId mismatch against Plan must fail before any read or write
+      $targetCalls = @{ Count = 0 }
+      $targetInvoker = { param($m, $u, $t, $b) $targetCalls.Count++; throw 'should not be called' }.GetNewClosure()
+      { Invoke-MaesterApprovedGraphGrants -TenantId '99999999-9999-4999-8999-999999999999' -PrincipalObjectId $principalId -Plan $planBase `
+          -ApprovedPlanHash $planBase.planHash -RequireApproval -ExpectedPreExistingAssignments $baseline -InvokeRequest $targetInvoker } | Should -Throw '*does not match the approved consent plan*'
+      { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId '88888888-8888-4888-8888-888888888888' -Plan $planBase `
+          -ApprovedPlanHash $planBase.planHash -RequireApproval -ExpectedPreExistingAssignments $baseline -InvokeRequest $targetInvoker } | Should -Throw '*does not match the approved consent plan*'
+      $targetCalls.Count | Should -Be 0
     }
     finally {
       Remove-Module Maester-GraphConsent -Force -ErrorAction SilentlyContinue

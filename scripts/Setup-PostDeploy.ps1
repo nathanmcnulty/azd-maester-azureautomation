@@ -398,7 +398,55 @@ else {
   }
 
   $liveAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
-  $carriedCreatedAssignmentIds = @($priorCreatedIds | Where-Object { $_ -in $liveAssignmentIds } | Sort-Object -Unique)
+  # Retain all previously tracked created IDs for the same (tenant, principal, resource) scope;
+  # never drop a tracked ID solely because a single Graph read omitted it.
+  $carriedCreatedList = [System.Collections.Generic.List[string]]::new()
+  foreach ($priorId in @($priorCreatedIds)) {
+    if (-not [string]::IsNullOrWhiteSpace($priorId) -and -not $carriedCreatedList.Contains($priorId)) {
+      $carriedCreatedList.Add($priorId)
+    }
+  }
+
+  # Reconcile any unresolved pre-POST intent from a prior attempt where POST succeeded
+  # but post-POST persistence failed, without adopting unexplained assignments.
+  $rawPendingIntent = ([string]$deploymentValues['GRAPH_PENDING_APPROLE_INTENT']).Trim()
+  $pendingIntentResolved = $false
+  if ($sameOwnershipScope -and -not [string]::IsNullOrWhiteSpace($rawPendingIntent)) {
+    try {
+      $pendingIntent = ConvertFrom-Json -InputObject $rawPendingIntent -ErrorAction Stop
+    }
+    catch {
+      throw 'Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT is malformed and must be inspected before retrying.'
+    }
+    if ([string]$pendingIntent.tenantId -ieq $TenantId -and
+        [string]$pendingIntent.principalObjectId -ieq $principalId -and
+        [string]$pendingIntent.resourceServicePrincipalId -ieq $graphInventory.ResourceServicePrincipalId -and
+        -not [string]::IsNullOrWhiteSpace([string]$pendingIntent.appRoleId)) {
+      $prePostIds = @($pendingIntent.prePostAssignmentIds | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      $reconcileMatches = @($graphInventory.PreExistingAssignments | Where-Object {
+        $null -ne $_ -and
+        $_.PSObject.Properties['appRoleId'] -and [string]$_.appRoleId -ceq [string]$pendingIntent.appRoleId -and
+        $_.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$_.id) -and
+        ([string]$_.id -cnotin $prePostIds) -and
+        (-not $carriedCreatedList.Contains([string]$_.id))
+      })
+      if ($reconcileMatches.Count -eq 1) {
+        $carriedCreatedList.Add([string]$reconcileMatches[0].id)
+        $pendingIntentResolved = $true
+      }
+      elseif ($reconcileMatches.Count -eq 0) {
+        $pendingIntentResolved = $true
+      }
+      else {
+        throw "Graph ownership reconciliation blocked: $($reconcileMatches.Count) unexplained assignments matched pending intent for role '$($pendingIntent.roleValue)'. Reconcile manually before retrying."
+      }
+    }
+    else {
+      throw 'Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT does not match the current tenant, principal, or Graph resource.'
+    }
+  }
+
+  $carriedCreatedAssignmentIds = @($carriedCreatedList.ToArray() | Sort-Object -Unique)
   $graphPreExistingAssignmentIds = @($liveAssignmentIds | Where-Object { $_ -notin $carriedCreatedAssignmentIds } | Sort-Object -Unique)
   $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds)
 
@@ -407,6 +455,9 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_RESOURCE_SP_ID' -Value $graphInventory.ResourceServicePrincipalId
   Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
   Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($graphCreatedAssignmentIds)
+  if ($pendingIntentResolved) {
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ''
+  }
 
   if (@($consentPlan.missing).Count -gt 0) {
     $grantResult = Invoke-MaesterApprovedGraphGrants `
@@ -425,10 +476,15 @@ else {
           Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
         }
       } `
+      -OnBeforeAssignmentPost {
+        param($intent)
+        Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ($intent | ConvertTo-Json -Depth 5 -Compress)
+      } `
       -OnAssignmentCreated {
         param($createdIdsSoFar)
         $combined = @($carriedCreatedAssignmentIds + @($createdIdsSoFar) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
         Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($combined)
+        Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ''
       }
     if ($null -ne $grantResult -and $grantResult.PSObject.Properties['CreatedAssignmentIds']) {
       $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds + @($grantResult.CreatedAssignmentIds) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)

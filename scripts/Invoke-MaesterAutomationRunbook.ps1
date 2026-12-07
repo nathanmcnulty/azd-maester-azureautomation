@@ -237,23 +237,31 @@ function Assert-MaesterNativeAssessmentResult {
   function Resolve-RowWorkload {
     param($Row)
     $rowId = if ($Row.PSObject.Properties['Id'] -and $Row.Id -is [string]) { $Row.Id } else { '' }
-    $rowBlock = if ($Row.PSObject.Properties['Block'] -and $Row.Block -is [string]) { $Row.Block } else { '' }
     $rowFormat = if ($Row.PSObject.Properties['Format'] -and $Row.Format -is [string]) { $Row.Format } else { '' }
+    $rowSource = if ($Row.PSObject.Properties['Source'] -and $Row.Source -is [string]) { $Row.Source } else { '' }
+    $rowSuite = if ($Row.PSObject.Properties['Suite'] -and $Row.Suite -is [string]) { $Row.Suite } else { '' }
 
     # When the pinned Maester 3.0.0 catalog is loaded, require an exact catalog entry AND
-    # matching row provenance (Block and Format) before granting credit to any required
-    # workload (Entra, Exchange, Teams, Azure). Unknown IDs or mismatched provenance always
-    # classify as 'Other' so spoofed or custom rows with Block='Entra' cannot satisfy gates.
+    # affirmative non-empty exact provenance match on Block, Format, Source, and Suite wherever
+    # defined in the pinned catalog before granting credit to any required workload
+    # (Entra, Exchange, Teams, Azure). Unknown IDs, null/missing Format, or spoofed Source/Suite
+    # (e.g., Source='Custom' or Suite='Custom') always classify as 'Other'.
     if ($catalogById.Count -gt 0) {
       $catEntry = $null
       if ([string]::IsNullOrWhiteSpace($rowId) -or -not $catalogById.TryGetValue($rowId, [ref]$catEntry)) {
         return 'Other'
       }
-      $catBlock = if ($catEntry.PSObject.Properties['Block'] -and $catEntry.Block -is [string]) { $catEntry.Block } else { '' }
-      $catFormat = if ($catEntry.PSObject.Properties['Format'] -and $catEntry.Format -is [string]) { $catEntry.Format } else { '' }
-      if ((-not [string]::IsNullOrEmpty($catBlock) -and $rowBlock -cne $catBlock) -or
-          (-not [string]::IsNullOrEmpty($catFormat) -and -not [string]::IsNullOrEmpty($rowFormat) -and $rowFormat -cne $catFormat)) {
+      if ([string]::IsNullOrWhiteSpace($rowFormat)) {
         return 'Other'
+      }
+      foreach ($provField in @('Block', 'Format', 'Source', 'Suite')) {
+        $catVal = if ($catEntry.PSObject.Properties[$provField] -and $catEntry.$provField -is [string]) { $catEntry.$provField } else { '' }
+        if (-not [string]::IsNullOrEmpty($catVal)) {
+          $rowVal = if ($Row.PSObject.Properties[$provField] -and $Row.$provField -is [string]) { $Row.$provField } else { '' }
+          if ([string]::IsNullOrEmpty($rowVal) -or $rowVal -cne $catVal) {
+            return 'Other'
+          }
+        }
       }
 
       $services = [Collections.Generic.List[string]]::new()
@@ -279,9 +287,11 @@ function Assert-MaesterNativeAssessmentResult {
     }
 
     # Offline mock/unit-test fallback when Maester 3.0.0 module is not loaded:
-    # still require a recognized built-in ID prefix AND explicit Service metadata (never
-    # classify an unknown ID with Block='Entra' as Entra).
-    if ($rowId -cnotmatch '^(MT|EIDSCA|CISA|CIS|ORCA|EXO)\.[A-Za-z0-9._-]+\z') {
+    # require a recognized built-in ID prefix, non-empty Format, non-Custom Source/Suite,
+    # and explicit Service metadata.
+    if ($rowId -cnotmatch '^(MT|EIDSCA|CISA|CIS|ORCA|EXO)\.[A-Za-z0-9._-]+\z' -or
+        [string]::IsNullOrWhiteSpace($rowFormat) -or
+        ($rowSource -ieq 'Custom') -or ($rowSuite -ieq 'Custom')) {
       return 'Other'
     }
     $rowServices = [Collections.Generic.List[string]]::new()

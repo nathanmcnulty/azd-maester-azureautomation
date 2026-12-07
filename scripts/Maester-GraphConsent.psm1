@@ -293,6 +293,14 @@ function Assert-MaesterGraphConsentApproval {
   if ($Plan.schemaVersion -cne '1.0' -or
       $Plan.maesterVersion -cne '3.0.0' -or
       $Plan.removalPolicy -cne 'PreserveExistingGrants' -or
+      [string]$Plan.tenantId -cne $recomputed.tenantId -or
+      [string]$Plan.principalObjectId -cne $recomputed.principalObjectId -or
+      [string]$Plan.resourceServicePrincipalId -cne $recomputed.resourceServicePrincipalId -or
+      -not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $recomputed.desired -Actual @($Plan.desired)) -or
+      -not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $recomputed.missing -Actual @($Plan.missing)) -or
+      -not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $recomputed.existing -Actual @($Plan.existing)) -or
+      -not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $recomputed.preExistingExtra -Actual @($Plan.preExistingExtra)) -or
+      -not (Test-MaesterCanonicalIdentitySequenceEqual -Expected $recomputed.existingAssignmentIdentities -Actual @($existingIdentities)) -or
       $recomputed.planHash -cne $Plan.planHash) {
     throw 'The Graph consent plan was modified after generation. Build and review a fresh plan.'
   }
@@ -325,8 +333,15 @@ function Invoke-MaesterApprovedGraphGrants {
     [switch]$RequireApproval,
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$ExpectedPreExistingAssignments,
     [scriptblock]$InvokeRequest,
+    [scriptblock]$OnBeforeAssignmentPost,
     [scriptblock]$OnAssignmentCreated
   )
+
+  $tenantGuid = [guid]::Empty
+  if (-not [guid]::TryParse($TenantId, [ref]$tenantGuid) -or $tenantGuid -eq [guid]::Empty) {
+    throw 'TenantId must be a non-empty GUID.'
+  }
+  $TenantId = $tenantGuid.ToString()
 
   $principalGuid = [guid]::Empty
   if (-not [guid]::TryParse($PrincipalObjectId, [ref]$principalGuid) -or $principalGuid -eq [guid]::Empty) {
@@ -334,8 +349,19 @@ function Invoke-MaesterApprovedGraphGrants {
   }
   $PrincipalObjectId = $principalGuid.ToString()
 
+  # Bind explicit adapter TenantId and PrincipalObjectId to the consent plan BEFORE any read or write.
+  $planTenantGuid = [guid]::Empty
+  $planPrincipalGuid = [guid]::Empty
+  if (-not $Plan.PSObject.Properties['tenantId'] -or -not [guid]::TryParse([string]$Plan.tenantId, [ref]$planTenantGuid) -or $planTenantGuid -ne $tenantGuid -or
+      -not $Plan.PSObject.Properties['principalObjectId'] -or -not [guid]::TryParse([string]$Plan.principalObjectId, [ref]$planPrincipalGuid) -or $planPrincipalGuid -ne $principalGuid) {
+    throw 'Graph grant target tenantId or principalObjectId does not match the approved consent plan.'
+  }
+
   if ($RequireApproval) {
     Assert-MaesterGraphConsentApproval -Plan $Plan -ApprovedPlanHash $ApprovedPlanHash
+  }
+  elseif ($Plan.PSObject.Properties['planHash'] -and -not [string]::IsNullOrWhiteSpace([string]$Plan.planHash)) {
+    Assert-MaesterGraphConsentApproval -Plan $Plan -ApprovedPlanHash ([string]$Plan.planHash)
   }
 
   $missingRoles = @($Plan.missing | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
@@ -388,6 +414,19 @@ function Invoke-MaesterApprovedGraphGrants {
       principalId = $PrincipalObjectId
       resourceId  = $liveInventory.ResourceServicePrincipalId
       appRoleId   = $roleId
+    }
+
+    # Record durable pre-POST intent before calling Graph so ownership can be reconciled
+    # if POST succeeds and post-POST persistence fails.
+    if ($OnBeforeAssignmentPost) {
+      & $OnBeforeAssignmentPost ([ordered]@{
+        tenantId                   = $TenantId
+        principalObjectId          = $PrincipalObjectId
+        resourceServicePrincipalId = $liveInventory.ResourceServicePrincipalId
+        appRoleId                  = $roleId
+        roleValue                  = $roleValue
+        prePostAssignmentIds       = @($knownIds | Sort-Object)
+      })
     }
 
     $postResponse = if ($InvokeRequest) {

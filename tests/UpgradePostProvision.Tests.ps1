@@ -1488,4 +1488,116 @@ Describe 'Existing upgrade postdeployment preservation' {
     $createdAfterNoop | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
     $preAfterNoop.Count | Should -Be $preAssigned.Count
   }
+
+  It 'reconciles pre-POST intent after post-POST persistence failure without adopting unexplained assignments and retains tracked IDs on incomplete reads' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+
+    $allProfileRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended)
+    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 2))
+    $missingTwo = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 2))
+
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allProfileRoles | ForEach-Object { [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
+    $roleObjects += [pscustomobject]@{ id = 'role-AuditLog.Read.All'; value = 'AuditLog.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+    $liveList = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $preAssigned) {
+      $liveList.Add([pscustomobject]@{ id = "pre-$r"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$r" })
+    }
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.LiveAssignmentsList = $liveList
+    $global:upgradeFixture.FailCreatedPersistOnce = $true
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $false
+
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId, $Body)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') { return $null }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+        $global:upgradeFixture.LiveAssignmentsList.Add($created)
+        return $created
+      }
+      if ($Uri -like '*/appRoleAssignments*') {
+        $items = @($global:upgradeFixture.LiveAssignmentsList.ToArray())
+        if ($global:upgradeFixture.OmitFirstCreatedOnRead) {
+          $items = @($items | Where-Object { $_.id -cne "created-role-$($missingTwo[0])" })
+        }
+        return [pscustomobject]@{ value = $items }
+      }
+      return $null
+    }
+
+    Mock azd {
+      $global:LASTEXITCODE = 0
+      $global:upgradeFixture.Calls.Add("azd $($args -join ' ')")
+      if ($args[1] -eq 'get-values') { return ($global:upgradeFixture.Values | ConvertTo-Json -Depth 30 -Compress) }
+      if ($args[1] -eq 'set') {
+        if ([string]$args[4] -eq 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -and -not [string]::IsNullOrWhiteSpace([string]$args[5]) -and $global:upgradeFixture.FailCreatedPersistOnce) {
+          $global:upgradeFixture.FailCreatedPersistOnce = $false
+          throw 'simulated persistence failure after Graph POST'
+        }
+        $global:upgradeFixture.Values[[string]$args[4]] = [string]$args[5]
+        return
+      }
+      throw "Unexpected azd call: $args"
+    }
+
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+
+    # 1. POST #1 succeeds in Graph, then persistence fails: GRAPH_PENDING_APPROLE_INTENT MUST be durably recorded
+    $plan1 = Invoke-UpgradeWrapper -PlanOnly
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan1.planHash } | Should -Throw '*simulated persistence failure after Graph POST*'
+    $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -Match ([regex]::Escape("role-$($missingTwo[0])"))
+    @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ }).Count | Should -Be 0
+
+    # Add an unrelated unexplained extra assignment before retry to prove reconciliation NEVER adopts unexplained assignments
+    $global:upgradeFixture.LiveAssignmentsList.Add([pscustomobject]@{ id = 'unexplained-extra-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = 'role-AuditLog.Read.All' })
+
+    # 2. Retry: reconciles ONLY the pending intent into GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS, clears intent, completes second role
+    $plan2 = Invoke-UpgradeWrapper -PlanOnly
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan2.planHash
+    $createdAfterReconcile = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $preAfterReconcile = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterReconcile | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
+    $createdAfterReconcile | Should -Not -Contain 'unexplained-extra-id'
+    $preAfterReconcile | Should -Contain 'unexplained-extra-id'
+    $preAfterReconcile | Should -Not -Contain "created-role-$($missingTwo[0])"
+    [string]::IsNullOrWhiteSpace([string]$global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']) | Should -BeTrue
+
+    # 3. Incomplete read omitting first created ID: MUST retain tracked created ID (never drop on one omission)
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'true'
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $true
+    $plan3 = Invoke-UpgradeWrapper -PlanOnly
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan3.planHash
+    $createdAfterIncomplete = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterIncomplete | Should -Contain "created-role-$($missingTwo[0])"
+    $createdAfterIncomplete | Should -Contain "created-role-$($missingTwo[1])"
+  }
 }

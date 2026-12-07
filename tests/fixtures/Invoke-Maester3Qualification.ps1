@@ -156,6 +156,66 @@ function Test-Qualification$outcome {
   if ($nonEntraRejected -notlike "*Enabled workload 'Entra' completed zero assessment rows*") {
     throw "Production gate unexpectedly allowed non-catalog custom rows to satisfy Entra workload gate: $nonEntraRejected"
   }
+
+  # Verify real-package catalog provenance with the pinned Maester 3.0.0 module loaded:
+  # genuine MT.1068 provenance (Block='Entra ID', Format='Native', Source='Maester', Suite='Maester')
+  # satisfies Entra, while spoofed Source='Custom'/Suite='Custom' or Format=$null is rejected.
+  $maesterLoaded = Get-Module -Name Maester | Where-Object { $_.Version -eq [version]'3.0.0' } | Select-Object -First 1
+  foreach ($provCase in @(
+    @{ Name = 'genuine'; Format = 'Native'; Source = 'Maester'; Suite = 'Maester'; ShouldPass = $true }
+    @{ Name = 'spoof-custom'; Format = 'Native'; Source = 'Custom'; Suite = 'Custom'; ShouldPass = $false }
+    @{ Name = 'spoof-null-format'; Format = $null; Source = 'Maester'; Suite = 'Maester'; ShouldPass = $false }
+  )) {
+    $caseDir = New-Item -ItemType Directory -Path (Join-Path $root "prov-$($provCase.Name)") -Force
+    $caseHtml = Join-Path $caseDir.FullName 'TestResults.html'
+    $caseJson = Join-Path $caseDir.FullName 'TestResults.json'
+    $caseJunit = Join-Path $caseDir.FullName 'TestResults.xml'
+    $caseResult = [pscustomobject]@{
+      SchemaVersion    = '2.1'
+      CatalogVersion   = '3.0.0'
+      EndOfJson        = 'EndOfJson'
+      Result           = 'Passed'
+      TotalCount       = 1
+      PassedCount      = 1
+      FailedCount      = 0
+      ErrorCount       = 0
+      SkippedCount     = 0
+      NotRunCount      = 0
+      InvestigateCount = 0
+      Tests            = @(
+        [pscustomobject]@{
+          Id         = 'MT.1068'
+          Name       = 'MT.1068: Tenant creation should be restricted'
+          Block      = 'Entra ID'
+          Format     = $provCase.Format
+          Source     = $provCase.Source
+          Suite      = $provCase.Suite
+          Result     = 'Passed'
+          ReasonCode = $null
+          ReasonDetail = $null
+          Duration   = '00:00:00.0100000'
+        }
+      )
+    }
+    ($caseResult | ConvertTo-Json -Depth 5 -WarningAction SilentlyContinue) | Out-File -FilePath $caseJson -Encoding utf8
+    (Maester\Get-MtHtmlReport -MaesterResults $caseResult -RedactUserIdentity None) | Out-File -FilePath $caseHtml -Encoding utf8
+    & $maesterLoaded { param($r, $p) Export-MtTestResultXml -MaesterResults $r -Path $p -Format JUnitXml -ErrorAction Stop } $caseResult $caseJunit
+    if ($provCase.ShouldPass) {
+      $provValidated = Assert-MaesterNativeAssessmentResult -RawOutput @($caseResult) -OutputHtmlPath $caseHtml -OutputJsonPath $caseJson -OutputJunitPath $caseJunit -EnabledWorkloads @('Entra') -WorkloadConnections @{ Entra = $true }
+      if ($provValidated.Workloads['Entra'].CompletedCount -ne 1) {
+        throw 'Production gate did not credit genuine pinned-catalog MT.1068 to Entra.'
+      }
+    }
+    else {
+      $spoofRejected = try {
+        Assert-MaesterNativeAssessmentResult -RawOutput @($caseResult) -OutputHtmlPath $caseHtml -OutputJsonPath $caseJson -OutputJunitPath $caseJunit -EnabledWorkloads @('Entra') -WorkloadConnections @{ Entra = $true } | Out-Null
+        ''
+      } catch { $_.Exception.Message }
+      if ($spoofRejected -notlike "*Enabled workload 'Entra' completed zero assessment rows*") {
+        throw "Production gate unexpectedly accepted $($provCase.Name) MT.1068 for Entra workload gate: $spoofRejected"
+      }
+    }
+  }
   $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
   $failed = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
   $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Error' -Outcome 'NotRun'

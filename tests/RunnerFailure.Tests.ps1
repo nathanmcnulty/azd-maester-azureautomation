@@ -131,6 +131,16 @@ function Invoke-Maester {
         [pscustomobject]@{ Id = 'CUSTOM.9999'; Block = 'Entra'; Name = 'CUSTOM.9999: Spoofed Entra block'; Service = @('Graph'); Tag = @('Entra'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
       )
     }
+    'spoofed-custom-source' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1068'; Block = 'Entra ID'; Name = 'MT.1068: Spoofed custom source'; Service = @('Graph'); Source = 'Custom'; Suite = 'Custom'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+      )
+    }
+    'spoofed-null-format' {
+      @(
+        [pscustomobject]@{ Id = 'MT.1068'; Block = 'Entra ID'; Name = 'MT.1068: Missing format'; Service = @('Graph'); Source = 'Maester'; Suite = 'Maester'; Format = $null; Result = 'Passed'; ReasonCode = $null }
+      )
+    }
     default {
       @(
         [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra ID'; Name = 'MT.1001: Check 1'; Service = @('Graph'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
@@ -307,9 +317,11 @@ function Set-BlobContent {
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
   }
 
-  It 'rejects an Active Directory row (AD-CFG-01) or unknown ID with Block=Entra from satisfying the Entra workload gate' -ForEach @(
+  It 'rejects an Active Directory row (AD-CFG-01), unknown ID, spoofed Custom Source/Suite, or null Format from satisfying the Entra workload gate' -ForEach @(
     @{ Mode = 'ad-only-row' }
     @{ Mode = 'unknown-entra-block' }
+    @{ Mode = 'spoofed-custom-source' }
+    @{ Mode = 'spoofed-null-format' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
     $env:RUNNER_TEST_MODE = $Mode
