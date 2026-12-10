@@ -12,7 +12,31 @@ Keep the existing deployment stopped at the ownership gate if the original GUID 
 
 After recovering the original published source and runtime, use PowerShell 7.5 or later to run `scripts/Review-JobScheduleReplacement.ps1 -EvidencePath <capture.json> -RollbackSourcePath <original.ps1> -JournalPath <new-journal.json>` to check a proposed mapping offline. The evidence document uses `accountId`, `principalId`, `originalAccount`, `currentAccount`, `originalAssociation`, `replacementAssociation` (exact GET), `originalLookup` (exact `resourceId` and numeric HTTP `status`), `currentAssociationInventory` (complete `value` array), `originalSchedule`, `currentSchedule`, `originalRunbook`, `currentRunbook`, `originalPublishedSha256`, and `currentPublishedSha256`. Keep the raw capture and successful fresh rollback receipt alongside the journal.
 
-A journal records a candidate mapping for operator review and refuses to overwrite an earlier journal. The verifier requires the original exact GET to be 404 and exactly one entry involving either endpoint, with matching runbook, schedule, worker, and parameter values. Review the fresh Azure reads and the retained rollback receipt before deciding whether to reconcile the selected environment. The production ownership gate still rejects the old receipt against a replacement GUID. Where stable GUIDs are required, use a separate runbook rollout and an explicitly reviewed schedule cutover.
+A journal records a candidate mapping for operator review and refuses to overwrite an earlier journal. The verifier requires the original exact GET to be 404 and exactly one entry involving either endpoint, with matching runbook, schedule, worker, and parameter values. The production ownership gate still rejects the old receipt against a replacement GUID.
+
+### Approve a metadata-only replacement
+
+Use this separately authorized procedure after validating the restored published runbook and retaining the rollback job receipt and report readback. It requires a selected azd environment whose complete ownership receipt and derived association ID both still identify the original GUID. For custom solution metadata, the selected environment must already have an explicit `AUTOMATION_ADOPT_SOLUTION_TAG` and `AUTOMATION_UPGRADE_PRESERVE_ACCESS=true`. The captured and live tags must match that exact value. An ownership adoption triplet requires separate review. Inventory outside consumers, including monitoring, automation, and any stored resource IDs. Approve the replacement explicitly only once those consumers can tolerate or have a migration plan for the ID change.
+
+From the deployment's azd project, hash the exact journal you reviewed and run the approval command with the exact environment, subscription, tenant, and resource group. Use an access-controlled directory and a new filename for the original receipt archive. Keep Azure deployment and local azd writers idle throughout the operation.
+
+```powershell
+./scripts/Approve-JobScheduleReplacement.ps1 -EnvironmentName <environment> `
+  -SubscriptionId <subscription-guid> -TenantId <tenant-guid> -ResourceGroupName <resource-group> `
+  -EvidencePath <capture.json> -RollbackSourcePath <original.ps1> -JournalPath <reviewed-journal.json> `
+  -ApprovedJournalSha256 <reviewed-journal-sha256> -OriginalReceiptArchivePath <new-original-receipt.json> `
+  -ApproveExternalAssociationIdReplacement
+```
+
+Approval revalidates the offline evidence and then reads the exact account and system-assigned identity, old and replacement associations, full association inventory, schedule, published runbook, and published bytes twice from ARM. Both passes must agree, return 404 for the exact old ID, confirm the exact approved replacement as the sole association using either endpoint, and verify its worker and parameters. The command archives the original ownership receipt before updating `AUTOMATION_OWNED_JOB_SCHEDULE_ID` and `AUTOMATION_JOB_SCHEDULE_ID` in one azd invocation and verifies the readback. It uses only GET requests against ARM. The original evidence and review journal are retained.
+
+The reads and azd write do not share a transaction. If azd reports a write or readback failure, inspect both GUID values and retain the archive before any retry. An approval requires both values to match the original receipt at entry. Keep the deployment stopped if the state is mixed or the GUID has changed again.
+
+### Parallel runbook rollout when the original GUID is an external contract
+
+Keep the original published runbook, runtime, schedule resource, association and receipt in place. Under separate authorization, publish the candidate to a distinct runbook in the same account and bind it to the separate candidate runtime. Leave it unscheduled during manual validation. Verify the exact executed source, runtime import and native assessment receipts, and authenticated report bytes. Isolate validation report output from the authoritative latest report and keep mail disabled.
+
+Prepare a distinct disabled schedule with the approved recurrence, timezone and next eligible window, and capture the new association's exact ID, worker and parameters. Obtain approval for a separate scheduling and external-consumer cutover. In a window clear of scheduled and active jobs, disable the legacy schedule, verify it is disabled and its original association still resolves by GUID, then enable the candidate schedule. Verify that only the candidate can fire, read back its next invocation, and verify the first scheduled job receipt and report. Roll back by disabling the candidate schedule, draining any active candidate job, and re-enabling the original only after exact verification of its receipt-bound association and published source/runtime. Stop for operator review if the original GUID changes at any step. The repository hooks remain bound to the original names, so the parallel runbook and schedule require separate lifecycle management.
 
 ## Bounded runtime-only mode
 
