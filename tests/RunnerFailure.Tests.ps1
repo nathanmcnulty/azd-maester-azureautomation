@@ -22,18 +22,25 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
     . ([scriptblock]::Create($blobAst.Extent.Text))
 
     $start = $source.IndexOf("`$outputHtmlPath = Join-Path")
-    $end = $source.IndexOf('# Publish to web app', $start)
+    $finish = $source.IndexOf('Write-Output "Runbook finished at ', $start)
+    $end = if ($finish -ge 0) { $source.IndexOf("`n", $finish) } else { -1 }
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
 
+    $lockAst = $ast.Find({
+      param($n)
+      $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$runtimePackages'
+    }, $true)
+
     $harness = @'
+param([string[]]$Tag)
 $ErrorActionPreference = 'Stop'
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
 $TestId = @(if ($env:RUNNER_TEST_MODE -in @('explicit-id','explicit-expanded')) { 'MT.1001' })
-$Tag = @(if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) { 'Entra' })
+if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) { $Tag = @('Entra') }
 $ctx = $null
 $AssessmentSelection = if ($env:RUNNER_TEST_MODE -like 'default-entra-*') { 'Default' } else { 'Full' }
 $includeExchange = $false
@@ -42,7 +49,13 @@ $includeAzure = $false
 $exoConnected = $false
 $teamsConnected = $false
 $MailRecipient = 'user@contoso.com'
-'@ + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + @'
+$startedAt = [datetimeoffset]::UtcNow.ToString('o')
+$ValidationJobId = '22222222-2222-4222-8222-222222222222'
+'@ + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + $lockAst.Extent.Text + "`n" + @'
+$importedPackageVersions = @{}
+foreach ($name in 'NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') {
+  $importedPackageVersions[$name] = $runtimePackages[$name].Version
+}
 $ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles }
 function New-TestReport {
   param([object[]]$Tests, [switch]$StringZeroCounts)
@@ -181,11 +194,12 @@ function Invoke-Maester {
     }
   }
   $report = New-TestReport -Tests $tests -StringZeroCounts:($env:RUNNER_TEST_MODE -eq 'string-zero-counts')
+  $echoedTags = @()
   if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) {
     if (@($Tag).Count -ne 1 -or $Tag[0] -cne 'Entra' -or $TestId) { throw 'explicit tag not forwarded' }
     $echoedTags = if ($env:RUNNER_TEST_MODE -eq 'explicit-tag-drift') { @('Different') } else { @('Entra') }
-    $report | Add-Member -NotePropertyName Selection -NotePropertyValue ([pscustomobject]@{ DryRun = $false; IncludeTag = @($echoedTags) })
   }
+  $report | Add-Member -NotePropertyName Selection -NotePropertyValue ([pscustomobject]@{ DryRun = $false; IncludeTag = @($echoedTags) })
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     $html = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-html' { '<html>exact security finding</html>' }
@@ -267,6 +281,28 @@ function Set-BlobContent {
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeTrue
+  }
+
+  It 'publishes a valid Minimal receipt when the optional Tag parameter is omitted' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'tag-omitted'
+    $env:RUNNER_TEST_MODE = 'default-entra-tag-omitted'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+    $prefix = 'MAESTER_ASSESSMENT_RECEIPT_V1:'
+    $lines = @($output | Where-Object { $_ -is [string] -and $_.StartsWith($prefix, [StringComparison]::Ordinal) })
+    $lines.Count | Should -Be 1
+    $receipt = $lines[0].Substring($prefix.Length) | ConvertFrom-Json
+    $receipt.SchemaVersion | Should -Be 3
+    $receipt.Selection.Mode | Should -BeExactly 'MinimalEntra'
+    $receipt.Selection.RequestedTags.Count | Should -Be 0
+    $receipt.Assessment.Outcome | Should -BeExactly 'Completed'
+    $receipt.Publication.Archive | Should -BeExactly 'Published'
+    $receipt.Publication.Latest | Should -BeExactly 'Published'
+    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html'
+    (Get-FileHash -LiteralPath $latest).Hash.ToLowerInvariant() | Should -BeExactly $receipt.Assessment.ReportSha256
   }
 
   It 'forbids publication when the default Entra selection reports <Problem>' -ForEach @(

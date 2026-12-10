@@ -1199,7 +1199,7 @@ try {
     -OutputHtmlPath $outputHtmlPath `
     -OutputJsonPath $outputJsonPath `
     -OutputJunitPath $outputJunitPath `
-    -RequestedTestIds @($TestId) -RequestedTags @($Tag) `
+    -RequestedTestIds @($TestId) -RequestedTags $Tag `
     -DefaultEntraTestIds $defaultEntraIds `
     -EnabledWorkloads $enabledWorkloads.ToArray() `
     -WorkloadConnections $workloadConnections `
