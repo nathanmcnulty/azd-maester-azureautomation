@@ -29,6 +29,12 @@ This candidate promotes Azure Automation from Maester **2.2.0** + Pester **6.2.0
 6. **Retained runtime target and paired rollback**:
    - `AUTOMATION_RUNTIME_ENVIRONMENT_NAME` (Bicep parameter `automationRuntimeEnvironmentName`, default `PowerShell-76-Maester-300`) deploys a distinct Maester 3.0.0 runtime while retaining any existing `PowerShell-76-Maester` 2.2.0 runtime intact for paired rollback (`Maester 2.2.0` SHA-256 `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c` + `Pester 6.2.0` + actual 2.2.0 runbook).
 
+## Recovering an interrupted Graph grant
+
+Setup saves the tenant, principal, Graph resource, and role in `GRAPH_PENDING_APPROLE_INTENT` before each POST. When Graph returns an assignment ID, setup saves that ID in the pending record before updating `GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS`. A rerun can finish recording ownership when the exact response ID and role are visible for the recorded principal and resource. A temporarily missing receipt-backed assignment leaves the pending record in place.
+
+A POST error, an omitted response ID, or a failed response receipt write can leave an intent without a durable ID. Apply stops at that attempt and later applies stay blocked, even if inventory shows zero or one assignment for the tuple. `-PlanOnly` can still inspect the current inventory. Preserve the pending record and investigate the original request and any concurrent changes before clearing it in the selected azd environment. Leave unproven assignments out of the created IDs. After resolving the outcome and clearing the intent, generate and approve a fresh plan before applying.
+
 ## Offline real-package qualification harness
 
 Run from an isolated local PowerShell 7.6 / .NET 10 process using a directory containing `Maester.3.0.0.nupkg`, `Az.Accounts.5.5.3.nupkg`, and `Microsoft.Graph.Authentication.2.41.0.nupkg`:

@@ -416,17 +416,15 @@ function Invoke-MaesterApprovedGraphGrants {
       appRoleId   = $roleId
     }
 
-    # Record durable pre-POST intent before calling Graph so ownership can be reconciled
-    # if POST succeeds and post-POST persistence fails.
+    $intent = [ordered]@{
+      tenantId                   = $TenantId
+      principalObjectId          = $PrincipalObjectId
+      resourceServicePrincipalId = $liveInventory.ResourceServicePrincipalId
+      appRoleId                  = $roleId
+      roleValue                  = $roleValue
+    }
     if ($OnBeforeAssignmentPost) {
-      & $OnBeforeAssignmentPost ([ordered]@{
-        tenantId                   = $TenantId
-        principalObjectId          = $PrincipalObjectId
-        resourceServicePrincipalId = $liveInventory.ResourceServicePrincipalId
-        appRoleId                  = $roleId
-        roleValue                  = $roleValue
-        prePostAssignmentIds       = @($knownIds | Sort-Object)
-      })
+      & $OnBeforeAssignmentPost $intent
     }
 
     $postResponse = if ($InvokeRequest) {
@@ -436,26 +434,11 @@ function Invoke-MaesterApprovedGraphGrants {
       Invoke-GraphRestRequest -Method POST -Uri $collectionUri -TenantId $TenantId -Body $payload
     }
 
-    $createdId = ''
-    if ($null -ne $postResponse -and $postResponse.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$postResponse.id)) {
-      $createdId = [string]$postResponse.id
+    if ($null -eq $postResponse -or -not $postResponse.PSObject.Properties['id'] -or
+        $postResponse.id -isnot [string] -or $postResponse.id -cnotmatch '^[^;|\s]+\z') {
+      throw "Graph appRoleAssignment POST for '$roleValue' returned no usable assignment ID. The POST outcome must be reconciled before retrying."
     }
-    else {
-      # POST response omitted an ID: attempt exact single-match readback via the shared paginator.
-      $readbackAll = @(Get-MaesterGraphAssignmentList -TenantId $TenantId -PrincipalObjectId $PrincipalObjectId -InvokeRequest $InvokeRequest)
-      $candidates = @($readbackAll | Where-Object {
-        $null -ne $_ -and
-        $_.PSObject.Properties['principalId'] -and [string]$_.principalId -eq $PrincipalObjectId -and
-        $_.PSObject.Properties['resourceId'] -and [string]$_.resourceId -eq $liveInventory.ResourceServicePrincipalId -and
-        $_.PSObject.Properties['appRoleId'] -and [string]$_.appRoleId -eq $roleId -and
-        $_.PSObject.Properties['id'] -and -not [string]::IsNullOrWhiteSpace([string]$_.id) -and
-        -not $knownIds.Contains([string]$_.id)
-      })
-      if ($candidates.Count -ne 1) {
-        throw "Graph appRoleAssignment POST for '$roleValue' returned no recoverable assignment ID (readback matched $($candidates.Count) new assignments); aborting to preserve exact cleanup ownership."
-      }
-      $createdId = [string]$candidates[0].id
-    }
+    $createdId = $postResponse.id
 
     if (-not $knownIds.Add($createdId)) {
       throw "Graph appRoleAssignment POST for '$roleValue' returned a duplicate assignment ID '$createdId'."
@@ -465,7 +448,8 @@ function Invoke-MaesterApprovedGraphGrants {
 
     # Persist durably after every successful POST so partial runs never lose created IDs.
     if ($OnAssignmentCreated) {
-      & $OnAssignmentCreated @($createdIds.ToArray())
+      $intent['responseAssignmentId'] = $createdId
+      & $OnAssignmentCreated @($createdIds.ToArray()) $intent
     }
   }
 

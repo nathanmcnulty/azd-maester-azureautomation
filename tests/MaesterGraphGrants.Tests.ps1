@@ -250,7 +250,7 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
     $actualHash | Should -BeExactly $entry.sha256.ToLowerInvariant()
   }
 
-  It 'enforces exact full-inventory drift, recoverable IDs, and durable partial-POST persistence in local adapter Invoke-MaesterApprovedGraphGrants' {
+  It 'enforces exact full-inventory drift, response IDs, and durable partial-POST persistence in local adapter Invoke-MaesterApprovedGraphGrants' {
     $repoRoot = Split-Path $PSScriptRoot -Parent
     Import-Module (Join-Path $repoRoot 'scripts/Maester-GraphConsent.psm1') -Force
     try {
@@ -303,7 +303,7 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
         $driftState.PostCount | Should -Be 0
       }
 
-      # 2. POST omitting ID: recovers via readback if unique, and persists incrementally on partial failure
+      # 2. A POST with an ID persists ownership before a later POST fails
       $stateAssignments = [System.Collections.Generic.List[object]]::new()
       foreach ($b in $baseline) { $stateAssignments.Add($b) }
       $persistedSnapshots = [System.Collections.Generic.List[object]]::new()
@@ -316,9 +316,8 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
         if ($method -eq 'POST') {
           $partialState.PostCallIndex++
           if ($partialState.PostCallIndex -eq 1) {
-            # Simulate POST returning empty body (no id), but readback reveals the created assignment ID
-            $partialState.Assignments.Add([pscustomobject]@{ id = 'recovered-pol-id'; principalId = $partialState.PrincipalId; resourceId = $partialState.GraphSpId; appRoleId = $body.appRoleId })
-            return [pscustomobject]@{}
+            $partialState.Assignments.Add([pscustomobject]@{ id = 'created-pol-id'; principalId = $partialState.PrincipalId; resourceId = $partialState.GraphSpId; appRoleId = $body.appRoleId })
+            return [pscustomobject]@{ id = 'created-pol-id' }
           }
           throw 'simulated second POST failure'
         }
@@ -329,9 +328,9 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
           -ExpectedPreExistingAssignments $baseline -InvokeRequest $partialInvoker `
           -OnAssignmentCreated $onCreated } | Should -Throw '*simulated second POST failure*'
       $persistedSnapshots.Count | Should -Be 1
-      $persistedSnapshots[0] | Should -Be @('recovered-pol-id')
+      $persistedSnapshots[0] | Should -Be @('created-pol-id')
 
-      # 3. POST omitting ID with NO recoverable ID on readback must fail closed (never omit created ID)
+      # 3. A POST without a response ID fails closed
       $unrecState = @{ Baseline = $baseline; GraphSpId = $graphSpId; Roles = $roles }
       $unrecoverableInvoker = {
         param($method, $uri, $tenant, $body)
@@ -342,7 +341,7 @@ Describe 'Tenant-bound Maester Graph permission grants: <targetName>' -ForEach $
         return [pscustomobject]@{ value = $unrecState.Baseline }
       }.GetNewClosure()
       { Invoke-MaesterApprovedGraphGrants -TenantId $tenantId -PrincipalObjectId $principalId -Plan $plan `
-          -ExpectedPreExistingAssignments $baseline -InvokeRequest $unrecoverableInvoker } | Should -Throw '*no recoverable assignment ID*'
+          -ExpectedPreExistingAssignments $baseline -InvokeRequest $unrecoverableInvoker } | Should -Throw '*no usable assignment ID*'
 
       # 4. Plan hash binds complete sorted assignment identities (including extras and duplicates)
       $planBase = New-MaesterGraphConsentPlan -TenantId $tenantId -PrincipalObjectId $principalId -PermissionProfile Minimal `

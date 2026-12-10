@@ -1391,18 +1391,21 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
   }
 
-  It 'preserves created Graph assignment ownership across partial failure, retry, and no-op rerun through Setup-PostDeploy' {
+  It 'keeps pending Graph intent across reruns after <Failure> through Setup-PostDeploy' -ForEach @(
+    @{ Failure = 'a conflict'; Outcome = 'Conflict'; ErrorText = '*HTTP 409*' }
+    @{ Failure = 'an empty POST response'; Outcome = 'Missing'; ErrorText = '*no usable assignment ID*' }
+    @{ Failure = 'a failed response receipt write'; Outcome = 'ReceiptWriteFailure'; ErrorText = '*response receipt write failed*' }
+  ) {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    $global:upgradeFixture.Values.PERMISSION_PROFILE = 'Minimal'
     foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
     $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
 
     $allProfileRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended)
-    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 2))
-    $missingTwo = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 2))
-    $missingTwo.Count | Should -Be 2
+    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 3))
+    $missingRoles = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 3))
+    $missingRoles.Count | Should -Be 3
 
     $graphSpId = '55555555-5555-4555-8555-555555555555'
     $principal = $global:upgradeFixture.Account.identity.principalId
@@ -1412,7 +1415,7 @@ Describe 'Existing upgrade postdeployment preservation' {
       $liveList.Add([pscustomobject]@{ id = "pre-$r"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$r" })
     }
     $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
-    $global:upgradeFixture.PartialFailSecondPost = $true
+    $global:upgradeFixture.PostOutcome = $Outcome
     $global:upgradeFixture.PartialPostCount = 0
     $global:upgradeFixture.LiveAssignmentsList = $liveList
 
@@ -1423,17 +1426,42 @@ Describe 'Existing upgrade postdeployment preservation' {
       if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
       if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
         $global:upgradeFixture.PartialPostCount++
-        if ($global:upgradeFixture.PartialFailSecondPost -and $global:upgradeFixture.PartialPostCount -eq 2) {
-          throw 'simulated partial POST failure on second role'
+        if ($global:upgradeFixture.PartialPostCount -eq 1) {
+          $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+          $global:upgradeFixture.LiveAssignmentsList.Add($created)
+          return $created
         }
-        $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
-        $global:upgradeFixture.LiveAssignmentsList.Add($created)
-        return $created
+        $global:upgradeFixture.ConcurrentAssignment = [pscustomobject]@{
+          id = 'other-operator-id'; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId
+        }
+        if ($global:upgradeFixture.PostOutcome -eq 'Conflict') {
+          throw 'Microsoft Graph request failed. HTTP 409: Permission being assigned already exists.'
+        }
+        if ($global:upgradeFixture.PostOutcome -eq 'ReceiptWriteFailure') {
+          return [pscustomobject]@{ id = 'response-id-that-was-never-persisted' }
+        }
+        # A singleton already visible during the POST cannot supply its response ID.
+        $global:upgradeFixture.LiveAssignmentsList.Add($global:upgradeFixture.ConcurrentAssignment)
+        return $null
       }
       if ($Uri -like '*/appRoleAssignments*') {
         return [pscustomobject]@{ value = @($global:upgradeFixture.LiveAssignmentsList.ToArray()) }
       }
       return $null
+    }
+
+    Mock azd {
+      $global:LASTEXITCODE = 0
+      $global:upgradeFixture.Calls.Add("azd $($args -join ' ')")
+      if ($args[1] -eq 'get-values') { return ($global:upgradeFixture.Values | ConvertTo-Json -Depth 30 -Compress) }
+      if ($args[1] -eq 'set') {
+        if ($args[4] -eq 'GRAPH_PENDING_APPROLE_INTENT' -and $args[5] -like '*response-id-that-was-never-persisted*') {
+          throw 'simulated response receipt write failed'
+        }
+        $global:upgradeFixture.Values[[string]$args[4]] = [string]$args[5]
+        return
+      }
+      throw "Unexpected azd call: $args"
     }
 
     Mock Invoke-RestMethod {
@@ -1459,37 +1487,35 @@ Describe 'Existing upgrade postdeployment preservation' {
       return [pscustomobject]@{ value = @() }
     }
 
-    # 1. Partial failure: POST #1 succeeds and is persisted; POST #2 throws
-    $plan1 = Invoke-UpgradeWrapper -PlanOnly
-    $plan1.missing.Count | Should -Be 2
-    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan1.planHash } | Should -Throw '*simulated partial POST failure on second role*'
-    $createdAfterPartial = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $preAfterPartial = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $createdAfterPartial | Should -Be @("created-role-$($missingTwo[0])")
-    $preAfterPartial.Count | Should -Be $preAssigned.Count
-    $preAfterPartial | Should -Not -Contain "created-role-$($missingTwo[0])"
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.missing.Count | Should -Be 3
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash } | Should -Throw $ErrorText
+    $global:upgradeFixture.PartialPostCount | Should -Be 2
+    $pending = $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']
+    $intent = $pending | ConvertFrom-Json -AsHashtable
+    $intent['appRoleId'] | Should -Be "role-$($missingRoles[1])"
+    $intent.Contains('responseAssignmentId') | Should -BeFalse
+    $createdId = "created-role-$($missingRoles[0])"
+    $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Be $createdId
 
-    # 2. Retry: rebuild plan for the remaining 1 role and apply; first created ID MUST NOT be reclassified as pre-existing
-    $global:upgradeFixture.PartialFailSecondPost = $false
-    $plan2 = Invoke-UpgradeWrapper -PlanOnly
-    $plan2.missing | Should -Be @($missingTwo[1])
-    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan2.planHash
-    $createdAfterRetry = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $preAfterRetry = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $createdAfterRetry | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
-    $preAfterRetry.Count | Should -Be $preAssigned.Count
-    $preAfterRetry | Should -Not -Contain "created-role-$($missingTwo[0])"
-
-    # 3. No-op rerun: missing.Count == 0 MUST preserve created ownership (never clear to empty)
-    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'true'
-    Invoke-UpgradeWrapper
-    $createdAfterNoop = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $preAfterNoop = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
-    $createdAfterNoop | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
-    $preAfterNoop.Count | Should -Be $preAssigned.Count
+    # First rerun has zero matches for the attempted role. The second has the
+    # other operator's exact tuple and a plan with no missing roles.
+    $null = $liveList.Remove($global:upgradeFixture.ConcurrentAssignment)
+    $liveList.Add([pscustomobject]@{ id = 'unattempted-role-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$($missingRoles[2])" })
+    foreach ($showConcurrentAssignment in @($false, $true)) {
+      if ($showConcurrentAssignment) { $liveList.Add($global:upgradeFixture.ConcurrentAssignment) }
+      $retryPlan = Invoke-UpgradeWrapper -PlanOnly
+      @($retryPlan.missing).Count | Should -Be ([int](-not $showConcurrentAssignment))
+      $global:upgradeFixture.Calls.Clear()
+      { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $retryPlan.planHash } | Should -Throw '*no durable POST response assignment ID*'
+      $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -BeExactly $pending
+      $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Be $createdId
+      ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    }
+    $global:upgradeFixture.PartialPostCount | Should -Be 2
   }
 
-  It 'reconciles pre-POST intent after post-POST persistence failure without adopting unexplained assignments and retains tracked IDs on incomplete reads' {
+  It 'reconciles the durable POST response ID after ownership persistence failure and retains tracked IDs on incomplete reads' {
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
@@ -1579,6 +1605,17 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     # Add an unrelated unexplained extra assignment before retry to prove reconciliation NEVER adopts unexplained assignments
     $global:upgradeFixture.LiveAssignmentsList.Add([pscustomobject]@{ id = 'unexplained-extra-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = 'role-AuditLog.Read.All' })
+
+    $pendingReceipt = $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']
+    ($pendingReceipt | ConvertFrom-Json).responseAssignmentId | Should -BeExactly "created-role-$($missingTwo[0])"
+    $otherAssignment = [pscustomobject]@{ id = 'other-operator-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$($missingTwo[0])" }
+    $liveList.Add($otherAssignment)
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $true
+    $laggingPlan = Invoke-UpgradeWrapper -PlanOnly
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $laggingPlan.planHash } | Should -Throw '*did not match exactly one live assignment*'
+    $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -BeExactly $pendingReceipt
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $false
+    $null = $liveList.Remove($otherAssignment)
 
     # 2. Retry: reconciles ONLY the pending intent into GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS, clears intent, completes second role
     $plan2 = Invoke-UpgradeWrapper -PlanOnly
