@@ -6,6 +6,14 @@ The ownership checks fail closed on unreadable, malformed, paginated, missing, c
 
 Azure Automation [jobSchedule GET responses](https://learn.microsoft.com/en-us/rest/api/automation/job-schedule/get?view=rest-automation-2024-10-23) can omit top-level `name` and `type`. Association identity therefore requires the exact full resource ID and matching `properties.jobScheduleId`; any supplied name/type must agree. The required GUID is never recovered from a label, raw responses are not rewritten, and a replacement GUID still requires explicit reconciliation even when schedule/runbook linkage is unchanged. Schedule and runbook resource checks remain strict.
 
+## Review a provider-replaced association
+
+Keep the existing deployment stopped at the ownership gate if the original GUID disappears. Preserve the original receipt, exact old association, complete current inventory, exact reads of the old and proposed GUIDs, and the published rollback artifact. The postdeploy hook checks ownership after draft upload, before runtime binding, and after the binding step. Capture exact GETs alongside those boundaries during an authorized investigation. The Azure activity log confirms operation timing; an association read between operations is needed to attribute a change.
+
+After recovering the original published source and runtime, use PowerShell 7.5 or later to run `scripts/Review-JobScheduleReplacement.ps1 -EvidencePath <capture.json> -RollbackSourcePath <original.ps1> -JournalPath <new-journal.json>` to check a proposed mapping offline. The evidence document uses `accountId`, `principalId`, `originalAccount`, `currentAccount`, `originalAssociation`, `replacementAssociation` (exact GET), `originalLookup` (exact `resourceId` and numeric HTTP `status`), `currentAssociationInventory` (complete `value` array), `originalSchedule`, `currentSchedule`, `originalRunbook`, `currentRunbook`, `originalPublishedSha256`, and `currentPublishedSha256`. Keep the raw capture and successful fresh rollback receipt alongside the journal.
+
+A journal records a candidate mapping for operator review and refuses to overwrite an earlier journal. The verifier requires the original exact GET to be 404 and exactly one entry involving either endpoint, with matching runbook, schedule, worker, and parameter values. Review the fresh Azure reads and the retained rollback receipt before deciding whether to reconcile the selected environment. The production ownership gate still rejects the old receipt against a replacement GUID. Where stable GUIDs are required, use a separate runbook rollout and an explicitly reviewed schedule cutover.
+
 ## Bounded runtime-only mode
 
 For an existing verified deployment, explicitly set:

@@ -313,6 +313,18 @@ Describe 'Existing upgrade postdeployment preservation' {
       $fixture = $global:upgradeFixture
       $fixture.Calls.Add("$Method $Uri")
       $path = $Uri -replace '\?.*$', ''
+      $writeStage = switch -Regex ("$Method $path") {
+        '^PUT .*/runbooks/maester-runbook/draft/content$' { 'draft' }
+        '^POST .*/runbooks/maester-runbook/publish$' { 'publish' }
+        '^PATCH .*/runbooks/maester-runbook$' { 'bind' }
+      }
+      if ($writeStage -and $fixture['RotateAssociationAt'] -eq $writeStage) {
+        $replacementId = '727bea4a-7a46-4c43-a26c-c592e9540e55'
+        $replacement = $fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+        $replacement.id = "$($fixture.Account.id)/jobSchedules/$replacementId"
+        $replacement.properties.jobScheduleId = $replacementId
+        $fixture.JobList = [pscustomobject]@{ value = @($replacement) }
+      }
       if ($Method -ne 'GET') {
         if ($Method -eq 'PATCH' -and $path -eq "https://management.azure.com$($fixture.Runbook.id)") {
           $fixture.RuntimePatchAttempts++
@@ -997,6 +1009,31 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
     $global:upgradeFixture.Job.properties.parameters.ExistingParameter | Should -Be 'retained'
     $global:upgradeFixture.Job.properties.runOn | Should -Be 'existing-hybrid-worker'
+  }
+
+  It 'stops at the <Stage> boundary if Azure replaces an otherwise equivalent association' -ForEach @(
+    @{ Stage = 'draft'; ErrorText = '*after draft upload, before publish*'; PublishCalls = 0; PatchCalls = 0 },
+    @{ Stage = 'publish'; ErrorText = '*before the runtime PATCH*'; PublishCalls = 1; PatchCalls = 0 },
+    @{ Stage = 'bind'; ErrorText = '*after the runtime binding step*'; PublishCalls = 1; PatchCalls = 1 }
+  ) {
+    Set-UpgradeRawJobSchedule
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture = $global:upgradeFixture
+    $fixture.RotateAssociationAt = $Stage
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $fixture.Values.WEB_APP_ENABLED = 'false'
+    Set-UpgradeGraphInventoryMock
+    $fixture.PublishedContent = '# older published content'
+    $fixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fixture.PublishedContent)))
+    $receipt = $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID
+
+    { Invoke-UpgradeSetup } | Should -Throw $ErrorText
+
+    @($fixture.Calls | Where-Object { $_ -like 'POST */publish?*' }).Count | Should -Be $PublishCalls
+    $fixture.RuntimePatchAttempts | Should -Be $PatchCalls
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules|jobs)/'
+    $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -Be $receipt
   }
 
   It 'checks complete live schedule runbook and association inventories before the first publication write' {

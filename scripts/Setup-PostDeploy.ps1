@@ -720,6 +720,22 @@ if ($publishLocalContent) {
   $draftUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/draft/content?api-version=$armApiVersion"
   Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$draftUri" -Headers $armHeaders -Body $runbookContent -ContentType 'text/powershell' | Out-Null
   Write-Host "Uploaded draft content for runbook '$runbookName'."
+  if ($existingAutomationResources) {
+    # A draft can put the runbook in Edit. Verify association ownership without
+    # requiring Published here, before a separate publish action is attempted.
+    try {
+      $draftInventory = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$expectedAutomationAccountId/jobSchedules?api-version=2023-11-01" -Headers $armHeaders
+      Assert-MaesterCompleteInventory -Response $draftInventory -Name 'jobSchedules'
+      Assert-MaesterJobScheduleWriteTarget -ExpectedAccountId $expectedAutomationAccountId -ExpectedPrincipalId $principalId `
+        -JobScheduleId $jobScheduleId -Account $initialAutomationState.Account -JobSchedules @($draftInventory.value) @ownershipParameters
+      $draftAssociation = @($draftInventory.value | Where-Object { $_.properties.jobScheduleId -ieq $jobScheduleId })
+      if ($draftAssociation.Count -ne 1 -or
+          (ConvertTo-MaesterJobSchedulePropertiesJson $draftAssociation[0].properties) -cne $originalAssociationProperties) {
+        throw 'The original association or its properties changed.'
+      }
+    }
+    catch { throw "Automation association preservation after draft upload, before publish: $($_.Exception.Message)" }
+  }
 
   $publishUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/publish?api-version=$armApiVersion"
   Invoke-RestMethod -Method POST -Uri "https://management.azure.com$publishUri" -Headers $armHeaders -Body '{}' -ContentType 'application/json' | Out-Null
@@ -979,7 +995,8 @@ if (-not $publishedLocalRunbook) { throw 'Local Maester runbook publication was 
 # draft even without content. Rebind only through the documented direct PATCH,
 # after fresh exact ownership/linkage and published/local content verification.
 if ($existingAutomationResources) {
-  $beforeRuntimeState = Get-MaesterPostDeployAutomationState
+  try { $beforeRuntimeState = Get-MaesterPostDeployAutomationState }
+  catch { throw "Automation preservation before the runtime PATCH: $($_.Exception.Message)" }
   if (-not $beforeRuntimeState.Resources.Existing -or
       (ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeState.Resources.JobSchedule.properties) -cne $originalAssociationProperties -or
       (ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
@@ -1002,7 +1019,8 @@ if ($existingAutomationResources) {
 
 # Re-read all children after publication, before touching any association. Existing
 # associations are read back only, retaining custom parameters, runOn, and IDs.
-$finalAutomationState = Get-MaesterPostDeployAutomationState
+try { $finalAutomationState = Get-MaesterPostDeployAutomationState }
+catch { throw "Automation preservation after the runtime binding step: $($_.Exception.Message)" }
 if ([bool]$finalAutomationState.Resources.Existing -ne $existingAutomationResources) {
   throw 'The Automation association changed during postdeployment; refusing to recreate or overwrite it.'
 }
