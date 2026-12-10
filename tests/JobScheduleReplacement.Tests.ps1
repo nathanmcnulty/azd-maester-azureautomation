@@ -112,7 +112,10 @@ Describe 'Offline job schedule replacement review' {
   Context 'Explicit approval with fresh ARM checks' {
     BeforeEach {
       $null = Invoke-ReplacementReview
-      $global:MaesterReplacementTest = @{}
+      $project = New-Item -ItemType Directory -Path (Join-Path $TestDrive ("project-" + [guid]::NewGuid()))
+      Set-Content -LiteralPath (Join-Path $project.FullName 'azure.yaml') -Value 'name: maester-test'
+      Push-Location -LiteralPath $project.FullName
+      $global:MaesterReplacementTest = @{ Config = '{}'; Writes = 0; Interrupt = '' }
       $global:MaesterReplacementTest.LocalValues = @{
         AZURE_ENV_NAME = 'test'; AZURE_SUBSCRIPTION_ID = $subscription; AZURE_TENANT_ID = $tenant; AZURE_RESOURCE_GROUP = 'rg'
         automationAccountName = 'aa-test'; automationPrincipalId = $principal
@@ -135,7 +138,7 @@ Describe 'Offline job schedule replacement review' {
         "$accountId/schedules/maester-weekly-sunday" = $fixture.Evidence.currentSchedule
         "$accountId/runbooks/maester-runbook" = $fixture.Evidence.currentRunbook
       }
-      $global:MaesterReplacementTest.Arm = @{ Paths = $paths; Calls = 0; OldStatuses = @(404, 404); ChangedSecondRead = $false; ChangeAzDReceipt = $false }
+      $global:MaesterReplacementTest.Arm = @{ Paths = $paths; Calls = 0; OldStatuses = @(404, 404); ChangedSecondRead = $false; ChangeAzDReceipt = $false; ConfigureRemote = $false }
       $global:MaesterReplacementTest.Source = $fixture.Source
       $global:MaesterReplacementTest.Ambient = @{}
       foreach ($key in @('AZURE_ENV_NAME', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP',
@@ -153,11 +156,19 @@ Describe 'Offline job schedule replacement review' {
       Mock azd {
         $global:LASTEXITCODE = 0
         switch ($args -join ' ') {
-          'env get-values --output json' { $global:MaesterReplacementTest.LocalValues | ConvertTo-Json }
+          'config show' { $global:MaesterReplacementTest.Config }
+          'env get-values --output json' {
+            if ($global:MaesterReplacementTest.Interrupt -eq 'before-readback' -and $global:MaesterReplacementTest.Writes) {
+              throw 'Interrupted before readback.'
+            }
+            $global:MaesterReplacementTest.LocalValues | ConvertTo-Json
+          }
           'env get-values -e test --output json' { $global:MaesterReplacementTest.LocalValues | ConvertTo-Json }
           "env set -e test AUTOMATION_OWNED_JOB_SCHEDULE_ID=$($global:MaesterReplacementTest.FixtureTarget.New) AUTOMATION_JOB_SCHEDULE_ID=$($global:MaesterReplacementTest.FixtureTarget.New)" {
             $receipt = Get-Content -Raw -LiteralPath $global:MaesterReplacementTest.Archive | ConvertFrom-Json
             if ($receipt.originalReceipt.AUTOMATION_OWNED_JOB_SCHEDULE_ID -cne $global:MaesterReplacementTest.FixtureTarget.Old) { throw 'Missing original receipt before write.' }
+            if ($global:MaesterReplacementTest.Interrupt -eq 'before-write') { throw 'Interrupted after archive creation.' }
+            $global:MaesterReplacementTest.Writes++
             $global:MaesterReplacementTest.LocalValues.AUTOMATION_OWNED_JOB_SCHEDULE_ID = $global:MaesterReplacementTest.FixtureTarget.New
             $global:MaesterReplacementTest.LocalValues.AUTOMATION_JOB_SCHEDULE_ID = $global:MaesterReplacementTest.FixtureTarget.New
           }
@@ -186,6 +197,9 @@ Describe 'Offline job schedule replacement review' {
           if ($round -eq 1 -and $global:MaesterReplacementTest.Arm.ChangeAzDReceipt) {
             $global:MaesterReplacementTest.LocalValues.automationPrincipalId = $global:MaesterReplacementTest.FixtureTarget.New
           }
+          if ($round -eq 1 -and $global:MaesterReplacementTest.Arm.ConfigureRemote) {
+            $global:MaesterReplacementTest.Config = '{"state":{"remote":{"backend":"AzureBlobStorage"}}}'
+          }
           return @{ StatusCode = $global:MaesterReplacementTest.Arm.OldStatuses[$round] }
         }
         throw "Unexpected ARM read at '$path'."
@@ -193,6 +207,7 @@ Describe 'Offline job schedule replacement review' {
     }
 
     AfterEach {
+      Pop-Location
       foreach ($key in $global:MaesterReplacementTest.Ambient.Keys) {
         $value = $global:MaesterReplacementTest.Ambient[$key]
         if ($null -eq $value) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
@@ -211,7 +226,7 @@ Describe 'Offline job schedule replacement review' {
       $global:MaesterReplacementTest.Arm.Calls | Should -Be 14
       Should -Invoke Invoke-WebRequest -Exactly 14
       ($approveArguments.ApprovedJournalSha256) | Should -BeExactly (Get-FileHash -LiteralPath $fixture.Journal).Hash
-      { & $script:approve @approveArguments } | Should -Throw '*does not match*'
+      $global:MaesterReplacementTest.Writes | Should -Be 1
     }
 
     It 'uses an explicit custom solution tag in preservation mode and rejects a case mismatch' {
@@ -254,6 +269,7 @@ Describe 'Offline job schedule replacement review' {
       @{ Problem = 'a lingering adoption override'; Mutate = { $global:MaesterReplacementTest.LocalValues.AUTOMATION_ADOPT_JOB_SCHEDULE_ID = $old }; Error = '*no ownership adoption overrides*' },
       @{ Problem = '403 for the original GUID'; Mutate = { $global:MaesterReplacementTest.Arm.OldStatuses[0] = 403 }; Error = '*Received HTTP 403*' },
       @{ Problem = 'a reappearing original GUID'; Mutate = { $global:MaesterReplacementTest.Arm.OldStatuses[1] = 200 }; Error = '*Received HTTP 200*' },
+      @{ Problem = 'remote state introduced during provider verification'; Mutate = { $global:MaesterReplacementTest.Arm.ConfigureRemote = $true }; Error = '*effective azd user configuration*' },
       @{ Problem = 'azd target drift during the provider reads'; Mutate = { $global:MaesterReplacementTest.Arm.ChangeAzDReceipt = $true }; Error = '*automationPrincipalId*' },
       @{ Problem = 'provider instability across the two passes'; Mutate = { $global:MaesterReplacementTest.Arm.ChangedSecondRead = $true }; Error = '*fresh ARM reads differ*' },
       @{ Problem = 'a changed worker'; Mutate = { $global:MaesterReplacementTest.Arm.Paths["$accountId/jobSchedules/$new"].properties.runOn = 'different' }; Error = '*worker*' },
@@ -277,9 +293,76 @@ Describe 'Offline job schedule replacement review' {
 
     It 'refuses to overwrite an existing receipt archive and leaves azd untouched' {
       Set-Content -LiteralPath $global:MaesterReplacementTest.Archive -Value 'original archive'
-      { & $script:approve @approveArguments } | Should -Throw '*already exists*'
+      { & $script:approve @approveArguments } | Should -Throw '*differs from the exact approved operation*'
+      Should -Invoke Invoke-WebRequest -Exactly 0
       Get-Content -LiteralPath $global:MaesterReplacementTest.Archive | Should -BeExactly 'original archive'
       $global:MaesterReplacementTest.LocalValues.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -BeExactly $old
+    }
+
+    It 'resumes after <Interruption> with the same archive and fresh provider reads' -ForEach @(
+      @{ Interruption = 'archive creation'; Point = 'before-write'; Error = '*Interrupted after archive creation*'; Persisted = $false }
+      @{ Interruption = 'the azd write'; Point = 'before-readback'; Error = '*Interrupted before readback*'; Persisted = $true }
+    ) {
+      $state = $global:MaesterReplacementTest
+      $state.Interrupt = $Point
+      { & $script:approve @approveArguments } | Should -Throw $Error
+      $expectedId = if ($Persisted) { $new } else { $old }
+      $state.LocalValues.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -BeExactly $expectedId
+      $state.LocalValues.AUTOMATION_JOB_SCHEDULE_ID | Should -BeExactly $expectedId
+      $archiveDigest = (Get-FileHash -LiteralPath $state.Archive).Hash
+
+      $state.Interrupt = ''
+      $state.Arm.Calls = 0
+      $resumed = & $script:approve @approveArguments
+      $resumed.originalReceipt.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -BeExactly $old
+      $state.Arm.Calls | Should -Be 14
+      $state.Writes | Should -Be 1
+      (Get-FileHash -LiteralPath $state.Archive).Hash | Should -BeExactly $archiveDigest
+      $state.LocalValues.AUTOMATION_JOB_SCHEDULE_ID | Should -BeExactly $new
+    }
+
+    It 'requires the exact archive and exact approved journal after the azd write' {
+      $state = $global:MaesterReplacementTest
+      $null = & $script:approve @approveArguments
+      $state.Arm.Calls = 0
+      $archiveBytes = [IO.File]::ReadAllBytes($state.Archive)
+      Remove-Item -LiteralPath $state.Archive
+      { & $script:approve @approveArguments } | Should -Throw '*archive is missing*'
+      [IO.File]::WriteAllBytes($state.Archive, $archiveBytes)
+      Add-Content -LiteralPath $state.Archive -Value ' '
+      { & $script:approve @approveArguments } | Should -Throw '*archive is missing or differs*'
+      [IO.File]::WriteAllBytes($state.Archive, $archiveBytes)
+      Add-Content -LiteralPath $fixture.Journal -Value ' '
+      { & $script:approve @approveArguments } | Should -Throw '*journal SHA-256*'
+      $approveArguments.ApprovedJournalSha256 = (Get-FileHash -LiteralPath $fixture.Journal).Hash
+      { & $script:approve @approveArguments } | Should -Throw '*archive is missing or differs*'
+      $state.Arm.Calls | Should -Be 0
+      $state.Writes | Should -Be 1
+    }
+
+    It 'stops for explicit recovery on a mixed pair even with a valid archive' {
+      $state = $global:MaesterReplacementTest
+      $null = & $script:approve @approveArguments
+      $state.Arm.Calls = 0
+      $state.LocalValues.AUTOMATION_JOB_SCHEDULE_ID = $old
+      { & $script:approve @approveArguments } | Should -Throw '*mixed or unrecognized*'
+      $state.Arm.Calls | Should -Be 0
+      $state.Writes | Should -Be 1
+    }
+
+    It 'rejects <Configuration> before invoking any azd environment command' -ForEach @(
+      @{ Configuration = 'project remote state'; Manifest = "name: test`nstate: { remote: { backend: AzureBlobStorage } }"; Config = '{}'; Error = '*Project state configuration*' }
+      @{ Configuration = 'a quoted project key'; Manifest = "name: test`n`"state`": { remote: { backend: AzureBlobStorage } }"; Config = '{}'; Error = '*plain top-level mapping*' }
+      @{ Configuration = 'effective user remote state'; Manifest = 'name: test'; Config = '{"state":{"remote":{"backend":"AzureBlobStorage"}}}'; Error = '*effective azd user configuration*' }
+      @{ Configuration = 'ambiguous user state'; Manifest = 'name: test'; Config = '{"state":null}'; Error = '*effective azd user configuration*' }
+      @{ Configuration = 'unreadable user configuration'; Manifest = 'name: test'; Config = ''; Error = '*verify effective azd user configuration*' }
+      @{ Configuration = 'alternate YAML line separators'; Manifest = "name: test`u{0085}state: {remote: {backend: AzureBlobStorage}}"; Config = '{}'; Error = '*unsupported whitespace*' }
+    ) {
+      Set-Content -LiteralPath './azure.yaml' -Value $Manifest
+      $global:MaesterReplacementTest.Config = $Config
+      { & $script:approve @approveArguments } | Should -Throw $Error
+      Should -Invoke azd -Exactly 0 -ParameterFilter { $args[0] -eq 'env' }
+      Should -Invoke Invoke-WebRequest -Exactly 0
     }
   }
 }

@@ -56,6 +56,49 @@ if ($mapping.accountId -ine $accountId -or
 
 $ownedKey = 'AUTOMATION_OWNED_JOB_SCHEDULE_ID'
 $derivedKey = 'AUTOMATION_JOB_SCHEDULE_ID'
+function Assert-LocalAzdState {
+  # azd may take remote-state settings from either azure.yaml or its effective
+  # user configuration. Inspect both without loading an azd environment.
+  $manifestPath = Join-Path (Get-Location).ProviderPath 'azure.yaml'
+  $keys = @(foreach ($line in [IO.File]::ReadAllLines($manifestPath, [Text.UTF8Encoding]::new($false, $true))) {
+    if ($line -match '[\x00-\x1f\x7f-\x9f\u2028\u2029\uFEFF]') {
+      throw 'Cannot prove local-only state from azure.yaml with unsupported whitespace or control characters.'
+    }
+    if ($line -match '^ *(#|$)' -or $line.StartsWith(' ')) { continue }
+    if ($line -cnotmatch '^(?<key>[A-Za-z][A-Za-z0-9_-]*):(?= |$)') {
+      throw 'Cannot prove local-only state from azure.yaml. Expected a plain top-level mapping in the azd project root.'
+    }
+    $Matches.key
+  })
+  if ($keys -notcontains 'name') { throw 'Run from the azd project root with a plain azure.yaml mapping.' }
+  if ($keys -contains 'state') { throw 'Project state configuration in azure.yaml prevents verifying local-only azd state.' }
+
+  $configJson = & azd config show
+  if ($LASTEXITCODE -ne 0 -or -not $configJson) { throw 'Could not verify effective azd user configuration.' }
+  $config = $configJson | ConvertFrom-Json -AsHashtable -NoEnumerate
+  if ($config -isnot [System.Collections.IDictionary]) { throw 'Could not verify effective azd user configuration.' }
+  if ($config.Contains('state.remote') -or ($config.Contains('state') -and
+      ($config['state'] -isnot [System.Collections.IDictionary] -or $config['state'].Contains('remote')))) {
+    throw 'Remote state in the effective azd user configuration prevents local receipt reconciliation.'
+  }
+}
+
+function Get-LocalSelectedReceipt {
+  Assert-LocalAzdState
+  Get-MaesterDeploymentValues @target
+}
+
+function Get-ReceiptAssociationId {
+  param([System.Collections.IDictionary]$Values)
+
+  $ownedId = $Values[$ownedKey]
+  if ($ownedId -ine $Values[$derivedKey] -or $ownedId -notin @($oldId, $newId)) {
+    throw 'The azd association GUID pair is mixed or unrecognized. Stop for explicit receipt recovery.'
+  }
+  if ($ownedId -ieq $oldId) { return $oldId }
+  return $newId
+}
+
 function Assert-SelectedReceipt {
   param([System.Collections.IDictionary]$Values, [string]$AssociationId)
 
@@ -87,15 +130,44 @@ function Assert-SelectedReceipt {
 }
 
 $target = @{ EnvironmentName = $EnvironmentName; SubscriptionId = [string]$SubscriptionId; ResourceGroupName = $ResourceGroupName }
-$originalValues = Get-MaesterDeploymentValues @target
-$solutionTag = Assert-SelectedReceipt $originalValues $oldId
-$solutionTagComparer = if ($originalValues['AUTOMATION_ADOPT_SOLUTION_TAG']) { [StringComparer]::Ordinal } else { [StringComparer]::OrdinalIgnoreCase }
+$initialValues = Get-LocalSelectedReceipt
+$initialId = Get-ReceiptAssociationId $initialValues
+$solutionTag = Assert-SelectedReceipt $initialValues $initialId
+$solutionTagComparer = if ($initialValues['AUTOMATION_ADOPT_SOLUTION_TAG']) { [StringComparer]::Ordinal } else { [StringComparer]::OrdinalIgnoreCase }
 foreach ($capturedAccount in @($evidence.originalAccount, $evidence.currentAccount)) {
   if (-not $solutionTagComparer.Equals([string]$capturedAccount.tags.solution, $solutionTag)) {
     throw 'The reviewed account does not match the selected deployment solution tag.'
   }
 }
-if (-not $PSCmdlet.ShouldProcess("$EnvironmentName / $accountId", "Replace local receipt GUID $oldId with $newId")) { return }
+# Deterministic bytes let the same approved operation authenticate an existing
+# archive in either receipt state, including after an interrupted write.
+$archive = [ordered]@{
+  environmentName = $EnvironmentName; tenantId = [string]$TenantId; subscriptionId = [string]$SubscriptionId
+  resourceGroupName = $ResourceGroupName; approvedJournalSha256 = $ApprovedJournalSha256.ToLowerInvariant()
+  projectPath = (Get-Location).ProviderPath; solutionTag = $solutionTag
+  originalReceipt = [ordered]@{
+    AUTOMATION_OWNED_ACCOUNT_ID = $mapping.accountId
+    AUTOMATION_OWNED_PRINCIPAL_ID = $mapping.principalId
+    AUTOMATION_OWNED_JOB_SCHEDULE_ID = $oldId
+    AUTOMATION_JOB_SCHEDULE_ID = $oldId
+  }
+  approvedReplacementAssociationId = $newId
+}
+$bytes = [Text.Encoding]::UTF8.GetBytes(($archive | ConvertTo-Json -Compress) + "`n")
+$archiveSha256 = Get-BytesSha256 $bytes
+$archivePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OriginalReceiptArchivePath)
+function Assert-ReceiptArchive {
+  if (-not [IO.File]::Exists($archivePath) -or
+      (Get-BytesSha256 ([IO.File]::ReadAllBytes($archivePath))) -cne $archiveSha256) {
+    throw 'The original receipt archive is missing or differs from the exact approved operation. Stop for explicit receipt recovery.'
+  }
+}
+
+$hasArchive = Test-Path -LiteralPath $archivePath
+if ($hasArchive -or $initialId -ieq $newId) { Assert-ReceiptArchive }
+$operation = if ($initialId -ieq $newId) { "Verify already-persisted local receipt GUID $newId" }
+else { "Replace local receipt GUID $oldId with $newId" }
+if (-not $PSCmdlet.ShouldProcess("$EnvironmentName / $accountId", $operation)) { return }
 
 $tokenJson = & az account get-access-token --subscription $SubscriptionId --resource https://management.azure.com/ --output json
 if ($LASTEXITCODE -ne 0) { throw 'Could not obtain an ARM read token for the selected subscription.' }
@@ -175,32 +247,28 @@ function Get-FreshReplacementSnapshot {
 $first = Get-FreshReplacementSnapshot
 $second = Get-FreshReplacementSnapshot
 if ($first -cne $second) { throw 'The fresh ARM reads differ. Stop and review the current provider state.' }
-if ((Assert-SelectedReceipt (Get-MaesterDeploymentValues @target) $oldId) -cne $solutionTag) {
-  throw 'The selected deployment solution tag changed during verification.'
+$verifiedValues = Get-LocalSelectedReceipt
+if ((Get-ReceiptAssociationId $verifiedValues) -ine $initialId -or
+    (Assert-SelectedReceipt $verifiedValues $initialId) -cne $solutionTag) {
+  throw 'The selected deployment receipt or solution tag changed during verification.'
 }
 
-$archive = [ordered]@{
-  environmentName = $EnvironmentName; tenantId = [string]$TenantId; subscriptionId = [string]$SubscriptionId
-  resourceGroupName = $ResourceGroupName; approvedJournalSha256 = $ApprovedJournalSha256.ToLowerInvariant()
-  verifiedUtc = [datetimeoffset]::UtcNow.ToString('o')
-  providerSnapshotSha256 = Get-BytesSha256 ([Text.Encoding]::UTF8.GetBytes($second))
-  originalReceipt = [ordered]@{
-    AUTOMATION_OWNED_ACCOUNT_ID = $originalValues['AUTOMATION_OWNED_ACCOUNT_ID']
-    AUTOMATION_OWNED_PRINCIPAL_ID = $originalValues['AUTOMATION_OWNED_PRINCIPAL_ID']
-    AUTOMATION_OWNED_JOB_SCHEDULE_ID = $originalValues[$ownedKey]
-    AUTOMATION_JOB_SCHEDULE_ID = $originalValues[$derivedKey]
+if ($hasArchive) {
+  Assert-ReceiptArchive
+} else {
+  $stream = [IO.File]::Open($archivePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { $stream.Write($bytes); $stream.Flush($true) }
+  finally { $stream.Dispose() }
+}
+if ($initialId -ieq $oldId) {
+  Assert-LocalAzdState
+  & azd env set -e $EnvironmentName "$ownedKey=$newId" "$derivedKey=$newId" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'The azd receipt write did not complete. Retry the same approved operation with the same archive.' }
+  $persistedValues = Get-LocalSelectedReceipt
+  if ((Get-ReceiptAssociationId $persistedValues) -ine $newId -or
+      (Assert-SelectedReceipt $persistedValues $newId) -cne $solutionTag) {
+    throw 'The selected deployment receipt or solution tag changed during persistence.'
   }
-  approvedReplacementAssociationId = $newId
-}
-$bytes = [Text.Encoding]::UTF8.GetBytes(($archive | ConvertTo-Json) + [Environment]::NewLine)
-$archivePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OriginalReceiptArchivePath)
-$stream = [IO.File]::Open($archivePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-try { $stream.Write($bytes); $stream.Flush($true) }
-finally { $stream.Dispose() }
-
-& azd env set -e $EnvironmentName "$ownedKey=$newId" "$derivedKey=$newId" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'azd reported a receipt write failure. Inspect the selected environment and original receipt archive before retrying.' }
-if ((Assert-SelectedReceipt (Get-MaesterDeploymentValues @target) $newId) -cne $solutionTag) {
-  throw 'The selected deployment solution tag changed during receipt persistence.'
+  Assert-ReceiptArchive
 }
 [pscustomobject]$archive
