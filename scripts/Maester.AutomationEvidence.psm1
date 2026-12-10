@@ -105,6 +105,71 @@ function Get-AutomationEvidencePackages {
   $packages
 }
 
+function Get-MaesterEvidenceMinimalContract {
+  param([Parameter(Mandatory)][string]$RunbookContent)
+  $tokens = $null
+  $errors = $null
+  $ast = [Management.Automation.Language.Parser]::ParseInput($RunbookContent, [ref]$tokens, [ref]$errors)
+  $assignments = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$minimalEntraContract'
+  }, $true))
+  if ($errors.Count -or $assignments.Count -ne 1) { throw 'validation.minimalContractInvalid' }
+  $contract = $assignments[0].Right.Expression.SafeGetValue()
+  Assert-EvidenceObject $contract @('TestIds', 'RequiredRoles')
+  $contract
+}
+
+function Assert-ReceiptSelection {
+  param($Selection, $Assessment, $CompletedIds, [string[]]$ExpectedIds, [string[]]$ExpectedTags, [string]$ExpectedMode, $MinimalContract)
+  Assert-EvidenceObject $Selection @('Mode', 'RequestedTestIds', 'RequestedTags', 'SelectedTestIds', 'SkippedTestIds')
+  if ($Selection.Mode -cnotin @('MinimalEntra', 'ExplicitSelectors', 'BuiltIn')) { throw 'selectionMode' }
+  if ($ExpectedMode -and $Selection.Mode -cne $ExpectedMode) { throw 'selectionModeMismatch' }
+  foreach ($property in @('RequestedTestIds', 'RequestedTags', 'SelectedTestIds', 'SkippedTestIds')) {
+    $values = $Selection[$property]
+    if ($values -isnot [array] -or @($values | Where-Object { $_ -isnot [string] -or [string]::IsNullOrWhiteSpace($_) }).Count) {
+      throw 'selectionShape'
+    }
+  }
+  foreach ($comparison in @(
+      @{ Actual = $Selection.RequestedTestIds; Expected = $ExpectedIds },
+      @{ Actual = $Selection.RequestedTags; Expected = $ExpectedTags }
+    )) {
+    if (@(Compare-Object -ReferenceObject @($comparison.Expected | Sort-Object -Unique) -DifferenceObject @($comparison.Actual | Sort-Object -Unique)).Count) {
+      throw 'requestedSelectionMismatch'
+    }
+  }
+  $requested = $ExpectedIds.Count -gt 0 -or $ExpectedTags.Count -gt 0
+  if (($Selection.Mode -ceq 'ExplicitSelectors') -ne $requested) { throw 'selectionModeMismatch' }
+  $completedCount = (Get-EvidenceCount $Assessment.Counts.PassedCount) + (Get-EvidenceCount $Assessment.Counts.FailedCount) + (Get-EvidenceCount $Assessment.Counts.InvestigateCount)
+  if ($Selection.Mode -ceq 'MinimalEntra') {
+    if (-not $MinimalContract -or
+        $Selection.SelectedTestIds.Count -ne $MinimalContract.TestIds.Count -or
+        @(Compare-Object -ReferenceObject @($MinimalContract.TestIds | Sort-Object) -DifferenceObject @($Selection.SelectedTestIds | Sort-Object)).Count) {
+      throw 'minimalSelectionMismatch'
+    }
+    $entailed = @($CompletedIds) + @($Selection.SkippedTestIds)
+    if ($CompletedIds.Count -ne $completedCount -or
+        $Selection.SkippedTestIds.Count -gt (Get-EvidenceCount $Assessment.Counts.SkippedCount) -or
+        $entailed.Count -ne $Selection.SelectedTestIds.Count -or
+        @(Compare-Object -ReferenceObject @($Selection.SelectedTestIds | Sort-Object) -DifferenceObject @($entailed | Sort-Object)).Count -or
+        -not $Assessment.Workloads.Contains('Entra') -or
+        $Assessment.Workloads.Entra.CompletedCount -ne $completedCount -or
+        @(Compare-Object -ReferenceObject @($CompletedIds | Sort-Object) -DifferenceObject @($Assessment.Workloads.Entra.CompletedIds | Sort-Object)).Count) {
+      throw 'minimalExecutionMismatch'
+    }
+    foreach ($optional in @('Exchange', 'Teams', 'Azure')) {
+      if ($Assessment.Workloads.Contains($optional) -and $Assessment.Workloads[$optional].Enabled) { throw 'minimalWorkloadMismatch' }
+    }
+  }
+  elseif ($Selection.SelectedTestIds.Count -or $Selection.SkippedTestIds.Count) { throw 'selectionShape' }
+  if ($ExpectedIds.Count -gt 0 -and
+      ($CompletedIds.Count -ne $completedCount -or
+       @(Compare-Object -ReferenceObject @($ExpectedIds | Sort-Object -Unique) -DifferenceObject @($CompletedIds | Sort-Object)).Count)) {
+    throw 'explicitExecutionMismatch'
+  }
+}
+
 function Assert-AutomationAssessmentReceipt {
   [CmdletBinding()]
   param(
@@ -118,13 +183,20 @@ function Assert-AutomationAssessmentReceipt {
     [switch]$ExpectExchangeImport,
     [switch]$ExpectTeamsImport,
     [switch]$ExpectAzure,
-    [string[]]$ExpectedTestIds = @()
+    [string[]]$ExpectedTestIds = @(),
+    [string[]]$ExpectedTags = @(),
+    [string]$ExpectedSelectionMode,
+    $MinimalContract,
+    [switch]$RequireSelection
   )
   $ErrorActionPreference = 'Stop'
   try {
     $r = ConvertFrom-MaesterReceiptJson $Json
-    Assert-EvidenceObject $r @('SchemaVersion', 'Kind', 'RequestedJobId', 'StartedAt', 'CompletedAt', 'Runtime', 'Assessment', 'Publication')
-    if ((Get-EvidenceCount $r.SchemaVersion) -ne 2 -or $r.Kind -cne 'Maester.AssessmentReceipt') { throw 'kind' }
+    $schema = Get-EvidenceCount $r.SchemaVersion
+    $keys = @('SchemaVersion', 'Kind', 'RequestedJobId', 'StartedAt', 'CompletedAt', 'Runtime', 'Assessment', 'Publication')
+    if ($schema -eq 3) { $keys += 'Selection' }
+    Assert-EvidenceObject $r $keys
+    if ($schema -notin @(2, 3) -or ($RequireSelection -and $schema -ne 3) -or $r.Kind -cne 'Maester.AssessmentReceipt') { throw 'kind' }
     Assert-EvidenceStrings $r @('Kind', 'RequestedJobId', 'StartedAt', 'CompletedAt')
     if ($r.RequestedJobId -cne $JobId) { throw 'jobId' }
 
@@ -236,6 +308,11 @@ function Assert-AutomationAssessmentReceipt {
       }
     }
 
+    if ($schema -eq 3) {
+      Assert-ReceiptSelection -Selection $r.Selection -Assessment $a -CompletedIds $allCompletedIds `
+        -ExpectedIds $ExpectedTestIds -ExpectedTags $ExpectedTags -ExpectedMode $ExpectedSelectionMode -MinimalContract $MinimalContract
+    }
+
     Assert-EvidenceObject $r.Publication @('Archive', 'ArchiveBlobName', 'Latest', 'WebApp', 'Mail')
     Assert-EvidenceStrings $r.Publication @('Archive', 'ArchiveBlobName', 'Latest', 'WebApp', 'Mail')
     if ($r.Publication.Archive -cnotin @('Published', 'Warning', 'Disabled') -or
@@ -268,7 +345,9 @@ function Read-AutomationJobEvidence {
     [switch]$ExpectExchangeImport,
     [switch]$ExpectTeamsImport,
     [switch]$ExpectAzure,
-    [string[]]$ExpectedTestIds = @()
+    [string[]]$ExpectedTestIds = @(),
+    [string[]]$ExpectedTags = @(),
+    [ValidateSet('Default', 'Full')][string]$ExpectedAssessmentSelection
   )
   $ErrorActionPreference = 'Stop'
   try {
@@ -330,12 +409,21 @@ function Read-AutomationJobEvidence {
     }
     $lines = @($Output -split '\r?\n' | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
     if ($lines.Count -ne 1) { throw 'receipt framing' }
+    $contract = if ($ExpectedContent -match '\$minimalEntraContract\s*=') { Get-MaesterEvidenceMinimalContract $ExpectedContent }
+    $expectedMode = if ($ExpectedTestIds -or $ExpectedTags) { 'ExplicitSelectors' }
+      elseif ($ExpectedAssessmentSelection -eq 'Full' -or $ExpectExchangeImport -or $ExpectTeamsImport -or $ExpectAzure) { 'BuiltIn' }
     $r = Assert-AutomationAssessmentReceipt -Json $lines[0].Substring($prefix.Length) -JobId $JobId -Packages $packages `
       -NotBefore $NotBefore -ExpectStorage:$ExpectStorage -ExpectWebApp:$ExpectWebApp `
       -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport `
-      -ExpectAzure:$ExpectAzure -ExpectedTestIds $ExpectedTestIds
+      -ExpectAzure:$ExpectAzure -ExpectedTestIds $ExpectedTestIds -ExpectedTags $ExpectedTags `
+      -MinimalContract $contract -ExpectedSelectionMode $expectedMode -RequireSelection:([bool]$ExpectedAssessmentSelection)
+    if ($ExpectedAssessmentSelection -eq 'Default' -and -not $expectedMode -and $r.Selection.Mode -ceq 'BuiltIn' -and
+        -not @('Exchange', 'Teams', 'Azure').Where({ $r.Assessment.Workloads.Contains($_) -and $r.Assessment.Workloads[$_].Enabled -and
+          $r.Assessment.Workloads[$_].Connected -and $r.Assessment.Workloads[$_].CompletedCount -gt 0 }).Count) {
+      throw 'defaultSelectionMissing'
+    }
     [ordered]@{
-      Scope                    = 'NativeAssessmentHealthAndPublication'
+      Scope                    = if ($r.SchemaVersion -eq 3) { $r.Selection.Mode } else { 'NativeAssessmentHealthAndPublication' }
       MailDeliveryVerified     = $false
       WorkloadCoverageVerified = $true
       StorageReceiptVerified   = [bool]$ExpectStorage

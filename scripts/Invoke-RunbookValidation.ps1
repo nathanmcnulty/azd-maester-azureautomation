@@ -18,9 +18,14 @@ param(
 
   [switch]$RuntimeValidationOnly,
 
+  [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
   [string[]]$TestId,
 
+  [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
   [string[]]$Tag,
+
+  [ValidateSet('Default', 'Full')]
+  [string]$AssessmentSelection = 'Default',
 
   [switch]$ExpectStorage,
 
@@ -118,6 +123,9 @@ if ($RuntimeValidationOnly) {
 }
 else {
   $jobParameters.ValidationJobId = ($jobId | ConvertTo-Json -Compress)
+  if ($AssessmentSelection -eq 'Full') {
+    $jobParameters.AssessmentSelection = ($AssessmentSelection | ConvertTo-Json -Compress)
+  }
   if ($TestId -and $TestId.Count -gt 0) {
     $jobParameters.TestId = ($TestId | ConvertTo-Json -Compress)
   }
@@ -225,7 +233,7 @@ $evidence = Read-AutomationJobEvidence `
   -ExpectExchangeImport:$ExpectExchangeImport `
   -ExpectTeamsImport:$ExpectTeamsImport `
   -ExpectAzure:$ExpectAzure `
-  -ExpectedTestIds $TestId
+  -ExpectedTestIds $TestId -ExpectedTags $Tag -ExpectedAssessmentSelection $AssessmentSelection
 
 $storageReadback = $null
 if ($VerifyStorageReadback) {

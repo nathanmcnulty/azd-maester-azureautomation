@@ -13,6 +13,10 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw 'Runbook has PowerShell parse errors.' }
     $validatorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-MaesterNativeAssessmentResult' }, $true)
+    $selectorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterDefaultEntraTestIds' }, $true)
+    $contractAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterMinimalEntraContract' }, $true)
+    . ([scriptblock]::Create($selectorAst.Extent.Text))
+    . ([scriptblock]::Create($contractAst.Extent.Text))
     $blobAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-BlobContent' }, $true)
     if (-not $validatorAst -or -not $blobAst) { throw 'Could not isolate native assessment validator or Set-BlobContent.' }
     . ([scriptblock]::Create($blobAst.Extent.Text))
@@ -28,15 +32,18 @@ $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
-$TestId = @()
-$Tag = @()
+$TestId = @(if ($env:RUNNER_TEST_MODE -in @('explicit-id','explicit-expanded')) { 'MT.1001' })
+$Tag = @(if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) { 'Entra' })
+$ctx = $null
+$AssessmentSelection = if ($env:RUNNER_TEST_MODE -like 'default-entra-*') { 'Default' } else { 'Full' }
 $includeExchange = $false
 $includeTeams = $false
 $includeAzure = $false
 $exoConnected = $false
 $teamsConnected = $false
 $MailRecipient = 'user@contoso.com'
-'@ + "`n" + $validatorAst.Extent.Text + "`n" + @'
+'@ + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + @'
+$ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles }
 function New-TestReport {
   param([object[]]$Tests, [switch]$StringZeroCounts)
   $passed = @($Tests | Where-Object Result -CEQ 'Passed').Count
@@ -93,11 +100,36 @@ function Invoke-Maester {
   [CmdletBinding()]
   param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient)
   if ($MailRecipient) { throw 'Invocation-time MailRecipient must not be passed to Maester 3.0.0.' }
+  if ($env:RUNNER_TEST_MODE -eq 'result' -and ($TestId -or $Tag)) { throw 'Full must reach native discovery without implicit selectors' }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
   if ($env:RUNNER_TEST_MODE -eq 'emitted-error') {
     Write-Error 'simulated emitted nonterminating error'
   }
   $tests = switch ($env:RUNNER_TEST_MODE) {
+    { $_ -like 'default-entra-*' } {
+      if ($TestId.Count -ne 12) { throw 'expected twelve reviewed default IDs' }
+      for ($i = 0; $i -lt $TestId.Count; $i++) {
+        $id = $TestId[$i]
+        $outcome = 'Passed'
+        if ($i -eq 0) {
+          $outcome = switch ($env:RUNNER_TEST_MODE) {
+            'default-entra-error' { 'Error' }
+            'default-entra-not-run' { 'NotRun' }
+            default { 'Failed' }
+          }
+        }
+        if ($i -eq 1 -and $env:RUNNER_TEST_MODE -in @('default-entra-good', 'default-entra-unexplained-skip')) { $outcome = 'Skipped' }
+        $reason = if ($outcome -eq 'Skipped' -and $env:RUNNER_TEST_MODE -eq 'default-entra-good') { 'LicenseMissing' }
+        [pscustomobject]@{ Id = $id; Block = 'Entra ID'; Name = "${id}: Check"; Service = @('Graph'); Format = 'Native'; Result = $outcome; ReasonCode = $reason }
+      }
+      if ($env:RUNNER_TEST_MODE -eq 'default-entra-expanded') {
+        [pscustomobject]@{ Id = 'MT.1085'; Block = 'Entra ID'; Name = 'MT.1085: Unselected'; Service = @('Graph'); Format = 'Native'; Result = 'Passed'; ReasonCode = $null }
+      }
+    }
+    'explicit-id' {
+      if (@($TestId).Count -ne 1 -or $TestId[0] -cne 'MT.1001') { throw 'explicit ID not forwarded' }
+      [pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra ID'; Name = 'MT.1001: Check'; Service = @('Graph'); Format = 'Native'; Result = 'Failed'; ReasonCode = $null }
+    }
     'missing' { @([pscustomobject]@{ Id = 'MT.1001'; Block = 'Entra'; Name = 'MT.1001: Check 1'; Format = 'Native'; Result = 'Passed'; ReasonCode = $null }) }
     'native-error' {
       @(
@@ -149,6 +181,11 @@ function Invoke-Maester {
     }
   }
   $report = New-TestReport -Tests $tests -StringZeroCounts:($env:RUNNER_TEST_MODE -eq 'string-zero-counts')
+  if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) {
+    if (@($Tag).Count -ne 1 -or $Tag[0] -cne 'Entra' -or $TestId) { throw 'explicit tag not forwarded' }
+    $echoedTags = if ($env:RUNNER_TEST_MODE -eq 'explicit-tag-drift') { @('Different') } else { @('Entra') }
+    $report | Add-Member -NotePropertyName Selection -NotePropertyValue ([pscustomobject]@{ DryRun = $false; IncludeTag = @($echoedTags) })
+  }
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     $html = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-html' { '<html>exact security finding</html>' }
@@ -199,6 +236,82 @@ function Set-BlobContent {
 '@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
     $harnessPath = Join-Path $TestDrive 'runner-harness.ps1'
     Set-Content -LiteralPath $harnessPath -Value $harness
+  }
+
+  It 'limits the implicit Entra-only selection and retains each explicit selection path' {
+    $contract = Get-MaesterMinimalEntraContract
+    $rolesModule = Import-Module (Join-Path $PSScriptRoot '../scripts/Maester-GraphConsent.psm1') -Force -PassThru
+    try { (($contract.RequiredRoles | Sort-Object) -join ',') | Should -BeExactly ((Get-MaesterReviewedGraphRoles -PermissionProfile Minimal | Sort-Object) -join ',') }
+    finally { Remove-Module $rolesModule }
+    $ids = @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -GraphRoles $contract.RequiredRoles)
+    { Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -GraphRoles @('Directory.Read.All') } | Should -Throw '*Missing roles*'
+    $expected = @(
+      'CIS.M365.5.1.2.2', 'CIS.M365.5.1.2.3',
+      'MT.1001', 'MT.1006', 'MT.1007', 'MT.1008', 'MT.1009', 'MT.1010',
+      'MT.1011', 'MT.1014', 'MT.1015', 'MT.1016'
+    )
+    (($ids | Sort-Object) -join ',') | Should -BeExactly (($expected | Sort-Object) -join ',')
+    @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Full).Count | Should -Be 0
+    @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -TestId 'MT.1085').Count | Should -Be 0
+    @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -Tag 'some-tag').Count | Should -Be 0
+    @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -IncludeOptionalWorkload).Count | Should -Be 0
+  }
+
+  It 'validates a curated assessment with policy findings and legitimate skips' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'default-entra-good'
+    $env:RUNNER_TEST_MODE = 'default-entra-good'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 0
+    @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeTrue
+  }
+
+  It 'forbids publication when the default Entra selection reports <Problem>' -ForEach @(
+    @{ Problem = 'a native execution error'; Mode = 'default-entra-error'; Message = 'recorded 1 test execution errors' },
+    @{ Problem = 'an unassessed selected test'; Mode = 'default-entra-not-run'; Message = 'did not assess or explicitly skip' },
+    @{ Problem = 'an unexpected executed test'; Mode = 'default-entra-expanded'; Message = 'outside the selected default Entra set' },
+    @{ Problem = 'an unexplained skip'; Mode = 'default-entra-unexplained-skip'; Message = 'did not explain why it skipped' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match $Message
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
+  }
+
+  It 'runs and publishes through <Mode>' -ForEach @(
+    @{ Mode = 'result' }, @{ Mode = 'explicit-id' }, @{ Mode = 'explicit-tag' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive ("selection-$Mode")
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 0
+    @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
+  }
+
+  It 'blocks publication when explicit execution differs from <Mode>' -ForEach @(
+    @{ Mode = 'explicit-expanded'; Message = 'outside the explicitly requested' },
+    @{ Mode = 'explicit-tag-drift'; Message = 'tag selectors differ' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Match $Message
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
   }
 
   It 'exits nonzero and never publishes when Invoke-Maester throws' {

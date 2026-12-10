@@ -45,7 +45,8 @@ Execute this plan only in an explicitly authorized, disposable environment under
 
 ## 3. Native test selection
 
-- **Full core workload coverage required for live acceptance**: Omit `-TestId` so default built-in Maester 3.0.0 discovery runs across the core Entra workload and every enabled integration (`Exchange`, `Teams`, `Azure`). A narrow two-ID `-TestId` run is NOT sufficient for live acceptance (Preview, LongRunning, and optional `ZTA` pack remain excluded by default).
+- **Minimal Entra-only qualification** uses the reviewed default selection with no explicit `-TestId`, `-Tag`, or optional workload. Confirm completed Entra checks, zero execution errors and authenticated report readback. Record this as coverage of the reviewed selection.
+- **Broader workload qualification** uses `-AssessmentSelection Full` with no `-TestId` or `-Tag`, on an identity already approved for the selected workloads. Verify coverage of Entra and each enabled integration (`Exchange`, `Teams`, `Azure`). Preview, long-running tests and optional packs remain outside implicit discovery. If a full run fails on insufficient authorization, record the failed broad qualification and retain the existing grants.
 
 ## 4. Execute two validation jobs
 
@@ -73,7 +74,7 @@ Execute this plan only in an explicitly authorized, disposable environment under
      -StorageAccountName $env:STORAGE_ACCOUNT_NAME `
      -PassThru
    ```
-   (Add `-ExpectExchangeImport`, `-ExpectTeamsImport`, and/or `-ExpectAzure` for each enabled optional workload.)
+   (For the broader workload gate, add `-AssessmentSelection Full`. Add `-ExpectExchangeImport`, `-ExpectTeamsImport`, and/or `-ExpectAzure` for each enabled optional workload.)
    - `-ExpectStorage` verifies the job receipt's publication status and archive filename pattern (`Evidence.StorageReceiptVerified == true`, `Evidence.StorageReadbackVerified == false`).
    - `-VerifyStorageReadback` executes a **distinct authenticated storage readback acceptance check** (`Test-AutomationStorageReadback`) and returns `StorageReadback` (`Kind == 'Maester.StorageReadbackEvidence'`, `StorageReadbackVerified == true`) separately from job-output receipt validation.
    - Verify job finishes `Completed`, job-specific `/jobs/{jobId}/runbookContent` matches local source, and `Evidence.Receipt` passes strict validation:

@@ -156,6 +156,60 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
           -ExpectedContent $script:runbookContent -JobId $jobId -NotBefore $now.AddMinutes(-1) } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
     }
 
+    It 'independently binds the Minimal receipt to its reviewed selection and executed results' {
+      $jobId = '22222222-2222-4222-8222-222222222222'
+      $now = [datetimeoffset]::UtcNow
+      $receipt = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now
+      $receipt.SchemaVersion = 3
+      $ids = @('CIS.M365.5.1.2.2', 'CIS.M365.5.1.2.3', 'MT.1001', 'MT.1006', 'MT.1007', 'MT.1008', 'MT.1009',
+        'MT.1010', 'MT.1011', 'MT.1014', 'MT.1015', 'MT.1016')
+      $receipt.Selection = @{ Mode = 'MinimalEntra'; RequestedTestIds = @(); RequestedTags = @(); SelectedTestIds = $ids; SkippedTestIds = @($ids[8..11]) }
+      $receipt.Assessment.Counts.TotalCount = 12
+      $receipt.Assessment.Counts.SkippedCount = 4
+      $receipt.Assessment.Workloads.Entra.CompletedIds = @($ids[0..7])
+      $run = @{
+        JobContent = $script:runbookContent; ExpectedContent = $script:runbookContent; JobId = $jobId
+        NotBefore = $now.AddMinutes(-1); ExpectedAssessmentSelection = 'Default'
+      }
+      $prefix = 'MAESTER_ASSESSMENT_RECEIPT_V1:'
+      $valid = $prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress)
+      (Read-AutomationJobEvidence @run -Output $valid).Scope | Should -BeExactly 'MinimalEntra'
+      $receipt.Assessment.Workloads.Entra.CompletedIds[0] = $ids[11]
+      { Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress)) } | Should -Throw '*minimalExecutionMismatch*'
+      $receipt.Assessment.Workloads.Entra.CompletedIds[0] = $ids[0]
+      $receipt.Selection.SelectedTestIds = @($ids[0..10]) + 'MT.1085'
+      { Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress)) } | Should -Throw '*minimalSelectionMismatch*'
+      $run.ExpectedAssessmentSelection = 'Full'
+      { Read-AutomationJobEvidence @run -Output $valid } | Should -Throw '*selectionModeMismatch*'
+      $receipt.Selection = @{ Mode = 'BuiltIn'; RequestedTestIds = @(); RequestedTags = @(); SelectedTestIds = @(); SkippedTestIds = @() }
+      (Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress))).Scope | Should -BeExactly 'BuiltIn'
+    }
+
+    It 'validates explicit requests separately from the receipt executed IDs' {
+      $jobId = '22222222-2222-4222-8222-222222222222'
+      $now = [datetimeoffset]::UtcNow
+      $receipt = New-ValidAssessmentReceiptObject -JobId $jobId -Now $now
+      $receipt.SchemaVersion = 3
+      $receipt.Assessment.Counts.PassedCount = 1
+      $receipt.Assessment.Counts.FailedCount = 1
+      $receipt.Assessment.Counts.TotalCount = 4
+      $receipt.Assessment.Workloads.Entra.CompletedCount = 2
+      $ids = @('MT.1068', 'MT.1069')
+      $receipt.Selection = @{ Mode = 'ExplicitSelectors'; RequestedTestIds = $ids; RequestedTags = @('Entra'); SelectedTestIds = @(); SkippedTestIds = @() }
+      $run = @{
+        JobContent = $script:runbookContent; ExpectedContent = $script:runbookContent; JobId = $jobId
+        NotBefore = $now.AddMinutes(-1); ExpectedAssessmentSelection = 'Default'; ExpectedTestIds = $ids; ExpectedTags = @('Entra')
+      }
+      $prefix = 'MAESTER_ASSESSMENT_RECEIPT_V1:'
+      (Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress))).Scope | Should -BeExactly 'ExplicitSelectors'
+      $receipt.Selection.RequestedTags = @('Different')
+      { Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress)) } | Should -Throw '*requestedSelectionMismatch*'
+      $receipt.Selection.RequestedTags = @('Entra')
+      $receipt.Assessment.Counts.PassedCount = 2
+      $receipt.Assessment.Counts.TotalCount = 5
+      { Read-AutomationJobEvidence @run -Output ($prefix + ($receipt | ConvertTo-Json -Depth 10 -Compress)) } | Should -Throw '*explicitExecutionMismatch*'
+    }
+
     It 'rejects ExpectStorage when Archive is Warning, Disabled, or missing ArchiveBlobName' -ForEach @(
       @{ Archive = 'Warning'; Blob = '' }
       @{ Archive = 'Disabled'; Blob = '' }

@@ -25,10 +25,15 @@ param(
   [bool]$RuntimeValidationOnly = $false,
 
   [Parameter(Mandatory = $false)]
+  [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
   [string[]]$TestId,
 
   [Parameter(Mandatory = $false)]
-  [string[]]$Tag
+  [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
+  [string[]]$Tag,
+
+  [ValidateSet('Default', 'Full')]
+  [string]$AssessmentSelection = 'Default'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,6 +114,44 @@ function Import-LockedRuntimeModule {
   if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
 }
 
+function Get-MaesterMinimalEntraContract {
+  # Keep literal for independent extraction from the reviewed published source.
+  $minimalEntraContract = @{
+    TestIds = @(
+      'CIS.M365.5.1.2.2', 'CIS.M365.5.1.2.3',
+      'MT.1001', 'MT.1006', 'MT.1007', 'MT.1008', 'MT.1009', 'MT.1010',
+      'MT.1011', 'MT.1014', 'MT.1015', 'MT.1016'
+    )
+    RequiredRoles = @(
+      'Directory.Read.All', 'DirectoryRecommendations.Read.All', 'IdentityRiskEvent.Read.All',
+      'Policy.Read.All', 'Policy.Read.ConditionalAccess', 'Reports.Read.All',
+      'RoleManagement.Read.All', 'UserAuthenticationMethod.Read.All'
+    )
+  }
+  $minimalEntraContract
+}
+
+function Get-MaesterDefaultEntraTestIds {
+  param(
+    [string]$AssessmentSelection,
+    [string[]]$TestId,
+    [string[]]$Tag,
+    [switch]$IncludeOptionalWorkload,
+    [string[]]$GraphRoles
+  )
+
+  if ($AssessmentSelection -eq 'Full' -or $TestId -or $Tag -or $IncludeOptionalWorkload) {
+    return
+  }
+
+  $contract = Get-MaesterMinimalEntraContract
+  $missing = @($contract.RequiredRoles | Where-Object { $_ -notin $GraphRoles })
+  if ($missing.Count -gt 0) {
+    throw "Default Entra assessment requires the reviewed Minimal Graph application roles. Missing roles: $($missing -join ', ')."
+  }
+  $contract.TestIds
+}
+
 function Assert-MaesterNativeAssessmentResult {
   param(
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RawOutput,
@@ -116,6 +159,8 @@ function Assert-MaesterNativeAssessmentResult {
     [Parameter(Mandatory)][string]$OutputJsonPath,
     [Parameter(Mandatory)][string]$OutputJunitPath,
     [string[]]$RequestedTestIds = @(),
+    [string[]]$RequestedTags = @(),
+    [string[]]$DefaultEntraTestIds = @(),
     [string[]]$EnabledWorkloads = @('Entra'),
     [hashtable]$WorkloadConnections = @{ Entra = $true },
     [ref]$VerifiedReportBytes
@@ -336,12 +381,44 @@ function Assert-MaesterNativeAssessmentResult {
   $parsedJson = ConvertFrom-StrictMaesterReport -Report $jsonObject -Source 'JSON'
   Assert-StrictReportMatch -Expected $parsedResult -Actual $parsedJson -Source 'JSON'
 
+  if ($RequestedTags.Count -gt 0) {
+    foreach ($report in @($result, $jsonObject)) {
+      $nativeTags = @($report.Selection.IncludeTag)
+      if (@(Compare-Object -ReferenceObject @($RequestedTags | Sort-Object -Unique) -DifferenceObject @($nativeTags | Sort-Object -Unique)).Count -ne 0) {
+        throw 'Maester report tag selectors differ from the requested tags.'
+      }
+    }
+  }
+
   $pesterMissingRows = @($parsedResult.Rows.Values | Where-Object { $null -ne $_.ReasonCode -and $ordinal.Equals($_.ReasonCode, 'PesterNotAvailable') })
   if ($pesterMissingRows.Count -gt 0) {
     throw "Maester recorded $($pesterMissingRows.Count) PesterNotAvailable errors (Pester is not installed in the native 3.0.0 runtime)."
   }
   if ([int]$parsedResult.Counts.ErrorCount -gt 0) {
     throw "Maester recorded $($parsedResult.Counts.ErrorCount) test execution errors."
+  }
+  $defaultSkippedIds = @()
+  if ($DefaultEntraTestIds.Count -gt 0) {
+    $defaultSet = [Collections.Generic.HashSet[string]]::new($DefaultEntraTestIds, [StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in $defaultSet) {
+      if (-not $parsedResult.Rows.ContainsKey($id) -or $parsedResult.Rows[$id].Result -ceq 'NotRun') {
+        throw "Maester did not assess or explicitly skip selected default Entra test '$id'."
+      }
+      if ($parsedResult.Rows[$id].Result -ceq 'Skipped') {
+        if ([string]::IsNullOrWhiteSpace($parsedResult.Rows[$id].ReasonCode)) {
+          throw "Maester did not explain why it skipped selected default Entra test '$id'."
+        }
+        $defaultSkippedIds += $id
+      }
+      if ((Resolve-RowWorkload $parsedResult.Rows[$id]) -cne 'Entra') {
+        throw 'The selected default test did not retain its Entra provenance.'
+      }
+    }
+    foreach ($row in $parsedResult.Rows.Values) {
+      if ($executedStatuses.Contains($row.Result) -and -not $defaultSet.Contains([string]$row.Id)) {
+        throw 'Maester executed a test outside the selected default Entra set.'
+      }
+    }
   }
   $completedTotal = [int]$parsedResult.Counts.PassedCount + [int]$parsedResult.Counts.FailedCount + [int]$parsedResult.Counts.InvestigateCount
   if ($completedTotal -eq 0) {
@@ -612,6 +689,11 @@ function Assert-MaesterNativeAssessmentResult {
   $requestedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($reqId in $requestedList) { $null = $requestedSet.Add($reqId) }
   if ($requestedList.Count -gt 0) {
+    foreach ($row in $parsedResult.Rows.Values) {
+      if ($executedStatuses.Contains($row.Result) -and -not $requestedSet.Contains([string]$row.Id)) {
+        throw 'Maester executed a test outside the explicitly requested test IDs.'
+      }
+    }
     foreach ($reqId in $requestedList) {
       $reqRow = $null
       if (-not $parsedResult.Rows.TryGetValue($reqId, [ref]$reqRow) -or -not $executedStatuses.Contains($reqRow.Result)) {
@@ -665,6 +747,7 @@ function Assert-MaesterNativeAssessmentResult {
     CatalogVersion      = [string]$result.CatalogVersion
     ReportSchemaVersion = [string]$result.SchemaVersion
     Counts              = $parsedResult.Counts
+    DefaultSkippedIds   = @($defaultSkippedIds | Sort-Object)
     Workloads           = $serializedWorkloads
     SkipReasons         = $skipReasons
     ReportSha256        = $reportSha256
@@ -851,6 +934,7 @@ try {
   Connect-MgGraph -Identity -NoWelcome | Out-Null
 
   $tenantId = $null
+  $ctx = $null
   try {
     $ctx = Get-MgContext
     if ($ctx -and $ctx.TenantId) {
@@ -1073,8 +1157,14 @@ try {
     Config            = @{ Output = @{ TestResult = @{ Path = $outputJunitPath; Format = 'JUnitXml' } } }
   }
 
+  $defaultEntraIds = @(Get-MaesterDefaultEntraTestIds -AssessmentSelection $AssessmentSelection -TestId $TestId -Tag $Tag `
+    -IncludeOptionalWorkload:($includeExchange -or $includeTeams -or $includeAzure) -GraphRoles $ctx.Scopes)
   if ($TestId -and $TestId.Count -gt 0) {
     $maesterInvokeParameters['TestId'] = $TestId
+  }
+  elseif ($defaultEntraIds.Count -gt 0) {
+    $maesterInvokeParameters['TestId'] = $defaultEntraIds
+    Write-Output "Using the reviewed default Entra selection ($($defaultEntraIds.Count) tests)."
   }
   if ($Tag -and $Tag.Count -gt 0) {
     $maesterInvokeParameters['Tag'] = $Tag
@@ -1109,7 +1199,8 @@ try {
     -OutputHtmlPath $outputHtmlPath `
     -OutputJsonPath $outputJsonPath `
     -OutputJunitPath $outputJunitPath `
-    -RequestedTestIds @($TestId) `
+    -RequestedTestIds @($TestId) -RequestedTags @($Tag) `
+    -DefaultEntraTestIds $defaultEntraIds `
     -EnabledWorkloads $enabledWorkloads.ToArray() `
     -WorkloadConnections $workloadConnections `
     -VerifiedReportBytes ([ref]$verifiedReportBytes)
@@ -1165,8 +1256,16 @@ try {
     Write-Warning "WebAppName is set to '$WebAppName' but WebAppResourceGroupName is missing. Skipping Web App content publish."
   }
 
+  $selectionMode = if ($defaultEntraIds.Count -gt 0) { 'MinimalEntra' } elseif ($TestId -or $Tag) { 'ExplicitSelectors' } else { 'BuiltIn' }
   $assessmentReceipt = [ordered]@{
-    SchemaVersion  = 2
+    SchemaVersion  = 3
+    Selection      = [ordered]@{
+      Mode             = $selectionMode
+      RequestedTestIds = @($TestId | Where-Object { $_ })
+      RequestedTags    = @($Tag | Where-Object { $_ })
+      SelectedTestIds  = $defaultEntraIds
+      SkippedTestIds   = $validatedAssessment.DefaultSkippedIds
+    }
     Kind           = 'Maester.AssessmentReceipt'
     RequestedJobId = if ($ValidationJobId) { $ValidationJobId } else { 'untracked' }
     StartedAt      = $startedAt
