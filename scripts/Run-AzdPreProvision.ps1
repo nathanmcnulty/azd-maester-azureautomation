@@ -34,7 +34,8 @@ if ([string]::IsNullOrWhiteSpace($TenantId)) { throw 'The selected azd environme
 Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
 Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId | Out-Null
 
-$location = $env:AZURE_LOCATION
+$location = [string]$ambientValues['AZURE_LOCATION']
+if ([string]::IsNullOrWhiteSpace($location)) { $location = $env:AZURE_LOCATION }
 Invoke-MaesterPreProvision `
   -SolutionName 'automation-account' `
   -SubscriptionId $SubscriptionId `
@@ -56,7 +57,7 @@ $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
   throw 'The selected azd environment has no matching subscription.'
 }
-if ([string]::IsNullOrWhiteSpace($location)) { $location = [string]$selectedValues['AZURE_LOCATION'] }
+$location = [string]$selectedValues['AZURE_LOCATION']
 $aaName = "aa-$($EnvironmentName.ToLower())"
 $expectedSolutionTag = Resolve-MaesterPreservationSolutionTag -EnvironmentValues $selectedValues -SubscriptionId $SubscriptionId `
   -ResourceGroupName $rgName -EnvironmentName $EnvironmentName
