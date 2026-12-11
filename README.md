@@ -153,3 +153,5 @@ This solution is reasonably secure, but there are additional controls you may ch
 - azd hooks/extensibility: https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-extensibility
 - Manage azd environment variables: https://learn.microsoft.com/azure/developer/azure-developer-cli/manage-environment-variables
 - App Service custom domain: https://learn.microsoft.com/azure/app-service/app-service-web-tutorial-custom-domain
+
+[Approved drift comparison runbook](docs/approved-drift-runbook.md)
