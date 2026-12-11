@@ -9,9 +9,9 @@ Describe 'Vendored component and permission evidence integrity' {
   It 'pins the reviewed consent flow and retained target guards to an immutable canonical revision' {
     $hooks = @($lock.components | Where-Object id -eq 'maester-azd-hooks')
     $hooks.Count | Should -Be 1
-    $hooks[0].version | Should -BeExactly '2.1.0'
+    $hooks[0].version | Should -BeExactly '2.2.0'
     $hooks[0].sourceRepository | Should -BeExactly 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks[0].sourceRevision | Should -BeExactly '552ade2f0267e6872bd681f9a1d8a67ac72d055b'
+    $hooks[0].sourceRevision | Should -BeExactly '4da9246d397ab0177b257c2107c3aa6739ec9652'
     $hooks[0].files.Count | Should -Be 10
     $coordinator = @($lock.components | Where-Object id -eq 'graph-delegated-authentication')
     $coordinator.Count | Should -Be 1

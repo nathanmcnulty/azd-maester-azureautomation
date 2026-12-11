@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'Resolve-DeploymentTargets.ps1')
 . (Join-Path $PSScriptRoot 'JobScheduleOwnership.ps1')
+. (Join-Path $PSScriptRoot 'Get-AutomationAccountCount.ps1')
 
 $EnvironmentName = if ($env:AZURE_ENV_NAME) { $env:AZURE_ENV_NAME } else { '' }
 if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { throw 'AZURE_ENV_NAME must identify the selected azd environment.' }
@@ -33,7 +34,8 @@ if ([string]::IsNullOrWhiteSpace($TenantId)) { throw 'The selected azd environme
 Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
 Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId | Out-Null
 
-$location = $env:AZURE_LOCATION
+$location = [string]$ambientValues['AZURE_LOCATION']
+if ([string]::IsNullOrWhiteSpace($location)) { $location = $env:AZURE_LOCATION }
 Invoke-MaesterPreProvision `
   -SolutionName 'automation-account' `
   -SubscriptionId $SubscriptionId `
@@ -55,7 +57,7 @@ $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
   throw 'The selected azd environment has no matching subscription.'
 }
-if ([string]::IsNullOrWhiteSpace($location)) { $location = [string]$selectedValues['AZURE_LOCATION'] }
+$location = [string]$selectedValues['AZURE_LOCATION']
 $aaName = "aa-$($EnvironmentName.ToLower())"
 $expectedSolutionTag = Resolve-MaesterPreservationSolutionTag -EnvironmentValues $selectedValues -SubscriptionId $SubscriptionId `
   -ResourceGroupName $rgName -EnvironmentName $EnvironmentName
@@ -219,27 +221,14 @@ if ($preserveUpgradeAccess) {
 }
 elseif ($location) {
   Write-Host "Checking Automation Account quota in region '$location'..."
-  try {
-    $existingAccountsJson = az automation account list --subscription $SubscriptionId --query "[?location=='$location']" -o json 2>$null
-    if ($LASTEXITCODE -eq 0 -and $existingAccountsJson) {
-      $existingAccounts = $existingAccountsJson | ConvertFrom-Json
-      $count = @($existingAccounts).Count
-      # Quota varies by subscription type: Enterprise/CSP = 10, PAYG/MSDN = 2, Free Trial = 1
-      if ($count -ge 10) {
-        throw "There are already $count Automation Accounts in region '$location'. This exceeds the maximum quota (10 for Enterprise, 2 for PAYG). Provision will fail. Delete unused Automation Accounts or choose a different region."
-      }
-      elseif ($count -ge 2) {
-        Write-Warning "There are already $count Automation Accounts in region '$location'. The quota is 2 for Pay-as-you-go/MSDN subscriptions (10 for Enterprise/CSP). If your subscription type has a lower limit, provision may fail."
-      }
-      Write-Host "  Found $count existing Automation Account(s) in '$location'."
-    }
+  $count = Get-MaesterAutomationAccountCount -SubscriptionId $SubscriptionId -Location $location
+  if ($count -ge 10) {
+    Write-Warning "There are already $count Automation Accounts in region '$location'. The published Enterprise/CSP default is 10. Verify your actual quota before provisioning."
   }
-  catch [System.Management.Automation.RuntimeException] {
-    throw
+  elseif ($count -ge 2) {
+    Write-Warning "There are already $count Automation Accounts in region '$location'. The published Pay-as-you-go/MSDN default is 2 (10 for Enterprise/CSP). Verify your actual quota before provisioning."
   }
-  catch {
-    Write-Warning "Could not check Automation Account quota: $_"
-  }
+  Write-Host "  Found $count existing Automation Account(s) in '$location'."
 }
 else {
   Write-Warning 'AZURE_LOCATION not set. Skipping Automation Account quota check.'
