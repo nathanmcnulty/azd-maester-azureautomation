@@ -21,6 +21,22 @@
   [string]$ApprovedDriftValidationId
 )
 
+# Azure Automation can share a process between runbook jobs. Keep the ordinary
+# and approved paths under the same gate while they use process-wide settings.
+$runtimeGate = [Threading.Mutex]::new($false, "AzdMaesterAutomationRunbook-$([Environment]::ProcessId)")
+$runtimeGateHeld = $false
+$runtimeModulePath = $null
+$runtimePathCaptured = $false
+try {
+  try { $runtimeGateHeld = $runtimeGate.WaitOne([timespan]::FromMinutes(5)) }
+  catch [Threading.AbandonedMutexException] {
+    $runtimeGateHeld = $true
+    throw 'drift.runtimeGateAbandoned'
+  }
+  if (-not $runtimeGateHeld) { throw 'drift.runtimeGateBusy' }
+  $runtimeModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  $runtimePathCaptured = $true
+
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
 
@@ -52,9 +68,36 @@ function Import-LockedRuntimeModule {
   if ($Name -notmatch '^[A-Za-z][A-Za-z0-9.-]*$' -or $version -notmatch '^\d+(\.\d+){1,3}$' -or
       $expectedHash -notmatch '^[A-Fa-f0-9]{64}$') { throw "Invalid runtime package lock for '$Name'." }
 
+  # Graph keeps its assembly resolver for the lifetime of the sandbox.
+  # Keep only the verified SDK code at a stable path across runbook jobs.
+  $sharedKey = $null
+  $existing = $false
+  if ($Name -ceq 'Microsoft.Graph.Authentication' -and -not $PackageDirectory) {
+    $sharedKey = "AzdMaesterGraphRuntime:${version}:$expectedHash"
+    $existingRoot = [AppDomain]::CurrentDomain.GetData($sharedKey)
+    if ($existingRoot) {
+      $DestinationRoot = $existingRoot
+      $existing = $true
+    }
+    else {
+      $DestinationRoot = [IO.Directory]::CreateTempSubdirectory('maester-verified-graph-').FullName
+      if ($IsWindows) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $DestinationRoot -AclObject $acl -ErrorAction Stop
+      }
+      else {
+        [IO.File]::SetUnixFileMode($DestinationRoot, [IO.UnixFileMode]448)
+      }
+    }
+  }
+
   $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
     else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
-  if (-not $PackageDirectory) {
+  if (-not $PackageDirectory -and -not $existing) {
     Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
   }
   if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
@@ -65,7 +108,7 @@ function Import-LockedRuntimeModule {
   $target = Join-Path (Join-Path $DestinationRoot $Name) $version
   New-Item -ItemType Directory -Path $target -Force | Out-Null
   try {
-    [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    if (-not $existing) { [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target) }
     $manifest = Join-Path $target "$Name.psd1"
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Locked runtime package '$Name/$version' has no manifest." }
     $imported = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop |
@@ -73,10 +116,11 @@ function Import-LockedRuntimeModule {
     if (-not $imported) { throw "Locked runtime package '$Name/$version' was not imported from its verified path." }
   }
   catch {
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $sharedKey) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }
     throw
   }
-  if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+  if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, $DestinationRoot) }
+  elseif (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
 }
 
 # The drift renderer fills only this definition marker in its separate runbook.
@@ -565,3 +609,17 @@ elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
 }
 
 Write-Output "Runbook finished at $(Get-Date -Format 'u')"
+
+}
+finally {
+  try {
+    if ($runtimePathCaptured) {
+      $restorePath = if ($null -eq $runtimeModulePath) { [Management.Automation.Language.NullString]::Value } else { $runtimeModulePath }
+      [Environment]::SetEnvironmentVariable('PSModulePath', $restorePath, 'Process')
+    }
+  }
+  finally {
+    if ($runtimeGateHeld) { $runtimeGate.ReleaseMutex() }
+    $runtimeGate.Dispose()
+  }
+}

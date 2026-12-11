@@ -166,46 +166,61 @@ function Invoke-AutomationDriftAssessment {
         [Parameter(Mandatory)][scriptblock]$Claim,
         [Parameter(Mandatory)][scriptblock]$Publish
     )
-    $run = New-MaesterDriftRunRoot
-    $oldDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
+    $runtimeGate = [Threading.Mutex]::new($false, "AzdMaesterAutomationRunbook-$([Environment]::ProcessId)")
+    $runtimeGateHeld = $false
     try {
-        Expand-AutomationDriftArchive -ArchiveBytes $ArchiveBytes -ExpectedArchiveSha256 $ExpectedArchiveSha256 -RunRoot $run.Root
-        $request = Get-AutomationDriftRequest -PackageRoot $run.Root -ValidationId $ValidationId -AutomationAccountResourceId $AutomationAccountResourceId -EnvironmentName $EnvironmentName -ExpectedApprovalSha256 $ExpectedApprovalSha256
-        Assert-MaesterDriftTenantContext -ExpectedTenantId $request.TenantId
-        $parameters = $request.Parameters
-        $receipt = Initialize-MaesterDriftInput @parameters -InputRoot $request.InputRoot -StagingParent $run.StagingParent
-        Assert-MaesterDriftSuite -SuitePath $SuitePath | Out-Null
-        # Claim before comparison. The caller must supply an atomic create-only claim.
-        $claimAccepted = & $Claim $receipt.RunId $ExpectedArchiveSha256
-        if ($claimAccepted -isnot [bool]) { throw 'drift.claimInvalid' }
-        if (-not $claimAccepted) { throw 'drift.runAlreadyClaimed' }
-        if ([datetimeoffset]::UtcNow -gt $receipt.ExpiresAt) { throw 'drift.inputFreshness' }
-        $invocation = @{}
-        foreach ($key in $MaesterInvokeParameters.Keys) { $invocation[$key] = $MaesterInvokeParameters[$key] }
-        $invocation.PesterConfiguration = [PesterConfiguration]::ShallowClone($MaesterInvokeParameters.PesterConfiguration)
+        try { $runtimeGateHeld = $runtimeGate.WaitOne([timespan]::FromMinutes(5)) }
+        catch [Threading.AbandonedMutexException] {
+            $runtimeGateHeld = $true
+            throw 'drift.runtimeGateAbandoned'
+        }
+        if (-not $runtimeGateHeld) { throw 'drift.runtimeGateBusy' }
+
+        $run = New-MaesterDriftRunRoot
+        $oldDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
         try {
-            [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $receipt.StageRoot, 'Process')
-            $executionParameters = @{
-                Receipt = $receipt; RunRoot = $run.Root; OutputParent = $run.OutputParent
-                TestsPath = $TestsPath; SuitePath = $SuitePath; MaesterInvokeParameters = $invocation
+            Expand-AutomationDriftArchive -ArchiveBytes $ArchiveBytes -ExpectedArchiveSha256 $ExpectedArchiveSha256 -RunRoot $run.Root
+            $request = Get-AutomationDriftRequest -PackageRoot $run.Root -ValidationId $ValidationId -AutomationAccountResourceId $AutomationAccountResourceId -EnvironmentName $EnvironmentName -ExpectedApprovalSha256 $ExpectedApprovalSha256
+            Assert-MaesterDriftTenantContext -ExpectedTenantId $request.TenantId
+            $parameters = $request.Parameters
+            $receipt = Initialize-MaesterDriftInput @parameters -InputRoot $request.InputRoot -StagingParent $run.StagingParent
+            Assert-MaesterDriftSuite -SuitePath $SuitePath | Out-Null
+            # Claim before comparison. The caller must supply an atomic create-only claim.
+            $claimAccepted = & $Claim $receipt.RunId $ExpectedArchiveSha256
+            if ($claimAccepted -isnot [bool]) { throw 'drift.claimInvalid' }
+            if (-not $claimAccepted) { throw 'drift.runAlreadyClaimed' }
+            if ([datetimeoffset]::UtcNow -gt $receipt.ExpiresAt) { throw 'drift.inputFreshness' }
+            $invocation = @{}
+            foreach ($key in $MaesterInvokeParameters.Keys) { $invocation[$key] = $MaesterInvokeParameters[$key] }
+            $invocation.PesterConfiguration = [PesterConfiguration]::ShallowClone($MaesterInvokeParameters.PesterConfiguration)
+            try {
+                [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $receipt.StageRoot, 'Process')
+                $executionParameters = @{
+                    Receipt = $receipt; RunRoot = $run.Root; OutputParent = $run.OutputParent
+                    TestsPath = $TestsPath; SuitePath = $SuitePath; MaesterInvokeParameters = $invocation
+                }
+                $result = Invoke-MaesterApprovedDrift @executionParameters
             }
-            $result = Invoke-MaesterApprovedDrift @executionParameters
+            finally {
+                $restore = if ($null -eq $oldDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $oldDriftRoot }
+                [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restore, 'Process')
+            }
+            $packageRoot = Join-Path $run.Root 'ApprovedDrift'
+            Remove-DriftOwnedDirectory -Path $packageRoot -Parent $run.Root -LeafPattern '^ApprovedDrift\z'
+            if (Test-Path -LiteralPath $receipt.StageRoot) { throw 'drift.stagingCleanupFailed' }
+            try { $null = & $Publish $receipt.RunId $result }
+            catch { throw 'drift.publicationFailed' }
+            [pscustomobject]@{ RunId = $receipt.RunId; CaseCount = $receipt.CaseCount; Comparison = 'verified'; Publication = 'completed' }
         }
         finally {
             $restore = if ($null -eq $oldDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $oldDriftRoot }
             [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restore, 'Process')
+            Remove-DriftOwnedDirectory -Path $run.Root -Parent $run.Parent -LeafPattern ('^' + [regex]::Escape($run.Leaf) + '\z')
         }
-        $packageRoot = Join-Path $run.Root 'ApprovedDrift'
-        Remove-DriftOwnedDirectory -Path $packageRoot -Parent $run.Root -LeafPattern '^ApprovedDrift\z'
-        if (Test-Path -LiteralPath $receipt.StageRoot) { throw 'drift.stagingCleanupFailed' }
-        try { $null = & $Publish $receipt.RunId $result }
-        catch { throw 'drift.publicationFailed' }
-        [pscustomobject]@{ RunId = $receipt.RunId; CaseCount = $receipt.CaseCount; Comparison = 'verified'; Publication = 'completed' }
     }
     finally {
-        $restore = if ($null -eq $oldDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $oldDriftRoot }
-        [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restore, 'Process')
-        Remove-DriftOwnedDirectory -Path $run.Root -Parent $run.Parent -LeafPattern ('^' + [regex]::Escape($run.Leaf) + '\z')
+        if ($runtimeGateHeld) { $runtimeGate.ReleaseMutex() }
+        $runtimeGate.Dispose()
     }
 }
 

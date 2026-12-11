@@ -47,14 +47,17 @@ jobs:
         run: |
           $scratch = [IO.Directory]::CreateTempSubdirectory('automation-drift-fixture-').FullName
           try {
+            foreach ($pin in @{ 'Maester'='2.2.0'; 'Az.Accounts'='5.5.3'; 'Pester'='6.2.0'; 'Microsoft.Graph.Authentication'='2.41.0' }.GetEnumerator()) {
+              $archive = Join-Path $scratch "$($pin.Key).$($pin.Value).nupkg"
+              Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$($pin.Key)/$($pin.Value)" -OutFile $archive
+            }
             $package = Join-Path $scratch 'Maester.2.2.0.nupkg'
-            Invoke-WebRequest -Uri 'https://www.powershellgallery.com/api/v2/package/Maester/2.2.0' -OutFile $package
             if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C') {
               throw 'Maester fixture archive differs from the retained runbook lock.'
             }
             $modules = Join-Path $scratch 'Maester'
             [IO.Compression.ZipFile]::ExtractToDirectory($package, $modules)
-            & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1')
+            & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1') -PackageCache $scratch
           }
           finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell
