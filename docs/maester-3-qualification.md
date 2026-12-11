@@ -1,10 +1,12 @@
 # Maester 3.0.0 qualification for Azure Automation
 
-The effective deployment remains on PowerShell runtime environment
-`PowerShell-76-Maester` with Maester **2.2.0** and Pester **6.2.0**. The
-offline harness changes the Maester lock inside a local PowerShell process
-only. Bicep, the maintained runbook, the schedule, and setup grants retain
-their current behavior. See the [production package locks](runtime-package-pins.md).
+The original [offline qualification in #55](https://github.com/nathanmcnulty/azd-maester-azureautomation/pull/55)
+used the Maester **2.2.0** deployment baseline, with PowerShell runtime
+environment `PowerShell-76-Maester` and Pester **6.2.0**. This checkout pins
+Maester **2.3.0**. See the [current package locks](runtime-package-pins.md).
+The harness changes the Maester lock only inside its local PowerShell process.
+It makes no changes to Bicep, the maintained runbook, the schedule, or setup
+grants.
 
 ## Exact package and host
 
@@ -125,14 +127,13 @@ Automation canary:
    optional authorized viewer and Kudu publication, and opt-in mail delivery.
    Bind each artifact and report timestamp to the validation job. Verify access
    to reports and failure behavior with a fresh job.
-5. Capture the prior runtime, exact Bicep and byte locks, normalized published
-   source hash, and owned schedule association and parameters. Rehearse
-   restoring the prior runtime and 2.2.0 runbook as a pair and verify the
-   restored job and association. Keep the previous runtime available through
-   rollout. The 2.2.0 package SHA-256 is
-   `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c`.
-   Do not use a moving Gallery version or revert tenant grants as a side
-   effect of runtime rollback.
+5. Capture the target's prior runtime, exact Bicep and package locks, published
+   runbook bytes and normalized source hash, and owned schedule association
+   and parameters. Rehearse restoring that captured runtime and runbook as a
+   pair, then verify the restored job and association. Keep the captured
+   runtime available through rollout. Use the exact package versions and
+   hashes from the captured locks. Runtime rollback leaves tenant grants
+   untouched.
 
 The local fixture qualifies package loading, discovery and synthetic result
 handling. Hosted import, managed-identity assessment, consent, publication,
