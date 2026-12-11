@@ -52,3 +52,6 @@ and the nine exact package versions and hashes above. Package-import
 observations do not establish runbook execution on this runtime. Microsoft documents
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);
 [PowerShell 7.6 uses .NET 10 LTS](https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
+
+The [Maester 3.0 qualification](maester-3-qualification.md) records the offline
+candidate and hosted promotion gates.

@@ -3,6 +3,8 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
   $script:upgradeAccountId = '/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test'
+  $script:quotaUri = 'https://management.azure.com/subscriptions/sub-test/providers/Microsoft.Automation/automationAccounts?api-version=2024-10-23'
+  $script:quotaNextLink = 'https://management.azure.com:443/subscriptions/sub-test/providers/Microsoft.Automation/automationAccounts?api-version=2024-10-23&$skip=100'
   $script:upgradePrincipalId = '11111111-1111-1111-1111-111111111111'
   $script:upgradeJobId = '22222222-2222-2222-2222-222222222222'
 
@@ -72,6 +74,8 @@ BeforeAll {
         schedules = [pscustomobject]@{ value = $fixture.Schedules }; runbooks = [pscustomobject]@{ value = $fixture.Runbooks }
       }
       FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}
+      QuotaJson = '[]'; QuotaExit = 0; LegacyQuotaJson = $null
+      QuotaPage = $null; QuotaNextPage = $null; QuotaNextExit = 0
     }
   }
 
@@ -83,7 +87,9 @@ BeforeAll {
     try {
       $env:AZURE_ENV_NAME = 'test'; $env:AZURE_SUBSCRIPTION_ID = 'sub-test'
       $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = 'westus'
-      $global:maesterUpgradeScenario = $Scenario
+      $global:maesterUpgradeScenario = $Scenario.Clone()
+      $global:maesterUpgradeScenario.QuotaUri = $script:quotaUri
+      $global:maesterUpgradeScenario.QuotaNextLink = $script:quotaNextLink
       $global:maesterUpgradeCalls = [Collections.Generic.List[string]]::new()
       function Import-Module { param([string]$Name, [switch]$Force) }
       # Guard behavior is covered using real helpers in TargetGuardEntrypoints.Tests.ps1.
@@ -101,7 +107,27 @@ BeforeAll {
         $global:maesterUpgradeCalls.Add("az $command")
         $global:LASTEXITCODE = 0
         if ($command -like 'group exists *') { return $global:maesterUpgradeScenario.GroupExists }
-        if ($command -like 'automation account list *') { return '[]' }
+        if ($command -like 'automation account list *') {
+          $global:LASTEXITCODE = 2
+          return
+        }
+        if ($command -like 'resource list *') {
+          $global:LASTEXITCODE = $global:maesterUpgradeScenario.QuotaExit
+          $scenario = $global:maesterUpgradeScenario
+          return $(if ($null -ne $scenario.LegacyQuotaJson) { $scenario.LegacyQuotaJson } else { $scenario.QuotaJson })
+        }
+        if ($command -eq "rest --method GET --uri $($global:maesterUpgradeScenario.QuotaUri) --subscription sub-test -o json --only-show-errors") {
+          $scenario = $global:maesterUpgradeScenario
+          $global:LASTEXITCODE = $scenario.QuotaExit
+          if ($null -ne $scenario.QuotaPage) { return $scenario.QuotaPage }
+          if ($scenario.QuotaJson) { return '{"value":' + $scenario.QuotaJson + '}' }
+          return
+        }
+        if ($command -eq "rest --method GET --uri $($global:maesterUpgradeScenario.QuotaNextLink) --subscription sub-test -o json --only-show-errors") {
+          $global:LASTEXITCODE = $global:maesterUpgradeScenario.QuotaNextExit
+          return $global:maesterUpgradeScenario.QuotaNextPage
+        }
+        if ($command -like 'rest --method GET *--only-show-errors') { throw 'Unexpected quota inventory request.' }
         if ($command -notlike 'rest --method GET *') { throw "Unexpected Azure call: $command" }
         foreach ($id in $global:maesterUpgradeScenario.ExtraResources.Keys) {
           if ($command.Contains("$id`?")) { return ($global:maesterUpgradeScenario.ExtraResources[$id] | ConvertTo-Json -Depth 20 -Compress) }
@@ -378,6 +404,97 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     $scenario.Responses.schedules.value = @()
     { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*disappeared*'
     ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+  }
+}
+
+Describe 'Default preprovision Automation account quota inventory' {
+  It 'counts across groups and pages even with conflicting CLI default group and location' {
+    $scenario = New-UpgradePreProvisionScenario
+    # Model resource list with configured defaults for rg-default and eastus.
+    $scenario.LegacyQuotaJson = @'
+[{"id":"/subscriptions/sub-test/resourceGroups/rg-default/providers/Microsoft.Automation/automationAccounts/aa-east","type":"Microsoft.Automation/automationAccounts","location":"eastus"}]
+'@
+    $scenario.QuotaPage = ConvertTo-Json -Depth 5 -InputObject @{
+      value = @(
+        @{ id = $script:upgradeAccountId; type = 'Microsoft.Automation/AutomationAccounts'; location = 'westus' }
+        @{ id = '/subscriptions/sub-test/resourceGroups/rg-default/providers/Microsoft.Automation/automationAccounts/aa-east'; type = 'Microsoft.Automation/automationAccounts'; location = 'eastus' }
+      )
+      nextLink = $script:quotaNextLink
+    }
+    $scenario.QuotaNextPage = @'
+{"value":[{"id":"/subscriptions/sub-test/resourceGroups/rg-other/providers/Microsoft.Automation/automationAccounts/aa-other","type":"Microsoft.Automation/automationAccounts","location":"WestUS"}]}
+'@
+    $output = Invoke-UpgradePreProvision -Scenario $scenario 6>&1 | Out-String
+    $output | Should -Match 'Found 2 existing Automation Account'
+    $global:maesterUpgradeCalls | Should -Contain 'az group exists --name rg-test --subscription sub-test -o tsv'
+    $global:maesterUpgradeCalls | Should -Contain "az rest --method GET --uri $script:quotaUri --subscription sub-test -o json --only-show-errors"
+    $global:maesterUpgradeCalls | Should -Contain "az rest --method GET --uri $script:quotaNextLink --subscription sub-test -o json --only-show-errors"
+    ($global:maesterUpgradeCalls -join "`n") | Should -Not -Match 'az (automation account|resource) list'
+  }
+
+  It 'accepts an empty array as a verified zero count' {
+    $output = Invoke-UpgradePreProvision -Scenario (New-UpgradePreProvisionScenario) 6>&1 | Out-String
+    $output | Should -Match 'Found 0 existing Automation Account'
+  }
+
+  It 'warns at the published enterprise default without assuming the actual subscription quota' {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.QuotaJson = ConvertTo-Json -InputObject @(1..10 | ForEach-Object {
+      @{ id = "/subscriptions/sub-test/resourceGroups/rg-other/providers/Microsoft.Automation/automationAccounts/aa-$_"; type = 'Microsoft.Automation/automationAccounts'; location = 'westus' }
+    })
+    $output = Invoke-UpgradePreProvision -Scenario $scenario 3>&1 6>&1 | Out-String
+    $output | Should -Match 'published Enterprise/CSP default is 10'
+    $output | Should -Match 'Found 10 existing Automation Account'
+  }
+
+  It 'rejects <Label> inventory instead of treating it as an account count' -ForEach @(
+    @{ Label = 'failed CLI'; Json = '[]'; ExitCode = 2; ErrorPattern = '*Could not read*' }
+    @{ Label = 'missing output'; Json = ''; ExitCode = 0; ErrorPattern = '*Could not read*' }
+    @{ Label = 'malformed JSON'; Json = '['; ExitCode = 0; ErrorPattern = '*did not contain a value array*' }
+    @{ Label = 'non-array value'; Json = '{}'; ExitCode = 0; ErrorPattern = '*did not contain a value array*' }
+    @{ Label = 'null row'; Json = '[null]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'missing ID'; Json = '[{"type":"Microsoft.Automation/automationAccounts","location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'another subscription'; Json = '[{"id":"/subscriptions/sub-other/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-other","type":"Microsoft.Automation/automationAccounts","location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'ID without a group'; Json = '[{"id":"/subscriptions/sub-test/providers/Microsoft.Automation/automationAccounts/aa-other","type":"Microsoft.Automation/automationAccounts","location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'empty type array'; Json = '[{"id":"/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test","type":[],"location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'singleton type array'; Json = '[{"id":"/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test","type":["Microsoft.Automation/automationAccounts"],"location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+    @{ Label = 'unrelated type'; Json = '[{"id":"/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Storage/storageAccounts/st-other","type":"Microsoft.Storage/storageAccounts","location":"westus"}]'; ExitCode = 0; ErrorPattern = '*unexpected resource*' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.QuotaJson = $Json
+    $scenario.QuotaExit = $ExitCode
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw $ErrorPattern
+  }
+
+  It 'rejects a <Label> continuation before any further quota request' -ForEach @(
+    @{ Label = 'foreign host'; Replace = 'management.azure.com'; With = 'other.example.invalid' }
+    @{ Label = 'foreign subscription'; Replace = '/sub-test/'; With = '/sub-other/' }
+    @{ Label = 'group-scoped'; Replace = '/providers/'; With = '/resourceGroups/rg-default/providers/' }
+    @{ Label = 'downgraded scheme'; Replace = 'https:'; With = 'http:' }
+    @{ Label = 'nonstandard port'; Replace = ':443/'; With = ':444/' }
+    @{ Label = 'embedded credentials'; Replace = 'management.azure.com'; With = 'user@management.azure.com' }
+    @{ Label = 'extra query filter'; Replace = '$skip=100'; With = '$skip=100&location=eastus' }
+    @{ Label = 'changed API version'; Replace = '2024-10-23'; With = '2020-01-01' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.QuotaPage = ConvertTo-Json -InputObject @{ value = @(); nextLink = $script:quotaNextLink.Replace($Replace, $With) }
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*invalid continuation*'
+    @($global:maesterUpgradeCalls | Where-Object { $_ -like '*--only-show-errors' }).Count | Should -Be 1
+  }
+
+  It 'rejects a repeated continuation without requesting the same page twice' {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.QuotaPage = ConvertTo-Json -InputObject @{ value = @(); nextLink = $script:quotaNextLink }
+    $scenario.QuotaNextPage = $scenario.QuotaPage
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*repeated continuation*'
+    @($global:maesterUpgradeCalls | Where-Object { $_ -like '*--only-show-errors' }).Count | Should -Be 2
+  }
+
+  It 'does not report a partial count when a continuation read fails' {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.QuotaPage = '{"value":[{"id":"/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test","type":"Microsoft.Automation/automationAccounts","location":"westus"}],"nextLink":"' + $script:quotaNextLink + '"}'
+    $scenario.QuotaNextExit = 2
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*Could not read*'
   }
 }
 
