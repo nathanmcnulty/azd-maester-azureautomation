@@ -44,11 +44,16 @@ function Invoke-MaesterSelectedPreprovisionWizard {
   return $values
 }
 
-# Resolve a missing resource group through the existing wizard. A project that
-# already selected its target can check publication compatibility before wizard writes.
-$wizardResolvedTarget = [string]::IsNullOrWhiteSpace([string]$ambientValues['AZURE_RESOURCE_GROUP'])
-$selectedValues = if ($wizardResolvedTarget) { Invoke-MaesterSelectedPreprovisionWizard } else { $ambientValues }
+$selectedValues = $ambientValues
 $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
+if ([string]::IsNullOrWhiteSpace($rgName)) {
+  # Match the vendored wizard's Get-LocationOrDefault and resource-group
+  # naming rule before invoking its metadata writes. Pass this same location
+  # to the wizard, then verify the resulting group before allowing ARM writes.
+  if ([string]::IsNullOrWhiteSpace($location)) { $location = 'eastus2' }
+  $normalizedLocation = ($location -replace '\s+', '').ToLower()
+  $rgName = "rg-$($EnvironmentName.ToLower())-$normalizedLocation"
+}
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
   throw 'The selected azd environment has no matching subscription.'
 }
@@ -224,15 +229,13 @@ if ($account) {
   finally { Remove-Item -LiteralPath $publishedContentPath -Force -ErrorAction SilentlyContinue }
 }
 
-if (-not $wizardResolvedTarget) {
-  $wizardValues = Invoke-MaesterSelectedPreprovisionWizard
-  if ($wizardValues['AZURE_RESOURCE_GROUP'] -ine $rgName -or
-      ($selectedValues['AZURE_TENANT_ID'] -and $wizardValues['AZURE_TENANT_ID'] -ine $selectedValues['AZURE_TENANT_ID'])) {
-    throw 'The preprovision wizard changed the verified deployment target.'
-  }
-  $selectedValues = $wizardValues
-  if (-not $location) { $location = [string]$selectedValues['AZURE_LOCATION'] }
+$wizardValues = Invoke-MaesterSelectedPreprovisionWizard
+if ($wizardValues['AZURE_RESOURCE_GROUP'] -ine $rgName -or
+    ($selectedValues['AZURE_TENANT_ID'] -and $wizardValues['AZURE_TENANT_ID'] -ine $selectedValues['AZURE_TENANT_ID'])) {
+  throw 'The preprovision wizard changed the verified deployment target.'
 }
+$selectedValues = $wizardValues
+if (-not $location) { $location = [string]$selectedValues['AZURE_LOCATION'] }
 
 Assert-Maester300UpgradeCompatibility `
   -EnvironmentValues $selectedValues `

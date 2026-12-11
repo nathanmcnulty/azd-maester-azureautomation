@@ -716,11 +716,39 @@ else {
 # Publish runbook to Automation Account
 # ──────────────────────────────────────────────
 
+function Assert-MaesterPublicationTargetUnscheduled {
+  param([string]$Operation)
+
+  $uri = "https://management.azure.com$expectedAutomationAccountId/jobSchedules?api-version=2023-11-01"
+  try {
+    $inventory = Invoke-RestMethod -Method GET -Uri $uri -Headers $armHeaders
+    Assert-MaesterCompleteInventory -Response $inventory -Name 'jobSchedules'
+    foreach ($association in $inventory.value) {
+      Assert-MaesterJobScheduleIdentity -ExpectedAccountId $expectedAutomationAccountId `
+        -ExpectedJobScheduleId $association.properties.jobScheduleId -JobSchedule $association
+      $linkedRunbook = $association.properties.runbook.name
+      if ($linkedRunbook -isnot [string] -or [string]::IsNullOrWhiteSpace($linkedRunbook)) {
+        throw 'The association inventory contains an unreadable runbook link.'
+      }
+      if ($linkedRunbook -ieq $runbookName) {
+        throw "Runbook '$runbookName' has an existing jobSchedule association."
+      }
+    }
+  }
+  catch {
+    throw "Cannot verify that publication target '$runbookName' is unscheduled before ${Operation}: $($_.Exception.Message)"
+  }
+}
+
+# ARM inventory reads and runbook writes do not share a transaction. Operators
+# must exclude concurrent scheduling writers throughout publication.
 if ($publishLocalContent) {
   $draftUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/draft/content?api-version=$armApiVersion"
+  Assert-MaesterPublicationTargetUnscheduled -Operation 'draft upload'
   Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$draftUri" -Headers $armHeaders -Body $runbookContent -ContentType 'text/powershell' | Out-Null
   Write-Host "Uploaded draft content for runbook '$runbookName'."
   $publishUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/publish?api-version=$armApiVersion"
+  Assert-MaesterPublicationTargetUnscheduled -Operation 'publish'
   Invoke-RestMethod -Method POST -Uri "https://management.azure.com$publishUri" -Headers $armHeaders -Body '{}' -ContentType 'application/json' | Out-Null
   Write-Host "Published runbook '$runbookName' with local script content."
 }

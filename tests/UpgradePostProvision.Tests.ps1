@@ -1164,6 +1164,41 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
   }
 
+  It 'stops before <Boundary> for <Failure> in the current association inventory' -ForEach @(
+    @{ Boundary = 'draft upload'; Read = 2; DraftWrites = 0; Failure = 'attached'; Message = 'existing jobSchedule association' },
+    @{ Boundary = 'publish'; Read = 3; DraftWrites = 1; Failure = 'attached'; Message = 'existing jobSchedule association' },
+    @{ Boundary = 'draft upload'; Read = 2; DraftWrites = 0; Failure = 'paginated'; Message = 'inventory was incomplete' },
+    @{ Boundary = 'publish'; Read = 3; DraftWrites = 1; Failure = 'request failed'; Message = 'simulated association inventory read failure' }
+  ) {
+    Set-UpgradeGraphInventoryMock
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $fixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $fixture.Values.Remove($key) }
+    $fixture.JobList = [pscustomobject]@{ value = @() }
+    $fixture.Schedule.properties.isEnabled = $false
+    $fixture.PublicationReadFailure = @{ Read = $Read; Kind = $Failure }
+    $fixture.BeforeJobListRead = {
+      param($Response, $State)
+      if ($State.InventoryReads -ne $State.PublicationReadFailure.Read) { return }
+      switch ($State.PublicationReadFailure.Kind) {
+        'attached' { $Response.value = @($State.Job) }
+        'paginated' { $Response | Add-Member -NotePropertyName nextLink -NotePropertyValue 'https://management.azure.com/next' }
+        'request failed' { throw 'simulated association inventory read failure' }
+      }
+    }
+
+    { Invoke-UpgradeSetup } | Should -Throw "*unscheduled before $Boundary*$Message*"
+
+    $fixture.InventoryReads | Should -Be $Read
+    $fixture.Calls[-1] | Should -Match '^GET .*/jobSchedules\?'
+    ($fixture.Calls -join '|') | Should -Match 'azd env set'
+    @($fixture.Calls | Where-Object { $_ -match '^PUT .*/draft/content\?' }).Count | Should -Be $DraftWrites
+    ($fixture.Calls -join '|') | Should -Not -Match '\bPOST [^|]*/publish\?|\bPUT [^|]*/jobSchedules/'
+    $fixture.Values.Contains('AUTOMATION_OWNED_JOB_SCHEDULE_ID') | Should -BeFalse
+  }
+
   It 'retains the first deployment branch that publishes before creating its association' {
     Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
@@ -1177,6 +1212,9 @@ Describe 'Existing upgrade postdeployment preservation' {
     $associationIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PUT .*/jobSchedules/' })
     $publishIndex | Should -BeGreaterThan 0
     $publishIndex | Should -BeLessThan $associationIndex
+    $draftIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PUT .*/draft/content\?' })
+    $global:upgradeFixture.Calls[$draftIndex - 1] | Should -Match '^GET .*/jobSchedules\?'
+    $global:upgradeFixture.Calls[$publishIndex - 1] | Should -Match '^GET .*/jobSchedules\?'
     $global:upgradeFixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -Be $global:upgradeFixture.Job.properties.jobScheduleId
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES | Should -Be 'true'
     Invoke-UpgradeSetup

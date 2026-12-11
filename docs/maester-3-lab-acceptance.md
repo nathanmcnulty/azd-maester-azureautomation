@@ -50,6 +50,8 @@ Execute this plan only in an explicitly authorized, disposable environment under
 
 ## 4. Execute two validation jobs
 
+Replace `<candidate>` in both commands with the distinct runbook name when qualifying a parallel rollout. For a fresh deployment, specify `maester-runbook`.
+
 1. **Job 1 — Runtime & host readback (`RuntimeValidationOnly`)**:
    ```powershell
    ./scripts/Invoke-RunbookValidation.ps1 `
@@ -57,6 +59,7 @@ Execute this plan only in an explicitly authorized, disposable environment under
      -TenantId $env:AZURE_TENANT_ID `
      -ResourceGroupName $env:AZURE_RESOURCE_GROUP `
      -AutomationAccountName "aa-$($env:AZURE_ENV_NAME)" `
+     -RunbookName '<candidate>' `
      -RuntimeValidationOnly `
      -PassThru
    ```
@@ -69,6 +72,7 @@ Execute this plan only in an explicitly authorized, disposable environment under
      -TenantId $env:AZURE_TENANT_ID `
      -ResourceGroupName $env:AZURE_RESOURCE_GROUP `
      -AutomationAccountName "aa-$($env:AZURE_ENV_NAME)" `
+     -RunbookName '<candidate>' `
      -ExpectStorage `
      -VerifyStorageReadback `
      -StorageAccountName $env:STORAGE_ACCOUNT_NAME `

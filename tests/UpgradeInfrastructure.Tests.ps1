@@ -74,7 +74,7 @@ BeforeAll {
         packages = [pscustomobject]@{ value = @() }
       }
       PublishedContent = $null
-      FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}
+      FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}; ProcessLocation = 'westus'; WizardGroup = ''
     }
   }
 
@@ -85,13 +85,16 @@ BeforeAll {
     foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
     try {
       $env:AZURE_ENV_NAME = 'test'; $env:AZURE_SUBSCRIPTION_ID = 'sub-test'
-      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = 'westus'
+      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = $Scenario.ProcessLocation
       $global:maesterUpgradeScenario = $Scenario
       $global:maesterUpgradeCalls = [Collections.Generic.List[string]]::new()
       function Import-Module { param([string]$Name, [switch]$Force) }
       function Invoke-MaesterPreProvision {
         param($SolutionName, $SubscriptionId, $TenantId, $Location)
         $global:maesterUpgradeCalls.Add('preprovision wizard')
+        if ($global:maesterUpgradeScenario.WizardGroup) {
+          $global:maesterUpgradeScenario.Values.AZURE_RESOURCE_GROUP = $global:maesterUpgradeScenario.WizardGroup
+        }
       }
       function azd {
         $global:maesterUpgradeCalls.Add("azd $($args -join ' ')")
@@ -415,6 +418,39 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*scheduledRunbookPublicationBlocked*parallel unscheduled runbook*'
     ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'preprovision wizard|env set|--method (DELETE|PUT|POST|PATCH)'
     ($global:maesterUpgradeCalls -join '|') | Should -Match '/runbooks/maester-runbook/content\?'
+  }
+
+  It 'checks the wizard default group <DefaultGroup> before any writes when AZURE_RESOURCE_GROUP is missing' -ForEach @(
+    @{ ProcessLocation = 'West US 2'; DefaultGroup = 'rg-test-westus2' },
+    @{ ProcessLocation = $null; DefaultGroup = 'rg-test-eastus2' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.Values.Remove('AZURE_RESOURCE_GROUP')
+    $scenario = ($scenario | ConvertTo-Json -Depth 30).Replace('/resourceGroups/rg-test/', "/resourceGroups/$DefaultGroup/") |
+      ConvertFrom-Json -AsHashtable
+    $scenario.ProcessLocation = $ProcessLocation
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.PublishedContent = '# previously published source'
+
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*scheduledRunbookPublicationBlocked*'
+    $calls = $global:maesterUpgradeCalls -join '|'
+    $calls | Should -Match "az group exists --name $DefaultGroup "
+    $calls | Should -Match "/resourceGroups/$DefaultGroup/.*/runbooks/maester-runbook/content\?"
+    $calls | Should -Not -Match 'preprovision wizard|env set|--method (DELETE|PUT|POST|PATCH)'
+  }
+
+  It 'continues fresh provisioning when the group resolved before the wizard does not exist' {
+    $scenario = New-UpgradePreProvisionScenario
+    foreach ($key in @('AZURE_RESOURCE_GROUP', 'AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) {
+      $scenario.Values.Remove($key)
+    }
+    $scenario.GroupExists = 'false'
+    $scenario.WizardGroup = 'rg-test-westus'
+
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Not -Throw
+    $calls = $global:maesterUpgradeCalls -join '|'
+    $calls | Should -Match 'az group exists --name rg-test-westus [^|]*\|preprovision wizard'
+    $calls | Should -Match 'AUTOMATION_EXISTING_RESOURCES false'
   }
 
   It 'refuses to overwrite a retained 2.2.0/Pester runtime or a runtime consumed by another runbook' -ForEach @(

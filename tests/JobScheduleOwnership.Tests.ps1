@@ -28,7 +28,12 @@
       $global:maesterOfflineCalls = [Collections.Generic.List[string]]::new()
       $global:maesterOfflineWrites = @{}
       function Import-Module { param([string]$Name, [switch]$Force) }
-      function Invoke-MaesterPreProvision { param($SolutionName, $SubscriptionId, $TenantId, $Location) }
+      function Invoke-MaesterPreProvision {
+        param($SolutionName, $SubscriptionId, $TenantId, $Location)
+        if (-not $global:maesterOfflineScenario.Values['AZURE_RESOURCE_GROUP']) {
+          $global:maesterOfflineScenario.Values['AZURE_RESOURCE_GROUP'] = 'rg-test-westus'
+        }
+      }
       function azd {
         $global:maesterOfflineCalls.Add("azd $($args -join ' ')")
         $global:LASTEXITCODE = 0
@@ -145,11 +150,12 @@ Describe 'Preprovision hook preserves Azure state' {
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 
-  It 'allows a first provision before azd has recorded a resource group' {
-    $scenario = New-OfflineScenario
+  It 'allows a first provision after verifying the wizard default group is absent' {
+    $scenario = New-OfflineScenario -GroupExists 'false'
     $scenario.Values.Remove('AZURE_RESOURCE_GROUP')
     Invoke-OfflinePreProvision -Scenario $scenario
-    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'group exists|rest|DELETE'
+    ($global:maesterOfflineCalls -join '|') | Should -Match 'group exists --name rg-test-westus'
+    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'rest|DELETE'
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 
