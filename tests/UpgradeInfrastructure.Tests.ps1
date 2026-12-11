@@ -89,7 +89,10 @@ BeforeAll {
       $global:maesterUpgradeScenario = $Scenario
       $global:maesterUpgradeCalls = [Collections.Generic.List[string]]::new()
       function Import-Module { param([string]$Name, [switch]$Force) }
-      function Invoke-MaesterPreProvision { param($SolutionName, $SubscriptionId, $TenantId, $Location) }
+      function Invoke-MaesterPreProvision {
+        param($SolutionName, $SubscriptionId, $TenantId, $Location)
+        $global:maesterUpgradeCalls.Add('preprovision wizard')
+      }
       function azd {
         $global:maesterUpgradeCalls.Add("azd $($args -join ' ')")
         $global:LASTEXITCODE = 0
@@ -404,24 +407,21 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
   }
 
-  It 'leaves existing 2.2.0 published source intact until AUTOMATION_MIGRATE_MAESTER_300=true is explicitly selected' {
+  It 'blocks an in-place scheduled upgrade before wizard or ARM writes even with explicit migration opt-in' {
     $scenario = New-UpgradePreProvisionScenario
     $scenario.PublishedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Invoke-MaesterAutomationRunbook-2.2.0.ps1') -Raw
-    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*explicitMigrationRequired*'
-    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
-
-    # Explicit migration to distinct PowerShell-76-Maester-300 runtime succeeds and leaves PowerShell-76-Maester untouched
     $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
     $scenario.Responses.runtimeEnvironments.value = @([pscustomobject]@{ name = 'PowerShell-76-Maester' })
-    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Not -Throw
-    ($global:maesterUpgradeCalls -join '|') | Should -Match 'AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-300'
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*scheduledRunbookPublicationBlocked*parallel unscheduled runbook*'
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'preprovision wizard|env set|--method (DELETE|PUT|POST|PATCH)'
+    ($global:maesterUpgradeCalls -join '|') | Should -Match '/runbooks/maester-runbook/content\?'
   }
 
   It 'refuses to overwrite a retained 2.2.0/Pester runtime or a runtime consumed by another runbook' -ForEach @(
     @{ Case = 'pester'; Pattern = '*retainedRuntimeProtected*' }
     @{ Case = 'maester-220'; Pattern = '*retainedRuntimeProtected*' }
     @{ Case = 'other-consumer'; Pattern = '*runtimeConsumerConflict*' }
-    @{ Case = 'unmigrated-bound'; Pattern = '*retainedRuntimeInUse*' }
+    @{ Case = 'unmigrated-bound'; Pattern = '*scheduledRunbookPublicationBlocked*' }
   ) {
     $scenario = New-UpgradePreProvisionScenario
     $scenario.Values.AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester'

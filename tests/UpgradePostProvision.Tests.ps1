@@ -133,7 +133,7 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
       LocalContent = $localContent; PublishedContent = $localContent; Draft = ''; Calls = [Collections.Generic.List[string]]::new()
       RuntimePatchBodies = [Collections.Generic.List[string]]::new(); RuntimePatchAttempts = 0; FailRuntimePatch = ''; AfterRuntimePatch = $null; RuntimeReads = 0; RunbookReads = 0; FinalRunbookReads = 0; BeforeRunbookRead = $null; BeforeFinalRunbookRead = $null; BeforeContentRead = $null; ContentReads = 0
       RunbookInventoryResponses = [Collections.Generic.List[object]]::new()
-      SetupCalls = 0; ValidationCalls = 0; GraphGrantCalls = 0; FailPublication = $false; DisappearOnFinalRead = $false; InventoryReads = 0; ReadbackJob = $readbackJob; BeforeJobListRead = $null; BeforeExactJobRead = $null; ExactJobReads = 0
+      SetupCalls = 0; ValidationCalls = 0; GraphGrantCalls = 0; DisappearOnFinalRead = $false; InventoryReads = 0; ReadbackJob = $readbackJob; BeforeJobListRead = $null; BeforeExactJobRead = $null; ExactJobReads = 0
     }
   }
   # All external commands are mocked, including module import. These tests never
@@ -314,8 +314,6 @@ Describe 'Existing upgrade postdeployment preservation' {
       $fixture.Calls.Add("$Method $Uri")
       $path = $Uri -replace '\?.*$', ''
       $writeStage = switch -Regex ("$Method $path") {
-        '^PUT .*/runbooks/maester-runbook/draft/content$' { 'draft' }
-        '^POST .*/runbooks/maester-runbook/publish$' { 'publish' }
         '^PATCH .*/runbooks/maester-runbook$' { 'bind' }
       }
       if ($writeStage -and $fixture['RotateAssociationAt'] -eq $writeStage) {
@@ -336,7 +334,6 @@ Describe 'Existing upgrade postdeployment preservation' {
           if ($fixture.FailRuntimePatch -eq 'after apply') { throw 'simulated runtime PATCH response failure after apply' }
           return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
         }
-        if ($fixture.FailPublication) { throw 'simulated local publication failure' }
         if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
         if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
         if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
@@ -988,101 +985,72 @@ Describe 'Existing upgrade postdeployment preservation' {
     Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
   }
 
-  It 'publishes changed local content before runtime PATCH once while the existing association remains GET-only on repeated runs' {
-    Set-UpgradeRawJobSchedule
-    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
-    $global:upgradeFixture.PublishedContent = '# older published content'
-    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# older published content')))
-    Invoke-UpgradeSetup
-    Invoke-UpgradeSetup
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' }).Count | Should -Be 1
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'POST */publish?*' }).Count | Should -Be 1
-    $global:upgradeFixture.RuntimePatchAttempts | Should -Be 1
-    $publishIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^POST .*/publish\?' })
-    $patchIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PATCH .*/runbooks/maester-runbook\?' })
-    $publishIndex | Should -BeLessThan $patchIndex
-    $global:upgradeFixture.Runbook.properties.runtimeEnvironment | Should -BeExactly 'PowerShell-76-Maester'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
-    $global:upgradeFixture.Job.properties.parameters.ExistingParameter | Should -Be 'retained'
-    $global:upgradeFixture.Job.properties.runOn | Should -Be 'existing-hybrid-worker'
-  }
-
-  It 'stops at the <Stage> boundary if Azure replaces an otherwise equivalent association' -ForEach @(
-    @{ Stage = 'draft'; ErrorText = '*after draft upload, before publish*'; PublishCalls = 0; PatchCalls = 0 },
-    @{ Stage = 'publish'; ErrorText = '*before the runtime PATCH*'; PublishCalls = 1; PatchCalls = 0 },
-    @{ Stage = 'bind'; ErrorText = '*after the runtime binding step*'; PublishCalls = 1; PatchCalls = 1 }
+  It 'blocks changed source through the normal apply hook before writes with a <ScheduleState> schedule' -ForEach @(
+    @{ ScheduleState = 'paused'; Enabled = $false; Migration = 'true' },
+    @{ ScheduleState = 'enabled'; Enabled = $true; Migration = 'false' }
   ) {
     Set-UpgradeRawJobSchedule
     Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
     $fixture = $global:upgradeFixture
-    $fixture.RotateAssociationAt = $Stage
+    $fixture.Schedule.properties.isEnabled = $Enabled
     $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
-    $fixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
+    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = $Migration
     $fixture.PublishedContent = '# older published content'
     $fixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fixture.PublishedContent)))
+    $before = $fixture.Values | ConvertTo-Json -Depth 30 -Compress
+
+    { Invoke-UpgradeWrapper } | Should -Throw '*scheduledRunbookPublicationBlocked*parallel unscheduled runbook*'
+
+    Assert-UpgradeNoWrites
+    ($fixture.Calls -join '|') | Should -Match 'GET [^|]*/runbooks/maester-runbook/content\?'
+    ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $before
+    $fixture.PublishedContent | Should -BeExactly '# older published content'
+  }
+
+  It 'also blocks changed source for an existing runbook linked only to a non-template schedule' {
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $fixture.Values.Remove($key) }
+    $otherId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    $other = $fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    $other.id = "$($fixture.Account.id)/jobSchedules/$otherId"
+    $other.properties.jobScheduleId = $otherId
+    $other.properties.schedule.name = 'custom-schedule'
+    $fixture.JobList = [pscustomobject]@{ value = @($other) }
+    $fixture.PublishedContent = '# different published content'
+
+    { Invoke-UpgradeSetup } | Should -Throw '*scheduledRunbookPublicationBlocked*'
+    Assert-UpgradeNoWrites
+  }
+
+  It 'continues normal exact-source setup and binds the runtime without publishing or rewriting the old association' {
+    Set-UpgradeRawJobSchedule
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.WEB_APP_ENABLED = 'false'
+    Set-UpgradeGraphInventoryMock
+    $fixture.PublishedContent = [char]0xFEFF + $fixture.PublishedContent.Replace("`n", "`r`n")
+    Invoke-UpgradeSetup
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/|/draft/|/publish\?'
+    $fixture.Job.properties.parameters.ExistingParameter | Should -Be 'retained'
+    $fixture.Job.properties.runOn | Should -Be 'existing-hybrid-worker'
+  }
+
+  It 'continues to reject association replacement during a permitted exact-source runtime bind' {
+    Set-UpgradeRawJobSchedule
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture = $global:upgradeFixture
+    $fixture.RotateAssociationAt = 'bind'
     $receipt = $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID
 
-    { Invoke-UpgradeSetup } | Should -Throw $ErrorText
+    { Invoke-UpgradeSetup } | Should -Throw '*after the runtime binding step*'
 
-    @($fixture.Calls | Where-Object { $_ -like 'POST */publish?*' }).Count | Should -Be $PublishCalls
-    $fixture.RuntimePatchAttempts | Should -Be $PatchCalls
-    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules|jobs)/'
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules|jobs)/|/draft/|/publish\?'
     $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -Be $receipt
-  }
-
-  It 'checks complete live schedule runbook and association inventories before the first publication write' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
-    $global:upgradeFixture.PublishedContent = '# old'
-    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# old')))
-    Invoke-UpgradeSetup
-    $firstWrite = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^(PUT|POST) |^azd env set' })
-    $firstWrite | Should -BeGreaterThan 0
-    foreach ($segment in @('jobSchedules', 'schedules', 'runbooks')) {
-      @($global:upgradeFixture.Calls.GetRange(0, $firstWrite) | Where-Object { [regex]::IsMatch($_, "^GET .*/$segment\?api-version=", [Text.RegularExpressions.RegexOptions]::IgnoreCase) }).Count | Should -Be 1
-    }
-  }
-
-  It 'leaves the live association and receipts unchanged when authorized local publication fails' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
-    $global:upgradeFixture.PublishedContent = '# old'
-    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# old')))
-    $global:upgradeFixture.FailPublication = $true
-    { Invoke-UpgradeSetup } | Should -Throw '*simulated local publication failure*'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match 'azd env set -e test AUTOMATION_OWNED_'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
-  }
-
-  It 'blocks replacing changed published runbook in normal mode without AUTOMATION_MIGRATE_MAESTER_300=true' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
-    $global:upgradeFixture.PublishedContent = '# older published content'
-    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# older published content')))
-    { Invoke-UpgradeSetup } | Should -Throw '*compatibility.v3.explicitMigrationRequired*'
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' -or $_ -like 'POST */publish?*' }).Count | Should -Be 0
-  }
-
-  It 'blocks replacing published runbook when source changed between preflight and apply' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Set-UpgradeGraphInventoryMock
-    $global:upgradeFixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('# preflight version')))
-    $global:upgradeFixture.PublishedContent = '# changed after preflight'
-    { Invoke-UpgradeSetup } | Should -Throw '*compatibility.v3.publishedSourceChanged*'
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' -or $_ -like 'POST */publish?*' }).Count | Should -Be 0
   }
 
   It 'fails before mutation for malformed explicit mode values' -ForEach @('yes', '1', ' true ') {
@@ -1332,6 +1300,23 @@ Describe 'Existing upgrade postdeployment preservation' {
     $global:upgradeFixture.SetupCalls | Should -Be 0
     $global:upgradeFixture.ValidationCalls | Should -Be 0
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+  }
+
+  It 'returns the same read-only consent plan and reports the apply blocker for changed scheduled source' {
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    Set-UpgradeGraphInventoryMock
+    $matchingPlan = Invoke-UpgradeWrapper -PlanOnly
+    $fixture.PublishedContent = '# older published content'
+    Mock Write-Warning {}
+    $blockedPlan = Invoke-UpgradeWrapper -PlanOnly
+    $blockedPlan.planHash | Should -BeExactly $matchingPlan.planHash
+    Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Apply is blocked*scheduledRunbookPublicationBlocked*' }
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    $fixture.GraphGrantCalls | Should -Be 0
+    $fixture.RuntimePatchAttempts | Should -Be 0
+    $fixture.ValidationCalls | Should -Be 0
   }
 
   It 'enforces strict zero-write PlanOnly through Run-AzdPostProvision in preservation mode even with a different target runtime' {

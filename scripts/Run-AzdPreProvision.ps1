@@ -27,23 +27,27 @@ Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvi
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-Helpers.psm1') -Force
 
 $location = $env:AZURE_LOCATION
-Invoke-MaesterPreProvision `
-  -SolutionName 'automation-account' `
-  -SubscriptionId $SubscriptionId `
-  -TenantId $TenantId `
-  -Location $location
+if (-not $SubscriptionId) { $SubscriptionId = [string]$ambientValues['AZURE_SUBSCRIPTION_ID'] }
 
-Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-$selectedValues = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-if ($LASTEXITCODE -ne 0 -or -not $selectedValues -or $selectedValues['AZURE_ENV_NAME'] -ine $EnvironmentName) {
-  throw 'Could not verify the selected azd environment after the preprovision wizard.'
+function Invoke-MaesterSelectedPreprovisionWizard {
+  Invoke-MaesterPreProvision -SolutionName 'automation-account' -SubscriptionId $SubscriptionId `
+    -TenantId $TenantId -Location $location | Out-Host
+  Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
+  $values = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
+  if ($LASTEXITCODE -ne 0 -or -not $values -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName -or
+      $values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
+      ($env:AZURE_SUBSCRIPTION_ID -and $values['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
+      ($env:AZURE_TENANT_ID -and $values['AZURE_TENANT_ID'] -ine $env:AZURE_TENANT_ID) -or
+      ($TenantId -and $values['AZURE_TENANT_ID'] -ine $TenantId)) {
+    throw 'The preprovision wizard selected a different Azure target or the selected azd environment could not be verified.'
+  }
+  return $values
 }
-if (($env:AZURE_SUBSCRIPTION_ID -and $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
-    ($env:AZURE_TENANT_ID -and $selectedValues['AZURE_TENANT_ID'] -ine $env:AZURE_TENANT_ID) -or
-    ($TenantId -and $selectedValues['AZURE_TENANT_ID'] -ine $TenantId)) {
-  throw 'The preprovision wizard selected a different Azure target.'
-}
-if (-not $SubscriptionId) { $SubscriptionId = [string]$selectedValues['AZURE_SUBSCRIPTION_ID'] }
+
+# Resolve a missing resource group through the existing wizard. A project that
+# already selected its target can check publication compatibility before wizard writes.
+$wizardResolvedTarget = [string]::IsNullOrWhiteSpace([string]$ambientValues['AZURE_RESOURCE_GROUP'])
+$selectedValues = if ($wizardResolvedTarget) { Invoke-MaesterSelectedPreprovisionWizard } else { $ambientValues }
 $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
   throw 'The selected azd environment has no matching subscription.'
@@ -208,8 +212,26 @@ if ($account) {
     $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPublished)))
     $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedLocal)))
     Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
+    if ($normalizedPublished -cne $normalizedLocal) {
+      $publicationBlocker = Get-MaesterScheduledPublicationBlocker
+      if ($preserveUpgradeAccess) {
+        throw "Runtime-only upgrade requires matching published/local runbook content. $publicationBlocker"
+      }
+      # An existing account reaches this point only with a verified jobSchedule.
+      throw $publicationBlocker
+    }
   }
   finally { Remove-Item -LiteralPath $publishedContentPath -Force -ErrorAction SilentlyContinue }
+}
+
+if (-not $wizardResolvedTarget) {
+  $wizardValues = Invoke-MaesterSelectedPreprovisionWizard
+  if ($wizardValues['AZURE_RESOURCE_GROUP'] -ine $rgName -or
+      ($selectedValues['AZURE_TENANT_ID'] -and $wizardValues['AZURE_TENANT_ID'] -ine $selectedValues['AZURE_TENANT_ID'])) {
+    throw 'The preprovision wizard changed the verified deployment target.'
+  }
+  $selectedValues = $wizardValues
+  if (-not $location) { $location = [string]$selectedValues['AZURE_LOCATION'] }
 }
 
 Assert-Maester300UpgradeCompatibility `

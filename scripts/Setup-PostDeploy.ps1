@@ -212,6 +212,7 @@ $ownershipParameters = @{
   AdoptJobScheduleId = [string]$deploymentValues['AUTOMATION_ADOPT_JOB_SCHEDULE_ID']
 }
 
+$runbookName = 'maester-runbook'
 function Get-MaesterPostDeployAutomationState {
   # Never interpret an unreadable, malformed, or truncated inventory as absence.
   $account = Resolve-MaesterMainDeploymentTarget -EnvironmentValues $deploymentValues `
@@ -241,7 +242,11 @@ function Get-MaesterPostDeployAutomationState {
   $resources = Assert-MaesterExistingAutomationResources -ExpectedAccountId $expectedAutomationAccountId `
     -Account $account -JobSchedules $inventories['jobSchedules'] -Schedules $inventories['schedules'] `
     -Runbooks $inventories['runbooks'] -Ownership $ownership -RequireExisting:$preserveExistingAccess
-  return [pscustomobject]@{ Account = $account; Resources = $resources }
+  return [pscustomobject]@{
+    Account = $account
+    Resources = $resources
+    RunbookIsScheduled = @($inventories['jobSchedules'] | Where-Object { $_.properties.runbook.name -ieq $runbookName }).Count -gt 0
+  }
 }
 
 # Complete all exact-target, ownership, and live-child checks before any write.
@@ -257,6 +262,34 @@ if ($null -ne $existingResourcesValue -and
     (($existingResourcesValue -eq 'true') -ne $existingAutomationResources)) {
   throw 'The live Automation resources differ from the verified preprovision state.'
 }
+$runbookContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
+$armApiVersion = '2024-10-23'
+$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+$contentUri = "$expectedAutomationAccountId/runbooks/$runbookName/content?api-version=$armApiVersion"
+
+# Verify source before consent, storage role assignments, or setup receipts.
+# A disabled schedule still has an association and publication can rotate its ID.
+$publishLocalContent = -not $initialAutomationState.RunbookIsScheduled
+if (-not $publishLocalContent) {
+  $originalContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
+  $normalizedOriginalContent = $originalContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
+  $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
+  Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
+  if ($normalizedOriginalContent -cne $expectedRunbookContent) {
+    $publicationBlocker = Get-MaesterScheduledPublicationBlocker
+    if ($PlanOnly) {
+      Write-Warning "Apply is blocked. $publicationBlocker"
+    }
+    elseif ($preserveExistingAccess) {
+      throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. $publicationBlocker"
+    }
+    else {
+      throw $publicationBlocker
+    }
+  }
+}
+
 if ($PlanOnly) {
   $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
     param($method, $uri, $tenant)
@@ -683,60 +716,10 @@ else {
 # Publish runbook to Automation Account
 # ──────────────────────────────────────────────
 
-$runbookContentPath = Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAutomationRunbook.ps1'
-if (-not (Test-Path -Path $runbookContentPath)) {
-  throw "Runbook content file was not found: $runbookContentPath"
-}
-
-$runbookName = 'maester-runbook'
-$runbookContent = Get-Content -Path $runbookContentPath -Raw
-$armApiVersion = '2024-10-23'
-
-$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-$contentUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/content?api-version=$armApiVersion"
-$publishLocalContent = $true
-if ($existingAutomationResources) {
-  $originalContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
-  $normalizedOriginalContent = $originalContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-  $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
-  $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
-  Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
-  $publishLocalContent = $normalizedOriginalContent -cne $expectedRunbookContent
-  if ($preserveExistingAccess -and $publishLocalContent) {
-    throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. Reconcile the runbook before upgrading."
-  }
-  if ($publishLocalContent) {
-    $allowMigration = Get-MaesterUpgradeBoolean -Name 'AUTOMATION_MIGRATE_MAESTER_300' -Value ([string]$deploymentValues['AUTOMATION_MIGRATE_MAESTER_300'])
-    if (-not $allowMigration) {
-      throw 'compatibility.v3.explicitMigrationRequired: Published maester-runbook differs from local Maester 3.0.0 source. Set AUTOMATION_MIGRATE_MAESTER_300=true in the selected azd environment before replacing an existing runbook.'
-    }
-    $preflightHash = ([string]$deploymentValues['AUTOMATION_PREFLIGHT_RUNBOOK_SHA256']).Trim().ToUpperInvariant()
-    if ($preflightHash -notmatch '^[0-9A-F]{64}$' -or $originalHash -cne $preflightHash) {
-      throw "compatibility.v3.publishedSourceChanged: Published maester-runbook SHA-256 ($originalHash) does not match the preflight-verified source digest ('$preflightHash'). Re-run preprovision and review the live runbook before applying."
-    }
-  }
-}
 if ($publishLocalContent) {
   $draftUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/draft/content?api-version=$armApiVersion"
   Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$draftUri" -Headers $armHeaders -Body $runbookContent -ContentType 'text/powershell' | Out-Null
   Write-Host "Uploaded draft content for runbook '$runbookName'."
-  if ($existingAutomationResources) {
-    # A draft can put the runbook in Edit. Verify association ownership without
-    # requiring Published here, before a separate publish action is attempted.
-    try {
-      $draftInventory = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$expectedAutomationAccountId/jobSchedules?api-version=2023-11-01" -Headers $armHeaders
-      Assert-MaesterCompleteInventory -Response $draftInventory -Name 'jobSchedules'
-      Assert-MaesterJobScheduleWriteTarget -ExpectedAccountId $expectedAutomationAccountId -ExpectedPrincipalId $principalId `
-        -JobScheduleId $jobScheduleId -Account $initialAutomationState.Account -JobSchedules @($draftInventory.value) @ownershipParameters
-      $draftAssociation = @($draftInventory.value | Where-Object { $_.properties.jobScheduleId -ieq $jobScheduleId })
-      if ($draftAssociation.Count -ne 1 -or
-          (ConvertTo-MaesterJobSchedulePropertiesJson $draftAssociation[0].properties) -cne $originalAssociationProperties) {
-        throw 'The original association or its properties changed.'
-      }
-    }
-    catch { throw "Automation association preservation after draft upload, before publish: $($_.Exception.Message)" }
-  }
-
   $publishUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/publish?api-version=$armApiVersion"
   Invoke-RestMethod -Method POST -Uri "https://management.azure.com$publishUri" -Headers $armHeaders -Body '{}' -ContentType 'application/json' | Out-Null
   Write-Host "Published runbook '$runbookName' with local script content."
@@ -974,10 +957,8 @@ if ($webApp -and -not $preserveExistingAccess) {
 
 # The infrastructure creates the weekly schedule without an association. Attach it
 # only after the locally maintained runbook has replaced the pinned seed content.
-$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
 $publishedLocalRunbook = $false
 $runbookResourceUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName`?api-version=$armApiVersion"
-$contentUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/content?api-version=$armApiVersion"
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
   $runbookResource = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$runbookResourceUri" -Headers $armHeaders
   if ($runbookResource.properties.state -eq 'Published') {

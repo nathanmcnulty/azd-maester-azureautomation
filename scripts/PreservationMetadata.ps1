@@ -145,6 +145,10 @@ function ConvertFrom-MaesterAutomationScalarValue {
   return $trimmed
 }
 
+function Get-MaesterScheduledPublicationBlocker {
+  return 'compatibility.v3.scheduledRunbookPublicationBlocked: Published maester-runbook differs from local source. Publishing in place can replace its jobSchedule GUID, even when the schedule is paused. Validate a parallel unscheduled runbook and separately authorize the schedule cutover.'
+}
+
 function Assert-Maester300UpgradeCompatibility {
   [CmdletBinding()]
   param(

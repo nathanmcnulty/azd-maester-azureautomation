@@ -13,7 +13,7 @@ Execute this plan only in an explicitly authorized, disposable environment under
    azd env set INCLUDE_MAIL_SEND false
    azd env set PERMISSION_PROFILE Minimal
    ```
-   (For upgrading an existing 2.2.0 deployment without `MailRecipient`, also explicitly set `azd env set AUTOMATION_MIGRATE_MAESTER_300 true` after inspecting live schedule parameters, Automation variables, published source, and retained `PowerShell-76-Maester` runtime.)
+   For a scheduled 2.2.0 deployment, use the [parallel runbook rollout](upgrade-preservation.md#parallel-runbook-rollout-when-the-original-guid-is-an-external-contract) to qualify changed source. Verify schedule parameters, Automation variables, the original published source, and the retained `PowerShell-76-Maester` runtime before cutover.
 3. Run `azd provision --preview` (or compile `infra/main.bicep`) and verify:
    - Runtime environment `PowerShell-76-Maester-300` targets PowerShell `7.6`.
    - Exactly 6 core packages are declared (`Az.Accounts 5.5.3`, `Maester 3.0.0` with SHA-256 `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10`, `NuGet 1.3.3`, `PackageManagement 1.4.8.1`, `PowerShellGet 2.2.5`, `Microsoft.Graph.Authentication 2.41.0`), plus optional Exchange/Teams only if enabled.
@@ -93,12 +93,12 @@ Execute this plan only in an explicitly authorized, disposable environment under
 4. Confirm no JSON or JUnit files were uploaded to storage containers.
 5. If optional Web App was enabled, verify `index.html` bytes match `ReportSha256` and Easy Auth restricts access to the configured security group.
 
-## 6. Paired rollback rehearsal to effective 2.2.0
+## 6. Parallel cutover rollback rehearsal to effective 2.2.0
 
 > **Prerequisite — retained exact 2.2.0 baseline:** Paired rollback rehearsal requires starting from a **verified working Maester 2.2.0 deployment** and retaining its actual published 2.2.0 runbook source + `PowerShell-76-Maester` runtime environment pair. A fresh Maester 3.0.0 deployment supplies no 2.2.0 baseline and cannot substitute for an upgrade+rollback rehearsal.
 
 1. Confirm the retained 2.2.0 runtime environment `PowerShell-76-Maester` (containing `Maester 2.2.0` SHA-256 `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c` and `Pester 6.2.0`) remained untouched alongside `PowerShell-76-Maester-300`.
-2. Restore the **actual 2.2.0 published runbook bytes** (captured pre-upgrade / from `origin/main` via draft upload + publish) and rebind `maester-runbook` via runtime-only PATCH (`api-version=2024-10-23`, body `{"properties":{"runtimeEnvironment":"PowerShell-76-Maester"}}`) as a **pair**.
+2. Follow the [parallel rollback procedure](upgrade-preservation.md#parallel-runbook-rollout-when-the-original-guid-is-an-external-contract). Disable the candidate schedule and drain active candidate jobs. Verify the original 2.2.0 source/runtime pair and exact association before re-enabling the legacy schedule.
 3. Read back `maester-runbook` (`state == 'Published'`, `runtimeEnvironment == 'PowerShell-76-Maester'`, content SHA-256 equals 2.2.0 runbook), verify schedule and `jobSchedule` association properties are unchanged, and verify existing Graph app role assignments were **not** revoked.
 4. Run one post-rollback validation job on 2.2.0 to confirm operational rollback.
 
