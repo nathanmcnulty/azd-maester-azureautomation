@@ -152,6 +152,24 @@ function Get-MaesterFederatedCredentialInventory {
   return @($credentials.ToArray() | Sort-Object { $_.id })
 }
 
+function ConvertTo-MaesterCredentialTimestamp {
+  param($Value, [string]$Property)
+
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $timestamp = [DateTimeOffset]::MinValue
+  if ($Value -is [DateTimeOffset]) {
+    $timestamp = $Value
+  } elseif ($Value -is [datetime] -and $Value.Kind -eq [DateTimeKind]::Utc) {
+    $timestamp = [DateTimeOffset]::new($Value)
+  } elseif ($Value -isnot [string] -or
+      $Value -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z' -or
+      -not [DateTimeOffset]::TryParse($Value, $culture, [Globalization.DateTimeStyles]::None, [ref]$timestamp)) {
+    # Local and Unspecified DateTime values cannot supply a host-independent offset.
+    throw "Runtime credential inventory contains a missing or invalid $Property timestamp. Use UTC DateTime, DateTimeOffset, or an ISO 8601 timestamp with an explicit offset."
+  }
+  return $timestamp.ToUniversalTime().ToString('o', $culture)
+}
+
 function Get-MaesterExistingCredentialMetadata {
   param($Object, [string]$OwnerType)
   foreach ($type in @('keyCredentials', 'passwordCredentials')) {
@@ -167,19 +185,11 @@ function Get-MaesterExistingCredentialMetadata {
           -not $ids.Add($keyId.ToString())) {
         throw "Runtime $OwnerType $type inventory contains a missing, invalid or duplicate keyId."
       }
-      foreach ($dateName in @('startDateTime', 'endDateTime')) {
-        $parsedDate = [DateTimeOffset]::MinValue
-        if (-not $credential.PSObject.Properties[$dateName] -or
-            ($credential.$dateName -isnot [string] -and $credential.$dateName -isnot [datetime] -and $credential.$dateName -isnot [DateTimeOffset]) -or
-            -not [DateTimeOffset]::TryParse([string]$credential.$dateName, [ref]$parsedDate)) {
-          throw "Runtime $OwnerType $type inventory contains a missing or invalid $dateName."
-        }
-      }
       # Deliberately exclude secretText, certificate material, hints and display names.
       [ordered]@{
         ownerType = $OwnerType; type = $type; keyId = $keyId.ToString()
-        startDateTime = ([DateTimeOffset]::Parse([string]$credential.startDateTime)).ToUniversalTime().ToString('o')
-        endDateTime = ([DateTimeOffset]::Parse([string]$credential.endDateTime)).ToUniversalTime().ToString('o')
+        startDateTime = ConvertTo-MaesterCredentialTimestamp $credential.startDateTime 'startDateTime'
+        endDateTime = ConvertTo-MaesterCredentialTimestamp $credential.endDateTime 'endDateTime'
       }
     }
   }
@@ -229,10 +239,11 @@ Import-Module (Join-Path $PSScriptRoot 'Maester-SetupHelpers.psm1')
 if (-not (Test-MaesterGraphSession -TenantId $TenantId)) {
   Assert-GraphAccess -TenantId $TenantId -Scopes (Get-MaesterSetupScopes)
 }
-Import-Module (Join-Path $PSScriptRoot 'Maester-ConsentPlan.psm1') -Force
+# Reuse the caller's consent module so nested planning preserves its approval commands.
+Import-Module (Join-Path $PSScriptRoot 'Maester-ConsentPlan.psm1')
 $principalSelect = 'id,appId,servicePrincipalType'
 if ($TargetType -ceq 'FederatedApplication') { $principalSelect += ',appOwnerOrganizationId,keyCredentials,passwordCredentials' }
-$principal = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/${PrincipalObjectId}?`$select=$principalSelect" -TenantId $TenantId
+$principal = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/${PrincipalObjectId}?`$select=$principalSelect" -TenantId $TenantId -PreserveDateStrings:($TargetType -ceq 'FederatedApplication')
 Assert-MaesterGraphStringProperties -Object $principal -Properties @('id', 'appId', 'servicePrincipalType')
 $targetProvenance = [ordered]@{ targetType = $TargetType; applicationId = $principal.appId }
 if ($TargetType -ceq 'ManagedIdentity') {
@@ -247,7 +258,7 @@ if ($TargetType -ceq 'ManagedIdentity') {
       [string]$principal.appId -ine $ExpectedApplicationId -or [string]$principal.appOwnerOrganizationId -ine $TenantId) {
     throw 'The federated runtime service principal must match the explicit application and belong to the selected tenant.'
   }
-  $application = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications/${ExpectedApplicationObjectId}?`$select=id,appId,signInAudience,keyCredentials,passwordCredentials" -TenantId $TenantId
+  $application = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications/${ExpectedApplicationObjectId}?`$select=id,appId,signInAudience,keyCredentials,passwordCredentials" -TenantId $TenantId -PreserveDateStrings
   Assert-MaesterGraphStringProperties -Object $application -Properties @('id', 'appId', 'signInAudience')
   if ([string]$application.id -ine $ExpectedApplicationObjectId -or [string]$application.appId -ine $ExpectedApplicationId -or
       [string]$application.signInAudience -cne 'AzureADMyOrg') {

@@ -12,12 +12,16 @@ function Get-ValueFromEnvironmentOrAzd {
     [string]$Name,
 
     [Parameter(Mandatory = $true)]
-    [hashtable]$AzdValues
+    [hashtable]$AzdValues,
+
+    [switch]$SelectedOnly
   )
 
-  $fromEnvironment = [Environment]::GetEnvironmentVariable($Name)
-  if (-not [string]::IsNullOrWhiteSpace($fromEnvironment)) {
-    return $fromEnvironment
+  if (-not $SelectedOnly) {
+    $fromEnvironment = [Environment]::GetEnvironmentVariable($Name)
+    if (-not [string]::IsNullOrWhiteSpace($fromEnvironment)) {
+      return $fromEnvironment
+    }
   }
 
   return (Get-AzdEnvironmentValue -Values $AzdValues -Name $Name)
@@ -25,21 +29,28 @@ function Get-ValueFromEnvironmentOrAzd {
 
 function Invoke-MaesterPreUp {
   [CmdletBinding()]
-  param()
+  param(
+    [ValidateNotNullOrEmpty()]
+    [hashtable]$SelectedEnvironmentValues
+  )
 
-  $envValues = Get-AzdEnvironmentValues
+  $hasSnapshot = $PSBoundParameters.ContainsKey('SelectedEnvironmentValues')
+  $envValues = if ($hasSnapshot) { $SelectedEnvironmentValues } else { Get-AzdEnvironmentValues }
+  if ($hasSnapshot -and $envValues.Count -eq 0) {
+    throw 'The selected azd environment snapshot is empty.'
+  }
 
-  $resourceGroupName = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_RESOURCE_GROUP' -AzdValues $envValues
+  $resourceGroupName = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_RESOURCE_GROUP' -AzdValues $envValues -SelectedOnly:$hasSnapshot
   if ([string]::IsNullOrWhiteSpace($resourceGroupName)) {
     return
   }
 
-  $subscriptionId = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_SUBSCRIPTION_ID' -AzdValues $envValues
+  $subscriptionId = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_SUBSCRIPTION_ID' -AzdValues $envValues -SelectedOnly:$hasSnapshot
   if ([string]::IsNullOrWhiteSpace($subscriptionId)) {
     throw "AZURE_SUBSCRIPTION_ID is required to resolve resource group '$resourceGroupName'."
   }
 
-  $tenantId = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_TENANT_ID' -AzdValues $envValues
+  $tenantId = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_TENANT_ID' -AzdValues $envValues -SelectedOnly:$hasSnapshot
   if ([string]::IsNullOrWhiteSpace($tenantId)) {
     throw "AZURE_TENANT_ID is required to resolve resource group '$resourceGroupName'."
   }
@@ -60,7 +71,7 @@ function Invoke-MaesterPreUp {
     throw "Invalid existence response for resource group '$resourceGroupName'."
   }
 
-  $location = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_LOCATION' -AzdValues $envValues
+  $location = Get-ValueFromEnvironmentOrAzd -Name 'AZURE_LOCATION' -AzdValues $envValues -SelectedOnly:$hasSnapshot
   if ([string]::IsNullOrWhiteSpace($location)) {
     throw "AZURE_LOCATION is required to create resource group '$resourceGroupName'."
   }

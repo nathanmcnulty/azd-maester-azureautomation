@@ -9,7 +9,7 @@ BeforeAll {
   $script:guardOther = '99999999-9999-4999-8999-999999999999'
   function Invoke-GuardEntrypoint {
     param([string]$Name, [switch]$WithoutTenant, [switch]$RuntimeValidationOnly, [switch]$AllowRuntimeValidationPreview, [switch]$RequireNoMail, [switch]$ExpectExchangeImport, [switch]$ExpectTeamsImport, [switch]$ExpectWebApp)
-    if ($Name -eq 'Run-AzdPreUp.ps1') { & (Join-Path $script:guardRepo "scripts/$Name"); return }
+    if ($Name -in 'Run-AzdPreUp.ps1', 'Run-AzdPreDown.ps1') { & (Join-Path $script:guardRepo "scripts/$Name"); return }
     $parameters = @{ SubscriptionId = $script:guardSub }
     if (-not $WithoutTenant) { $parameters.TenantId = $script:guardTenant }
     if ($Name -ne 'Run-AzdPreProvision.ps1') { $parameters.ResourceGroupName = 'rg-guard' }
@@ -52,6 +52,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       CachedDefault = @{ id = $script:guardOther; tenantId = $script:guardOther; state = 'Enabled'; isDefault = $true }
       Token = @{ accessToken = 'offline-token'; tenant = $script:guardTenant; subscription = $script:guardSub }
       Values = @{ AZURE_ENV_NAME = 'guard'; AZURE_SUBSCRIPTION_ID = $script:guardSub; AZURE_TENANT_ID = $script:guardTenant; AZURE_RESOURCE_GROUP = 'rg-guard'; AZURE_LOCATION = 'westus2' }
+      AzdReads = 0; AzdReadFailure = $false; NextAzdValues = $null; AllowCleanup = $false
       Cli = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[string]]::new()
       Headers = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); Connects = [Collections.Generic.List[object]]::new()
       ReceiptTemplate = New-TestAutomationReceipt; RuntimeTemplate = New-TestRuntimeReceipt
@@ -67,6 +68,15 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       }
       if ($args[0] -eq 'account' -and $args[1] -in @('show', 'list')) {
         return ($f.CachedDefault | ConvertTo-Json -Compress)
+      }
+      if ($f.AllowCleanup -and $args[0] -eq 'account' -and $args[1] -eq 'get-access-token' -and $args -contains 'tsv') {
+        return 'offline-cleanup-token'
+      }
+      if ($f.AllowCleanup -and ($args -join ' ') -eq "resource list --resource-group rg-guard --resource-type Microsoft.Web/sites --query [].name -o tsv --subscription $($f.Metadata.subscriptionId)") {
+        return ''
+      }
+      if ($f.AllowCleanup -and $args[0] -eq 'lock' -and $args[1] -eq 'delete') {
+        $f.Writes.Add("az $($args -join ' ')"); return
       }
       if ($args[0] -eq 'account' -and $args[1] -eq 'get-access-token') {
         if ($args -contains 'https://outlook.office365.com' -and $f.ExoTokenFault) {
@@ -85,7 +95,13 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     }
     function global:azd {
       $global:LASTEXITCODE = 0
-      if ($args[0] -eq 'env' -and $args[1] -eq 'get-values') { return ($global:targetGuard.Values | ConvertTo-Json -Compress) }
+      $fixture = $global:targetGuard
+      if ($args[0] -eq 'env' -and $args[1] -eq 'get-values') {
+        $fixture.AzdReads++
+        if ($fixture.AzdReadFailure) { $global:LASTEXITCODE = 1; return }
+        if ($fixture.AzdReads -gt 1 -and $fixture.NextAzdValues) { return ($fixture.NextAzdValues | ConvertTo-Json -Compress) }
+        return ($fixture.Values | ConvertTo-Json -Compress)
+      }
       if ($global:targetGuard.AllowSetup -and $args[0] -eq 'env' -and $args[1] -eq 'set') {
         $global:targetGuard.Writes.Add("azd $($args -join ' ')")
         $global:targetGuard.Values[[string]$args[4]] = [string]$args[5]; return
@@ -108,6 +124,11 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         throw "Offline mutation tripwire: $Method $Uri"
       }
       $f.Reads.Add([string]$Uri)
+      if ($f.AllowCleanup -and $Uri -match '^https://management.azure.com/.+/providers/Microsoft.Authorization/locks\?') {
+        if ($Headers.Authorization -ne 'Bearer offline-cleanup-token') { throw 'Wrong synthetic cleanup token.' }
+        $lockCollection = $Uri.Substring('https://management.azure.com'.Length).Split('?')[0]
+        return [pscustomobject]@{ value = @(@{ id = "$lockCollection/offline-lock" }) }
+      }
       if ($f.AllowSetup) {
         $path = $Uri -replace '\?.*$', ''
         if ($Uri -like 'https://graph.microsoft.com/*') {
@@ -406,6 +427,54 @@ Export-ModuleMember -Function *
     ($f.Cli -join '|') | Should -Not -Match 'account set|account list|account show|login'
     $f.Values.AUTOMATION_OWNED_ACCOUNT_ID | Should -BeExactly $f.Account.id
     $f.CachedDefault.id | Should -BeExactly $script:guardOther
+  }
+
+  It 'uses the single verified azd snapshot for actual predown cleanup when the next selection would differ' {
+    $f = $global:targetGuard
+    $f.AllowCleanup = $true
+    $f.NextAzdValues = @{
+      AZURE_ENV_NAME = 'other'; AZURE_SUBSCRIPTION_ID = $script:guardOther
+      AZURE_TENANT_ID = $script:guardOther; AZURE_RESOURCE_GROUP = 'rg-other'
+    }
+    Invoke-GuardEntrypoint -Name 'Run-AzdPreDown.ps1'
+    $f.AzdReads | Should -Be 1
+    $f.Writes.Count | Should -Be 1
+    $f.Writes[0] | Should -Match "lock delete --ids /subscriptions/$script:guardSub/resourceGroups/rg-guard/.+ --subscription $script:guardSub"
+    ($f.Cli -join ' ') | Should -Not -Match $script:guardOther
+  }
+
+  It 'stops predown before any recorded cleanup when the selected resource group is missing' {
+    $f = $global:targetGuard
+    $f.AllowCleanup = $true
+    $f.Values.Remove('AZURE_RESOURCE_GROUP')
+    $f.Values.AZURE_ROLE_ASSIGNMENT_IDS = '["offline-recorded-role"]'
+    { Invoke-GuardEntrypoint -Name 'Run-AzdPreDown.ps1' } | Should -Throw '*resource group before cleanup*'
+    $f.AzdReads | Should -Be 1
+    $f.Cli.Count | Should -Be 0
+    Assert-GuardNoWrites
+  }
+
+  It 'does not let complete process values bypass preup selected-environment failure: <Fault>' -ForEach @(
+    @{ Fault = 'read failure' }, @{ Fault = 'AZURE_ENV_NAME' }, @{ Fault = 'AZURE_SUBSCRIPTION_ID' },
+    @{ Fault = 'AZURE_TENANT_ID' }, @{ Fault = 'AZURE_RESOURCE_GROUP' }, @{ Fault = 'AZURE_LOCATION' }
+  ) {
+    $f = $global:targetGuard
+    $f.AllowGroupCreate = $true
+    foreach ($name in $f.Values.Keys) { Set-Item -Path "Env:$name" -Value $f.Values[$name] }
+    if ($Fault -eq 'read failure') { $f.AzdReadFailure = $true }
+    else { $f.Values.Remove($Fault) }
+    { Invoke-GuardEntrypoint -Name 'Run-AzdPreUp.ps1' } | Should -Throw '*selected azd environment*'
+    Assert-GuardNoWrites
+    $f.AzdReads | Should -Be 1
+  }
+
+  It 'leaves resource-group provisioning to azd when preup has no explicit group in either source' {
+    $f = $global:targetGuard
+    $f.Values.Remove('AZURE_RESOURCE_GROUP')
+    Invoke-GuardEntrypoint -Name 'Run-AzdPreUp.ps1'
+    Assert-GuardNoWrites
+    $f.Cli.Count | Should -Be 0
+    $f.AzdReads | Should -Be 1
   }
 
   It 'runs actual preup resource group creation only after fresh explicit target validation' {
