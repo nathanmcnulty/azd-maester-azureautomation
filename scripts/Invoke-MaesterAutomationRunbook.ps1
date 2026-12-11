@@ -54,6 +54,33 @@ $runtimePackages = @{
   'MicrosoftTeams' = @{ Version = '8.0.0'; Sha256 = '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
 }
 
+function Assert-LockedGraphRuntimeFiles {
+  param([string]$ArchivePath, [string]$Root)
+
+  $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    $expectedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $archive.Entries) {
+      if (-not $entry.Name) { continue }
+      if (-not $expectedPaths.Add($entry.FullName)) { throw 'drift.graphRuntimeCacheInventory' }
+    }
+    $paths = @(Get-Item -LiteralPath $Root -Force -ErrorAction Stop)
+    $paths += @(Get-ChildItem -LiteralPath $Root -Recurse -Force -ErrorAction Stop)
+    foreach ($path in $paths) {
+      if ($path.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'drift.graphRuntimeCacheInventory' }
+      if ($path.PSIsContainer) { continue }
+      $relative = [IO.Path]::GetRelativePath($Root, $path.FullName).Replace([IO.Path]::DirectorySeparatorChar, '/')
+      if (-not $expectedPaths.Remove($relative)) { throw 'drift.graphRuntimeCacheInventory' }
+      $stream = $archive.GetEntry($relative).Open()
+      try { $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+      finally { $stream.Dispose() }
+      if ((Get-FileHash -LiteralPath $path.FullName -Algorithm SHA256).Hash -cne $expectedHash) { throw 'drift.graphRuntimeCacheDigest' }
+    }
+    if ($expectedPaths.Count) { throw 'drift.graphRuntimeCacheInventory' }
+  }
+  finally { $archive.Dispose() }
+}
+
 function Import-LockedRuntimeModule {
   param(
     [Parameter(Mandatory)][string]$Name,
@@ -72,15 +99,23 @@ function Import-LockedRuntimeModule {
   # Keep only the verified SDK code at a stable path across runbook jobs.
   $sharedKey = $null
   $existing = $false
+  $importStarted = $false
   if ($Name -ceq 'Microsoft.Graph.Authentication' -and -not $PackageDirectory) {
     $sharedKey = "AzdMaesterGraphRuntime:${version}:$expectedHash"
-    $existingRoot = [AppDomain]::CurrentDomain.GetData($sharedKey)
-    if ($existingRoot) {
-      $DestinationRoot = $existingRoot
+    $cachedRuntime = [AppDomain]::CurrentDomain.GetData($sharedKey)
+    if ($cachedRuntime) {
+      if (-not $cachedRuntime.Ready) { throw 'drift.graphRuntimeCacheImportFailed' }
+      $DestinationRoot = $cachedRuntime.Root
       $existing = $true
     }
     else {
       $DestinationRoot = [IO.Directory]::CreateTempSubdirectory('maester-verified-graph-').FullName
+    }
+  }
+
+  $target = Join-Path (Join-Path $DestinationRoot $Name) $version
+  try {
+    if ($sharedKey -and -not $existing) {
       if ($IsWindows) {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
         $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -93,33 +128,47 @@ function Import-LockedRuntimeModule {
         [IO.File]::SetUnixFileMode($DestinationRoot, [IO.UnixFileMode]448)
       }
     }
-  }
-
-  $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
-    else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
-  if (-not $PackageDirectory -and -not $existing) {
-    Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
-  }
-  if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
-  if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
-    throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
-  }
-
-  $target = Join-Path (Join-Path $DestinationRoot $Name) $version
-  New-Item -ItemType Directory -Path $target -Force | Out-Null
-  try {
-    if (-not $existing) { [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target) }
+    $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
+      else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
+    if (-not $PackageDirectory -and -not $existing) {
+      Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
+    }
+    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
+    if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
+      throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
+    }
+    if (-not $existing) {
+      New-Item -ItemType Directory -Path $target -Force | Out-Null
+      [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    }
+    if ($sharedKey) {
+      foreach ($itemPath in @($DestinationRoot, (Split-Path -Parent $target), $packagePath)) {
+        if ((Get-Item -LiteralPath $itemPath -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw 'drift.graphRuntimeCacheInventory'
+        }
+      }
+      Assert-LockedGraphRuntimeFiles -ArchivePath $packagePath -Root $target
+    }
     $manifest = Join-Path $target "$Name.psd1"
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Locked runtime package '$Name/$version' has no manifest." }
+    $importStarted = $true
+    if ($sharedKey -and -not $existing) {
+      [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$false})
+    }
     $imported = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop |
       Where-Object { $_.Name -eq $Name -and $_.ModuleBase -eq $target -and $_.Version -eq [version]$version }
     if (-not $imported) { throw "Locked runtime package '$Name/$version' was not imported from its verified path." }
   }
   catch {
-    if (-not $sharedKey) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($sharedKey -and -not $existing -and -not $importStarted) {
+      Remove-Item -LiteralPath $DestinationRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    elseif (-not $sharedKey -and (Test-Path -LiteralPath $target)) {
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
     throw
   }
-  if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, $DestinationRoot) }
+  if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$true}) }
   elseif (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
 }
 

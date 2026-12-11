@@ -22,6 +22,7 @@ $fixture.Token = 'x.' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes
 function global:Disable-AzContextAutosave {
     param($Scope)
     if ($Scope -ne 'Process') { throw 'Cloud scope drift.' }
+    $global:AutomationDriftJobFixture.Calls.Add('Auth:Disable-AzContextAutosave')
     # Preserve the genuine suite while preventing fixture telemetry from impersonating Azure.
     $loaded = Get-Module Maester
     if ($loaded) {
@@ -78,6 +79,9 @@ function global:Invoke-WebRequest {
     if ($OutFile -and $Uri -cmatch '^https://www\.powershellgallery\.com/api/v2/package/([A-Za-z.]+)/([0-9.]+)$') {
         $name = "$($Matches[1]).$($Matches[2]).nupkg"
         $f.ArchiveFetches.Add($name)
+        if ($f.FailGraphDownload -and $name -like 'Microsoft.Graph.Authentication.*') {
+            throw 'fixture.graphDownloadFailed'
+        }
         Copy-Item -LiteralPath (Join-Path $f.PackageCache $name) -Destination $OutFile
         return
     }
@@ -106,6 +110,20 @@ $global:PSPrivateMetadata = @{ JobId = [guid]$jobId }
 $privateBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-approved-automation-job-*' | Select-Object -ExpandProperty FullName)
 $modulePathBefore = $env:PSModulePath
 try {
+    $fixture.FailGraphDownload = $true
+    $graphRootsBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-verified-graph-*' | Select-Object -ExpandProperty FullName)
+    try {
+        & $artifact.RunbookPath -ApprovedDriftValidationId $runId
+        throw 'Graph setup failure was ignored.'
+    }
+    catch { if ($_.Exception.Message -cne 'fixture.graphDownloadFailed') { throw } }
+    $failedGraphRoots = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-verified-graph-*' | Select-Object -ExpandProperty FullName)
+    if (($graphRootsBefore -join ',') -cne ($failedGraphRoots -join ',') -or $fixture.Calls.Count) {
+        throw 'Failed Graph download retained a cache or reached a provider.'
+    }
+    $fixture.FailGraphDownload = $false
+    $fixture.ArchiveFetches.Clear()
+
     try { $boundJob = & $artifact.RunbookPath -ApprovedDriftValidationId $runId }
     catch { throw "Initial rendered job: $($_.ScriptStackTrace) | $($_.Exception.Message)" }
     if ($boundJob.CaseCount -ne 2 -or $boundJob.Publication -cne 'completed' -or @($fixture.Calls | Where-Object { $_ -like 'Put:*' }).Count -ne 7 -or
@@ -120,6 +138,32 @@ try {
             throw "Rendered job replay: $($_.ScriptStackTrace) | $($_.Exception.Message)"
         }
     }
+
+    if (@($fixture.ArchiveFetches | Sort-Object -Unique).Count -ne 4 -or $fixture.ArchiveFetches.Count -ne 7) {
+        throw 'Rendered jobs did not load the four locked runtime packages and reuse the verified Graph code.'
+    }
+    $providerCallCount = $fixture.Calls.Count
+    $graphManifest = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-verified-graph-*' |
+        Where-Object FullName -NotIn $graphRootsBefore |
+        Get-ChildItem -Recurse -File -Filter 'Microsoft.Graph.Authentication.psd1')
+    if ($graphManifest.Count -ne 1) { throw 'Could not identify the verified Graph cache.' }
+    $manifestPath = $graphManifest[0].FullName
+    $originalManifest = [IO.File]::ReadAllBytes($manifestPath)
+    Add-Content -LiteralPath $manifestPath -Value '# fixture cache drift'
+    try {
+        & $artifact.RunbookPath -ApprovedDriftValidationId $runId
+        throw 'Modified extracted Graph code was accepted.'
+    }
+    catch { if ($_.Exception.Message -cne 'drift.graphRuntimeCacheDigest') { throw } }
+    [IO.File]::WriteAllBytes($manifestPath, $originalManifest)
+    $linkPath = Join-Path $graphManifest[0].DirectoryName 'unexpected.ps1'
+    $null = New-Item -ItemType SymbolicLink -Path $linkPath -Target $manifestPath
+    try {
+        & $artifact.RunbookPath -ApprovedDriftValidationId $runId
+        throw 'Unexpected link in Graph cache was accepted.'
+    }
+    catch { if ($_.Exception.Message -cne 'drift.graphRuntimeCacheInventory') { throw } }
+    if ($fixture.Calls.Count -ne $providerCallCount) { throw 'Modified cached code reached authentication or a provider.' }
 }
 finally {
     if ($metadataFixtureSaved) { $global:PSPrivateMetadata = $metadataFixtureSaved.Value }
@@ -127,6 +171,5 @@ finally {
 }
 $privateAfter = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-approved-automation-job-*' | Select-Object -ExpandProperty FullName)
 if ($env:PSModulePath -cne $modulePathBefore -or ($privateBefore -join ',') -cne ($privateAfter -join ',')) { throw 'Rendered job cleanup was incomplete.' }
-if (@($fixture.ArchiveFetches | Sort-Object -Unique).Count -ne 4 -or $fixture.ArchiveFetches.Count -ne 7) { throw 'Rendered jobs did not load the four locked runtime packages and reuse the verified Graph code.' }
 if (@($fixture.Calls | Where-Object { $_ -like 'Put:*/results/*' }).Count -ne $resultWrites) { throw 'A replay reached report writes.' }
 'RENDERED_AUTOMATION_DRIFT_FIXTURE_PASSED'
