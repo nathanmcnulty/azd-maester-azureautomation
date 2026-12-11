@@ -2,7 +2,6 @@
 # Adapted from azd-maester-containerappjob 947aa005, Maester.CustomTests.psm1.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (-not $IsLinux) { throw 'Custom package tools require Linux.' }
 $script:MaxArchive = 8MB
 $script:MaxFile = 1MB
 $script:MaxExpanded = 16MB
@@ -26,6 +25,7 @@ function Assert-CustomLocalPath {
     }
   }
   if (-not $Directory) {
+    if (-not $IsLinux) { throw 'Building or reading a local custom package requires Linux.' }
     # GNU stat reports the Unix file type and link count without opening FIFOs or devices.
     $metadata = & stat -c '%f %h' -- $item.FullName
     if ($LASTEXITCODE -ne 0 -or $metadata -cnotmatch '^8[0-9a-f]{3} 1\z') { throw 'custom.invalidLocalPath' }
@@ -168,9 +168,20 @@ function Read-MaesterCustomPackage {
   param([Parameter(Mandatory)][string]$PackageRoot, [Parameter(Mandatory)][string]$ManifestSha256)
   Assert-CustomLocalPath $PackageRoot -Directory
   $manifestBytes = Read-CustomLocalFile (Join-Path $PackageRoot 'manifest.json') 128KB
-  if ($ManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or (Get-CustomHash $manifestBytes) -cne $ManifestSha256) { throw 'custom.manifestHashMismatch' }
-  $manifest = Read-CustomManifest $manifestBytes
   $archiveBytes = Read-CustomLocalFile (Join-Path $PackageRoot 'package.zip') $script:MaxArchive
+  Read-MaesterCustomPackageBytes -ManifestBytes $manifestBytes -ArchiveBytes $archiveBytes -ManifestSha256 $ManifestSha256
+}
+
+function Read-MaesterCustomPackageBytes {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][byte[]]$ManifestBytes,
+    [Parameter(Mandatory)][byte[]]$ArchiveBytes,
+    [Parameter(Mandatory)][string]$ManifestSha256
+  )
+  if ($ManifestBytes.Length -gt 128KB -or $ArchiveBytes.Length -gt $script:MaxArchive) { throw 'custom.sizeLimit' }
+  if ($ManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or (Get-CustomHash $ManifestBytes) -cne $ManifestSha256) { throw 'custom.manifestHashMismatch' }
+  $manifest = Read-CustomManifest $ManifestBytes
   if ($archiveBytes.Length -ne $manifest.ArchiveLength -or (Get-CustomHash $archiveBytes) -cne $manifest.ArchiveSha256) { throw 'custom.archiveMismatch' }
   $memory = [IO.MemoryStream]::new($archiveBytes, $false)
   $files = [Collections.Generic.Dictionary[string,byte[]]]::new([StringComparer]::Ordinal)
@@ -199,6 +210,29 @@ function Read-MaesterCustomPackage {
     if (($ids -join ',') -cne ($file.TestIds -join ',')) { throw 'custom.testInventoryMismatch' }
   }
   [pscustomobject]@{ Manifest = $manifest; ManifestSha256 = $ManifestSha256; ManifestBytes = $manifestBytes; ArchiveBytes = $archiveBytes; Files = $files }
+}
+
+function New-MaesterCustomPrivateRoot {
+  if ($IsLinux) {
+    return [IO.Directory]::CreateTempSubdirectory('maester-automation-custom-').FullName
+  }
+  if (-not $IsWindows) { throw 'Custom assessments require a Linux or Windows PowerShell worker.' }
+  $path = Join-Path ([IO.Path]::GetTempPath()) ("maester-automation-custom-" + [guid]::NewGuid().ToString('N'))
+  $directory = [IO.DirectoryInfo]::new($path)
+  if ($directory.Exists) { throw 'custom.privateDirectoryExists' }
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $acl = [Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetOwner($sid)
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+  [IO.FileSystemAclExtensions]::Create($directory, $acl)
+  $observed = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
+  $rules = @($observed.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+  if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $observed.AreAccessRulesProtected -or
+      $observed.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or $rules.Count -ne 1 -or
+      $rules[0].IdentityReference -ne $sid -or $rules[0].AccessControlType -ne 'Allow' -or
+      $rules[0].FileSystemRights -ne 'FullControl') { throw 'custom.privateDirectoryNotProtected' }
+  $directory.FullName
 }
 
 function New-MaesterCustomPackage {
@@ -275,7 +309,7 @@ function Get-CustomCompositeInventory {
   $inventory = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
   foreach ($item in Get-ChildItem -LiteralPath $TestsPath -Recurse -Force) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'custom.compositeChanged' }
-    $path = [IO.Path]::GetRelativePath($TestsPath, $item.FullName)
+    $path = [IO.Path]::GetRelativePath($TestsPath, $item.FullName).Replace([IO.Path]::DirectorySeparatorChar, [char]'/')
     $value = if ($item.PSIsContainer) { 'directory' } else { (Get-FileHash -LiteralPath $item.FullName).Hash }
     $inventory.Add($path, $value)
   }
@@ -292,7 +326,7 @@ function Assert-CustomBuiltInPaths {
   foreach ($file in $Package.Manifest.Files) {
     $path = "Custom/$($file.Path)"
     if ($lockedPaths.ContainsKey($path)) { throw 'custom.builtInPathCollision' }
-    for ($parent = [IO.Path]::GetDirectoryName($path); $parent; $parent = [IO.Path]::GetDirectoryName($parent)) {
+    for ($parent = [IO.Path]::GetDirectoryName($path).Replace([IO.Path]::DirectorySeparatorChar, [char]'/'); $parent; $parent = [IO.Path]::GetDirectoryName($parent).Replace([IO.Path]::DirectorySeparatorChar, [char]'/')) {
       if ($lockedPaths.ContainsKey($parent) -and
           ($lockedPaths[$parent] -cne $parent -or $BuiltInInventory[$parent] -cne 'directory')) {
         throw 'custom.builtInPathCollision'
@@ -321,7 +355,7 @@ function Add-MaesterCustomTests {
     $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try { $stream.Write($Package.Files[$file.Path]) }
     finally { $stream.Dispose() }
-    [IO.File]::SetUnixFileMode($path, [IO.UnixFileMode]::UserRead)
+    if ($IsLinux) { [IO.File]::SetUnixFileMode($path, [IO.UnixFileMode]::UserRead) }
   }
   $inventory = Get-CustomCompositeInventory $TestsPath
   foreach ($path in $builtInInventory.Keys) {
@@ -360,7 +394,7 @@ function Get-MaesterCustomEvidence {
   $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
   $packagePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($file in $Package.Manifest.Files) {
-    $path = Join-Path $TestsPath "Custom/$($file.Path)"
+    $path = [IO.Path]::GetFullPath((Join-Path $TestsPath "Custom/$($file.Path)"))
     $null = $packagePaths.Add($path)
     foreach ($id in $file.TestIds) { $expected.Add($id, $path) }
   }
@@ -444,7 +478,7 @@ function Invoke-MaesterAutomationCustomAssessment {
   if ($InvokeParameters['MailRecipient'] -or $InvokeParameters['TeamId'] -or $InvokeParameters['TeamChannelWebhookUri']) {
     throw 'custom.upstreamNotificationsNotAllowed'
   }
-  $workspace = [IO.Directory]::CreateTempSubdirectory('maester-automation-custom-').FullName
+  $workspace = New-MaesterCustomPrivateRoot
   try {
     $testsPath = Join-Path $workspace 'tests'
     $builtInInventory = Get-CustomCompositeInventory $BuiltInTestsPath
@@ -474,4 +508,4 @@ function Invoke-MaesterAutomationCustomAssessment {
   } finally { [IO.Directory]::Delete($workspace, $true) }
 }
 
-Export-ModuleMember -Function New-MaesterCustomPackage, Read-MaesterCustomPackage, Add-MaesterCustomTests, Assert-MaesterCustomComposite, Assert-MaesterCustomTarget, Get-MaesterCustomEvidence, Invoke-MaesterAutomationCustomAssessment
+Export-ModuleMember -Function New-MaesterCustomPackage, Read-MaesterCustomPackage, Read-MaesterCustomPackageBytes, New-MaesterCustomPrivateRoot, Add-MaesterCustomTests, Assert-MaesterCustomComposite, Assert-MaesterCustomTarget, Get-MaesterCustomEvidence, Invoke-MaesterAutomationCustomAssessment

@@ -77,6 +77,94 @@ Describe 'Inert reviewed package' {
     SkipGraphConnect = $true
     PesterConfiguration = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
   }
+  # Invoke the rendered runbook's exact approved report path with the real
+  # verifier and assessment adapter. The synthetic suite replaces tenant tests.
+  $archiveId = "/subscriptions/$subscription/resourceGroups/fixture/providers/Microsoft.Storage/storageAccounts/fixturearchive"
+  $render = @{
+    PackageRoot = $approved.Path
+    ApprovedManifestSha256 = $approved.ManifestSha256
+    StorageAccountResourceId = $archiveId
+    OutputPath = Join-Path $work 'approved-runbook.ps1'
+  }
+  $rendered = & (Join-Path $repo 'scripts/New-MaesterAutomationCustomRunbook.ps1') @render
+  $generated = Get-Content -LiteralPath $rendered.Path -Raw
+  $runtimeStart = $generated.IndexOf('$runtimePackages = @{', [StringComparison]::Ordinal)
+  $bodyStart = $generated.IndexOf('if ($approvedCustomRequested) {', $generated.IndexOf('Write-Output "Using Maester test path:'))
+  $bodyEnd = $generated.IndexOf('$tempRoot = Join-Path -Path $env:TEMP', $bodyStart)
+  $cleanupStart = $generated.LastIndexOf("finally {`n  if (", [StringComparison]::Ordinal)
+  if ($runtimeStart -lt 0 -or $bodyStart -lt 0 -or $bodyEnd -le $bodyStart -or $cleanupStart -le $bodyEnd) {
+    throw 'Could not isolate production runbook approval, archive and cleanup.'
+  }
+
+  foreach ($functionName in 'Assert-ApprovedAutomationReportTarget','Set-BlobContent','Compress-GzipFile') {
+    $functionAst = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $functionName
+    }, $true)
+    . ([scriptblock]::Create($functionAst.Extent.Text))
+  }
+  $global:AutomationFixtureSubscription = $subscription.ToString('D')
+  $global:AutomationFixtureTenant = $tenant.ToString('D')
+  $global:AutomationFixtureArchiveId = $archiveId
+  $global:AutomationFixtureWrites = 0
+  $global:AutomationFixtureReads = 0
+  $global:AutomationFixtureChangeTarget = $false
+  function Get-PlainToken {
+    param([string]$ResourceUrl,[string]$ExpectedTenantId)
+    if ($ExpectedTenantId -cne $global:AutomationFixtureTenant -or $ResourceUrl -cnotin @('https://management.azure.com/','https://storage.azure.com/')) {
+      throw 'Unscoped fixture token request.'
+    }
+    'synthetic-authentication'
+  }
+  function global:Invoke-RestMethod {
+    param($Method,$Uri,$Headers,$InFile,$ContentType)
+    if ($Method -ceq 'Get') {
+      $global:AutomationFixtureReads++
+      if ($Uri -ceq "https://management.azure.com/subscriptions/$($global:AutomationFixtureSubscription)?api-version=2022-12-01") {
+        return @{ subscriptionId=$global:AutomationFixtureSubscription; tenantId=$global:AutomationFixtureTenant; state='Enabled' }
+      }
+      if ($Uri -ceq "https://management.azure.com$($global:AutomationFixtureArchiveId)?api-version=2023-05-01") {
+        return @{ id=$global:AutomationFixtureArchiveId; properties=@{ allowBlobPublicAccess=($global:AutomationFixtureChangeTarget -and $global:AutomationFixtureReads -eq 4) } }
+      }
+    }
+    if ($Method -ceq 'Put' -and $Uri -cmatch '^https://fixturearchive\.blob\.core\.windows\.net/archive/maester-custom-[0-9a-f]{64}-[0-9a-f]{32}\.html\.gz\z' -and
+        $Headers['If-None-Match'] -ceq '*' -and $Headers['x-ms-blob-content-encoding'] -ceq 'gzip' -and
+        $ContentType -ceq 'application/gzip' -and $global:AutomationFixtureReads -eq 4) {
+      $date = [datetimeoffset]::ParseExact($Headers['x-ms-date'], 'R', [Globalization.CultureInfo]::InvariantCulture)
+      if ([math]::Abs(([datetimeoffset]::UtcNow - $date).TotalSeconds) -gt 30) { throw 'Archive request has a stale date.' }
+      $inputStream = [IO.File]::OpenRead($InFile)
+      try {
+        $gzip = [IO.Compression.GzipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress)
+        try {
+          $reader = [IO.StreamReader]::new($gzip)
+          try { $html = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $gzip.Dispose() }
+      } finally { $inputStream.Dispose() }
+      if ($html -notmatch 'CUSTOM\.FIXTURE\.1') { throw 'Approved report omitted the executed case.' }
+      $global:AutomationFixtureWrites++
+      return
+    }
+    $global:AutomationCustomTransportAttempts++
+    throw 'OFFLINE_TRANSPORT_FORBIDDEN'
+  }
+  $activation = $generated.Substring(0,$runtimeStart)
+  $reporting = $generated.Substring($bodyStart,$bodyEnd-$bodyStart)
+  $cleanup = $generated.Substring($cleanupStart)
+  $productionScript = [scriptblock]::Create($activation + "`n" + '$testsPath = $synthetic' + "`n" + $reporting + "`n}`n" + $cleanup)
+  $runOutput = @(& $productionScript -ApprovedCustomManifestSha256 $approved.ManifestSha256)
+  if ($global:AutomationFixtureWrites -ne 1 -or -not ($runOutput -match 'Approved custom assessment archived')) {
+    throw 'Rendered runbook did not publish its verified private report.'
+  }
+  $global:AutomationFixtureChangeTarget = $true
+  $global:AutomationFixtureReads = 0
+  $mismatch = $null
+  try { $null = & $productionScript -ApprovedCustomManifestSha256 $approved.ManifestSha256 }
+  catch { $mismatch = $_.Exception.Message }
+  if ($mismatch -cne 'custom.approvedArchiveMismatch' -or $global:AutomationFixtureWrites -ne 1) {
+    throw 'The rendered runbook did not stop publication after the approved storage readback changed.'
+  }
+  Set-TransportTripwires
+  Import-Module (Join-Path $repo 'scripts/Maester.CustomTests.psm1') -Force
   $privateBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-automation-custom-*' | Sort-Object Name | ForEach-Object Name)
   $assessment = Invoke-MaesterAutomationCustomAssessment $package $synthetic $options
   if ($assessment.Evidence.DiscoveredCount -ne 1 -or $assessment.Evidence.ExecutedCount -ne 1 -or
@@ -129,6 +217,8 @@ Describe 'Inert reviewed package' {
     PolicyFinding = $policyAssessment.Evidence.Cases['CUSTOM.FIXTURE.1']
     ExecutionFailure = $failure
     NonterminatingFailure = $nonterminatingFailure
+    RenderedArchiveWrites = $global:AutomationFixtureWrites
+    ChangedArchiveRejected = $true
     TransportAttempts = $global:AutomationCustomTransportAttempts
     CleanedPrivateStaging = $true
   } | ConvertTo-Json -Depth 7
