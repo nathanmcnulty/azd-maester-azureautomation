@@ -23,7 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install test dependencies
-        run: Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force
+        run: |
+          if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'PowerShell 7.6 or newer is required.' }
+          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
       - name: Require compiled ARM preservation contracts
         run: |
           az bicep install --version v0.42.1
@@ -33,7 +35,28 @@ jobs:
           if (-not (Test-Path -LiteralPath $bicepPath)) { throw 'Bicep CLI was not found after installation.' }
           "BICEP_EXE=$bicepPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Run repository tests
-        run: Invoke-Pester -Path ./tests -CI
+        run: |
+          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          $result = Invoke-Pester -Path ./tests -CI -PassThru
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+              $result.FailedCount -ne 0 -or $result.SkippedCount -ne 0 -or
+              $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
+            throw 'Every registered repository test must pass.'
+          }
+      - name: Verify the approved drift runbook with locked Maester 2.2.0
+        run: |
+          $scratch = [IO.Directory]::CreateTempSubdirectory('automation-drift-fixture-').FullName
+          try {
+            $package = Join-Path $scratch 'Maester.2.2.0.nupkg'
+            Invoke-WebRequest -Uri 'https://www.powershellgallery.com/api/v2/package/Maester/2.2.0' -OutFile $package
+            if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C') {
+              throw 'Maester fixture archive differs from the retained runbook lock.'
+            }
+            $modules = Join-Path $scratch 'Maester'
+            [IO.Compression.ZipFile]::ExtractToDirectory($package, $modules)
+            & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1')
+          }
+          finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell
         run: |
           $errors = @()

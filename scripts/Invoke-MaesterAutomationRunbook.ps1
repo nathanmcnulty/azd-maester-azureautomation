@@ -15,7 +15,10 @@
   [string]$ExportContainer = 'archive',
 
   [Parameter(Mandatory = $false)]
-  [string]$DashboardContainer = 'latest'
+  [string]$DashboardContainer = 'latest',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ApprovedDriftValidationId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,6 +77,56 @@ function Import-LockedRuntimeModule {
     throw
   }
   if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+}
+
+# The drift renderer fills only this definition marker in its separate runbook.
+$approvedDriftDefinition = $null
+if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $approvedDriftDefinition) {
+  if ($null -eq $approvedDriftDefinition -or
+      $ApprovedDriftValidationId -cne $approvedDriftDefinition.ValidationId) {
+    throw 'drift.explicitApprovedRequestRequired'
+  }
+  $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
+  $jobId = if ($metadata -and $metadata.JobId) { [string]$metadata.JobId.Guid } else { '' }
+  if ($jobId -cne $approvedDriftDefinition.JobId) { throw 'drift.jobTargetMismatch' }
+
+  $previousModulePath = $env:PSModulePath
+  $private = [IO.Directory]::CreateTempSubdirectory('maester-approved-automation-job-').FullName
+  try {
+    if ($IsWindows) {
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($sid)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      Set-Acl -LiteralPath $private -AclObject $acl -ErrorAction Stop
+    }
+    else {
+      [IO.File]::SetUnixFileMode($private, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
+    }
+    $driftModules = Join-Path $private 'runtime'
+    $null = [IO.Directory]::CreateDirectory($driftModules)
+    $env:PSModulePath = "$driftModules$([IO.Path]::PathSeparator)$previousModulePath"
+    foreach ($name in @('Maester.DriftInputs.psm1','Maester.DriftRun.psm1','Maester.AutomationDrift.psm1','Maester.AutomationDriftJob.ps1')) {
+      $encoded = $approvedDriftDefinition.Sources[$name]
+      [IO.File]::WriteAllBytes((Join-Path $private $name), [Convert]::FromBase64String($encoded))
+    }
+    foreach ($name in @('Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')) {
+      Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $driftModules
+    }
+    Import-Module (Join-Path $private 'Maester.DriftRun.psm1') -Scope Local -ErrorAction Stop
+    Import-Module (Join-Path $private 'Maester.AutomationDrift.psm1') -Scope Local -ErrorAction Stop
+    . (Join-Path $private 'Maester.AutomationDriftJob.ps1')
+    Invoke-VerifiedAutomationDriftJob -Definition $approvedDriftDefinition -JobId $jobId -PrivateRoot $private -VerifiedModules $driftModules
+  }
+  finally {
+    $env:PSModulePath = $previousModulePath
+    foreach ($module in @(Get-Module | Where-Object { $_.Path -and $_.Path.StartsWith($private + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal) })) {
+      Remove-Module -ModuleInfo $module -Force -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction Stop
+  }
+  return
 }
 
 $verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
@@ -426,6 +479,7 @@ Write-Output "Using Maester test path: $testsPath"
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
 $pesterConfig = [PesterConfiguration]@{
+  Run = @{ ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) }
   TestRegistry = @{
     Enabled = $false
   }
@@ -444,7 +498,9 @@ if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   Write-Output "Email notifications enabled for recipient: $MailRecipient"
 }
 
+$originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 try {
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
   Invoke-Maester @maesterInvokeParameters
 }
@@ -452,6 +508,8 @@ catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
 }
 finally {
+  $restoreDriftRoot = if ($null -eq $originalDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $originalDriftRoot }
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
   $ErrorActionPreference = 'Stop'
 }
 Write-Output 'Invoke-Maester execution completed.'
