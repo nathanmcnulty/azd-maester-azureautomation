@@ -3,37 +3,44 @@
 [CmdletBinding()]
 param([string]$MaesterManifest, [Parameter(Mandatory)][string]$PackageCache)
 $ErrorActionPreference = 'Stop'
-Import-Module Pester -RequiredVersion 6.2.0 -Force
-if ($MaesterManifest) { Import-Module $MaesterManifest -Force }
-else { Import-Module Maester -RequiredVersion 2.2.0 -Force }
-$module = Get-Module Maester
-if ($module.Version -ne [version]'2.2.0') { throw 'Actual Maester 2.2.0 is required.' }
-$root = Split-Path $PSScriptRoot -Parent
-Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.DriftInputs.psm1') -Force
-Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.DriftRun.psm1') -Force
-Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.AutomationDrift.psm1') -Force
-$configBlock = {
-    $maesterInvokeParameters = @{
-        Path = $testsPath
-        OutputFolder = $tempRoot
-        NonInteractive = $true
-        PesterConfiguration = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
-        SkipGraphConnect = $true
-        DisableTelemetry = $true
-        SkipVersionCheck = $true
-    }
-}
-$global:Maester220DriftTransportAttempts = 0
-foreach ($command in @('Invoke-WebRequest','Invoke-RestMethod','Invoke-MgGraphRequest','Connect-MgGraph','Connect-AzAccount','Connect-ExchangeOnline','Connect-MicrosoftTeams','Install-Module','Send-MtMail','Send-MtTeamsMessage','az')) {
-    Set-Item -Path "function:global:$command" -Value { $global:Maester220DriftTransportAttempts++; throw 'OFFLINE_TRANSPORT_FORBIDDEN' }
-}
-function Write-FixtureJson($Path, $Value) {
-    [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 20 -Compress), [Text.UTF8Encoding]::new($false))
-}
 $temp = [IO.Directory]::CreateTempSubdirectory('maester-automation-drift-fixture-').FullName
 $oldAmbient = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
 $checks = [Collections.Generic.List[object]]::new()
 try {
+    Import-Module Pester -RequiredVersion 6.2.0 -Force
+    $graphArchive = Join-Path $PackageCache 'Microsoft.Graph.Authentication.2.41.0.nupkg'
+    if ((Get-FileHash -LiteralPath $graphArchive -Algorithm SHA256).Hash -cne '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD') {
+        throw 'Graph compatibility fixture archive differs from the retained runbook lock.'
+    }
+    $graphRoot = Join-Path $temp 'fixture-graph'
+    [IO.Compression.ZipFile]::ExtractToDirectory($graphArchive, $graphRoot)
+    Import-Module (Join-Path $graphRoot 'Microsoft.Graph.Authentication.psd1') -Force
+    if ($MaesterManifest) { Import-Module $MaesterManifest -Force }
+    else { Import-Module Maester -RequiredVersion 2.2.0 -Force }
+    $module = Get-Module Maester
+    if ($module.Version -ne [version]'2.2.0') { throw 'Actual Maester 2.2.0 is required.' }
+    $root = Split-Path $PSScriptRoot -Parent
+    Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.DriftInputs.psm1') -Force
+    Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.DriftRun.psm1') -Force
+    Import-Module (Join-Path $root 'scripts/MaesterDrift/Maester.AutomationDrift.psm1') -Force
+    $configBlock = {
+        $maesterInvokeParameters = @{
+            Path = $testsPath
+            OutputFolder = $tempRoot
+            NonInteractive = $true
+            PesterConfiguration = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
+            SkipGraphConnect = $true
+            DisableTelemetry = $true
+            SkipVersionCheck = $true
+        }
+    }
+    $global:Maester220DriftTransportAttempts = 0
+    foreach ($command in @('Invoke-WebRequest','Invoke-RestMethod','Invoke-MgGraphRequest','Connect-MgGraph','Connect-AzAccount','Connect-ExchangeOnline','Connect-MicrosoftTeams','Install-Module','Send-MtMail','Send-MtTeamsMessage','az')) {
+        Set-Item -Path "function:global:$command" -Value { $global:Maester220DriftTransportAttempts++; throw 'OFFLINE_TRANSPORT_FORBIDDEN' }
+    }
+    function Write-FixtureJson($Path, $Value) {
+        [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 20 -Compress), [Text.UTF8Encoding]::new($false))
+    }
     $inputs = Join-Path $temp 'inputs'
     $testsPath = Join-Path $temp 'tests'
     $suiteFolder = Join-Path $testsPath 'Maester/Drift'
