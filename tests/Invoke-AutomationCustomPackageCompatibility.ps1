@@ -107,6 +107,7 @@ Describe 'Inert reviewed package' {
   $global:AutomationFixtureTenant = $tenant.ToString('D')
   $global:AutomationFixtureArchiveId = $archiveId
   $global:AutomationFixtureWrites = 0
+  $global:AutomationFixtureArchiveBlob = $null
   $global:AutomationFixtureReads = 0
   $global:AutomationFixtureChangeTarget = $false
   function Get-PlainToken {
@@ -141,6 +142,7 @@ Describe 'Inert reviewed package' {
         } finally { $gzip.Dispose() }
       } finally { $inputStream.Dispose() }
       if ($html -notmatch 'CUSTOM\.FIXTURE\.1') { throw 'Approved report omitted the executed case.' }
+      $global:AutomationFixtureArchiveBlob = ([uri]$Uri).Segments[-1]
       $global:AutomationFixtureWrites++
       return
     }
@@ -152,8 +154,12 @@ Describe 'Inert reviewed package' {
   $cleanup = $generated.Substring($cleanupStart)
   $productionScript = [scriptblock]::Create($activation + "`n" + '$testsPath = $synthetic' + "`n" + $reporting + "`n}`n" + $cleanup)
   $runOutput = @(& $productionScript -ApprovedCustomManifestSha256 $approved.ManifestSha256)
-  if ($global:AutomationFixtureWrites -ne 1 -or -not ($runOutput -match 'Approved custom assessment archived')) {
-    throw 'Rendered runbook did not publish its verified private report.'
+  $receipt = $runOutput[-1] | ConvertFrom-Json
+  if ($global:AutomationFixtureWrites -ne 1 -or $receipt.status -cne 'Archived' -or
+      $receipt.archiveBlob -cne $global:AutomationFixtureArchiveBlob -or
+      $receipt.manifestSha256 -cne $approved.ManifestSha256 -or $receipt.archiveSha256 -cne $approved.ArchiveSha256 -or
+      $receipt.executed -ne 1) {
+    throw 'Rendered runbook did not publish a verified receipt for its exact private archive object.'
   }
   $global:AutomationFixtureChangeTarget = $true
   $global:AutomationFixtureReads = 0

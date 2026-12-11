@@ -510,7 +510,17 @@ if ($approvedCustomRequested) {
   Assert-ApprovedAutomationReportTarget -TenantId $expectedTenant -SubscriptionId $subscriptionId -StorageAccountResourceId $archiveResourceId
   Set-BlobContent -AccountName $StorageAccountName -Container 'archive' -BlobName $archiveName -SourcePath $gzipPath `
     -StorageToken $storageToken -ContentType 'application/gzip' -ContentEncoding gzip -CreateOnly
-  Write-Output "Approved custom assessment archived. Manifest SHA-256: $ApprovedCustomManifestSha256. Executed: $($assessment.Evidence.ExecutedCount). Findings: $($assessment.FailedCount)."
+  [IO.Directory]::Delete($approvedPrivateOutput, $true)
+  $approvedPrivateOutput = $null
+  [ordered]@{
+    status = 'Archived'
+    archiveBlob = $archiveName
+    manifestSha256 = $ApprovedCustomManifestSha256
+    archiveSha256 = $assessment.Evidence.ArchiveSha256
+    sourceRevision = $assessment.Evidence.SourceRevision
+    executed = $assessment.Evidence.ExecutedCount
+    findings = $assessment.FailedCount
+  } | ConvertTo-Json -Compress | Write-Output
   return
 }
 

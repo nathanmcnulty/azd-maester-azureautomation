@@ -217,22 +217,32 @@ function New-MaesterCustomPrivateRoot {
     return [IO.Directory]::CreateTempSubdirectory('maester-automation-custom-').FullName
   }
   if (-not $IsWindows) { throw 'Custom assessments require a Linux or Windows PowerShell worker.' }
-  $path = Join-Path ([IO.Path]::GetTempPath()) ("maester-automation-custom-" + [guid]::NewGuid().ToString('N'))
-  $directory = [IO.DirectoryInfo]::new($path)
-  if ($directory.Exists) { throw 'custom.privateDirectoryExists' }
-  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-  $acl = [Security.AccessControl.DirectorySecurity]::new()
-  $acl.SetOwner($sid)
-  $acl.SetAccessRuleProtection($true, $false)
-  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-  [IO.FileSystemAclExtensions]::Create($directory, $acl)
-  $observed = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
-  $rules = @($observed.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-  if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $observed.AreAccessRulesProtected -or
-      $observed.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or $rules.Count -ne 1 -or
-      $rules[0].IdentityReference -ne $sid -or $rules[0].AccessControlType -ne 'Allow' -or
-      $rules[0].FileSystemRights -ne 'FullControl') { throw 'custom.privateDirectoryNotProtected' }
-  $directory.FullName
+  # The native allocator gives us an exclusive, empty directory. Apply and
+  # verify the ACL before any package or report bytes are written.
+  $directory = [IO.Directory]::CreateTempSubdirectory('maester-automation-custom-')
+  try {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($sid)
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+    $directory.Refresh()
+    $observed = [IO.FileSystemAclExtensions]::GetAccessControl($directory)
+    $rules = @($observed.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $directory.Exists -or $directory.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+        -not $observed.AreAccessRulesProtected -or $observed.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or $rules[0].AccessControlType -ne 'Allow' -or
+        $rules[0].FileSystemRights -ne 'FullControl') { throw 'custom.privateDirectoryNotProtected' }
+    $directory.FullName
+  }
+  catch {
+    $directory.Refresh()
+    if ($directory.Exists -and -not ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      $directory.Delete($false)
+    }
+    throw
+  }
 }
 
 function New-MaesterCustomPackage {
