@@ -12,6 +12,10 @@ param location string = resourceGroup().location
 @description('Environment name from azd')
 param environmentName string = 'dev'
 
+@description('Explicit runtime target. Defaults to PowerShell-76-Maester-300 so any existing 2.2.0 PowerShell-76-Maester runtime and its packages stay intact for rollback.')
+@minLength(1)
+param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester-300'
+
 @description('Optional user-assigned managed identity resource id')
 param userAssignedIdentityResourceId string = ''
 
@@ -98,7 +102,7 @@ var preserveUpgradeAccess = preserveUpgradeAccessOption == 'true'
 var automationAccountName = 'aa-${toLower(environmentName)}'
 var scheduleName = 'maester-weekly-sunday'
 var runbookName = 'maester-runbook'
-var runtimeEnvironmentName = 'PowerShell-76-Maester'
+var runtimeEnvironmentName = automationRuntimeEnvironmentName
 var resourceSuffix = toLower(uniqueString(resourceGroup().id, environmentName))
 var storageAccountName = 'stmaester${resourceSuffix}'
 var storageBlobDataContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
@@ -315,19 +319,8 @@ resource runtimePackageMaester 'Microsoft.Automation/automationAccounts/runtimeE
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/2.2.0'
-      contentHash: { algorithm: 'sha256', value: '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
-    }
-  }
-}
-
-resource runtimePackagePester 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages@2024-10-23' = {
-  name: 'Pester'
-  parent: runtime76
-  properties: {
-    contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Pester/6.2.0'
-      contentHash: { algorithm: 'sha256', value: 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/3.0.0'
+      contentHash: { algorithm: 'sha256', value: '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
     }
   }
 }
@@ -418,7 +411,6 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
   dependsOn: [
     runtimePackageAzAccounts
     runtimePackageMaester
-    runtimePackagePester
     runtimePackageNuGet
     runtimePackagePackageManagement
     runtimePackagePowerShellGet

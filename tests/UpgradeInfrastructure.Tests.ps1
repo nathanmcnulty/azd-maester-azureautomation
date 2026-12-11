@@ -1,4 +1,4 @@
-# Offline contract tests. Compiled ARM checks verify emitted request shapes and
+﻿# Offline contract tests. Compiled ARM checks verify emitted request shapes and
 # conditions, not Azure provider behavior or a live deployed-state preservation.
 BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
@@ -70,8 +70,11 @@ BeforeAll {
       Responses = @{
         accounts = [pscustomobject]@{ value = @($fixture.Account) }; jobSchedules = [pscustomobject]@{ value = $fixture.JobSchedules }
         schedules = [pscustomobject]@{ value = $fixture.Schedules }; runbooks = [pscustomobject]@{ value = $fixture.Runbooks }
+        variables = [pscustomobject]@{ value = @() }; runtimeEnvironments = [pscustomobject]@{ value = @() }
+        packages = [pscustomobject]@{ value = @() }
       }
-      FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}
+      PublishedContent = $null
+      FailKind = ''; RawKind = ''; RawResponse = ''; GroupExists = 'true'; ExtraResources = @{}; ProcessLocation = 'westus'; WizardGroup = ''
     }
   }
 
@@ -82,11 +85,17 @@ BeforeAll {
     foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
     try {
       $env:AZURE_ENV_NAME = 'test'; $env:AZURE_SUBSCRIPTION_ID = 'sub-test'
-      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = 'westus'
+      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = $Scenario.ProcessLocation
       $global:maesterUpgradeScenario = $Scenario
       $global:maesterUpgradeCalls = [Collections.Generic.List[string]]::new()
       function Import-Module { param([string]$Name, [switch]$Force) }
-      function Invoke-MaesterPreProvision { param($SolutionName, $SubscriptionId, $TenantId, $Location) }
+      function Invoke-MaesterPreProvision {
+        param($SolutionName, $SubscriptionId, $TenantId, $Location)
+        $global:maesterUpgradeCalls.Add('preprovision wizard')
+        if ($global:maesterUpgradeScenario.WizardGroup) {
+          $global:maesterUpgradeScenario.Values.AZURE_RESOURCE_GROUP = $global:maesterUpgradeScenario.WizardGroup
+        }
+      }
       function azd {
         $global:maesterUpgradeCalls.Add("azd $($args -join ' ')")
         $global:LASTEXITCODE = 0
@@ -106,11 +115,17 @@ BeforeAll {
         }
         if ($command -like '*/runbooks/maester-runbook/content?*') {
           $outputPath = $args[([array]::IndexOf($args, '--output-file') + 1)]
-          [IO.File]::WriteAllText($outputPath, (Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw))
+          $contentToWrite = if ($null -ne $global:maesterUpgradeScenario.PublishedContent) {
+            $global:maesterUpgradeScenario.PublishedContent
+          } else {
+            Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
+          }
+          [IO.File]::WriteAllText($outputPath, $contentToWrite)
           return
         }
         if ($command -like '*resourceGroups/rg-test?api-version=2021-04-01*') { return (@{ id = '/subscriptions/sub-test/resourceGroups/rg-test'; name = 'rg-test'; type = 'Microsoft.Resources/resourceGroups' } | ConvertTo-Json -Compress) }
-        $kind = if ($command -match '/(jobSchedules|schedules|runbooks)\?') { $Matches[1] }
+        $kind = if ($command -match '/runtimeEnvironments/[^/]+/packages\?') { 'packages' }
+          elseif ($command -match '/(jobSchedules|schedules|runbooks|variables|runtimeEnvironments)\?') { $Matches[1] }
           elseif ($command -match '/automationAccounts\?') { 'accounts' } else { 'account' }
         if ($global:maesterUpgradeScenario.FailKind -eq $kind) { $global:LASTEXITCODE = 1; return '' }
         if ($global:maesterUpgradeScenario.RawKind -eq $kind) { return $global:maesterUpgradeScenario.RawResponse }
@@ -377,6 +392,99 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*disappeared*'
     ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
   }
+
+  It 'fails closed before ARM when MailRecipient is set in azd env, jobSchedule parameters, or Automation variables' -ForEach @(
+    @{ Case = 'azd-env'; Pattern = '*compatibility.v3.mailUnsupported*' }
+    @{ Case = 'mail-send'; Pattern = '*compatibility.v3.mailUnsupported*' }
+    @{ Case = 'job-schedule'; Pattern = '*existingScheduleMailUnsupported*' }
+    @{ Case = 'variable'; Pattern = '*existingVariableMailUnsupported*' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    switch ($Case) {
+      'azd-env'      { $scenario.Values.MAIL_RECIPIENT = 'secops@contoso.com' }
+      'mail-send'    { $scenario.Values.INCLUDE_MAIL_SEND = 'true' }
+      'job-schedule' { $scenario.Responses.jobSchedules.value[1].properties.parameters.MailRecipient = '"secops@contoso.com"' }
+      'variable'     { $scenario.Responses.variables.value = @([pscustomobject]@{ name = 'MailRecipient'; properties = [pscustomobject]@{ value = '"secops@contoso.com"' } }) }
+    }
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw $Pattern
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+  }
+
+  It 'blocks an in-place scheduled upgrade before wizard or ARM writes even with explicit migration opt-in' {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.PublishedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Invoke-MaesterAutomationRunbook-2.2.0.ps1') -Raw
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.Responses.runtimeEnvironments.value = @([pscustomobject]@{ name = 'PowerShell-76-Maester' })
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*scheduledRunbookPublicationBlocked*parallel unscheduled runbook*'
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'preprovision wizard|env set|--method (DELETE|PUT|POST|PATCH)'
+    ($global:maesterUpgradeCalls -join '|') | Should -Match '/runbooks/maester-runbook/content\?'
+  }
+
+  It 'checks the wizard default group <DefaultGroup> before any writes when AZURE_RESOURCE_GROUP is missing' -ForEach @(
+    @{ ProcessLocation = 'West US 2'; DefaultGroup = 'rg-test-westus2' },
+    @{ ProcessLocation = $null; DefaultGroup = 'rg-test-eastus2' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.Values.Remove('AZURE_RESOURCE_GROUP')
+    $scenario = ($scenario | ConvertTo-Json -Depth 30).Replace('/resourceGroups/rg-test/', "/resourceGroups/$DefaultGroup/") |
+      ConvertFrom-Json -AsHashtable
+    $scenario.ProcessLocation = $ProcessLocation
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.PublishedContent = '# previously published source'
+
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw '*scheduledRunbookPublicationBlocked*'
+    $calls = $global:maesterUpgradeCalls -join '|'
+    $calls | Should -Match "az group exists --name $DefaultGroup "
+    $calls | Should -Match "/resourceGroups/$DefaultGroup/.*/runbooks/maester-runbook/content\?"
+    $calls | Should -Not -Match 'preprovision wizard|env set|--method (DELETE|PUT|POST|PATCH)'
+  }
+
+  It 'continues fresh provisioning when the group resolved before the wizard does not exist' {
+    $scenario = New-UpgradePreProvisionScenario
+    foreach ($key in @('AZURE_RESOURCE_GROUP', 'AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) {
+      $scenario.Values.Remove($key)
+    }
+    $scenario.GroupExists = 'false'
+    $scenario.WizardGroup = 'rg-test-westus'
+
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Not -Throw
+    $calls = $global:maesterUpgradeCalls -join '|'
+    $calls | Should -Match 'az group exists --name rg-test-westus [^|]*\|preprovision wizard'
+    $calls | Should -Match 'AUTOMATION_EXISTING_RESOURCES false'
+  }
+
+  It 'refuses to overwrite a retained 2.2.0/Pester runtime or a runtime consumed by another runbook' -ForEach @(
+    @{ Case = 'pester'; Pattern = '*retainedRuntimeProtected*' }
+    @{ Case = 'maester-220'; Pattern = '*retainedRuntimeProtected*' }
+    @{ Case = 'other-consumer'; Pattern = '*runtimeConsumerConflict*' }
+    @{ Case = 'unmigrated-bound'; Pattern = '*scheduledRunbookPublicationBlocked*' }
+  ) {
+    $scenario = New-UpgradePreProvisionScenario
+    $scenario.Values.AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester'
+    $scenario.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    $scenario.Responses.runtimeEnvironments.value = @([pscustomobject]@{ name = 'PowerShell-76-Maester' })
+    switch ($Case) {
+      'pester' {
+        $scenario.Responses.packages.value = @([pscustomobject]@{ name = 'Pester'; properties = [pscustomobject]@{ version = '6.2.0' } })
+      }
+      'maester-220' {
+        $scenario.Responses.packages.value = @([pscustomobject]@{ name = 'Maester'; properties = [pscustomobject]@{ version = '2.2.0' } })
+      }
+      'other-consumer' {
+        $scenario.Responses.runbooks.value += [pscustomobject]@{
+          id = "$script:upgradeAccountId/runbooks/other-runbook"; name = 'other-runbook'
+          type = 'Microsoft.Automation/automationAccounts/runbooks'
+          properties = [pscustomobject]@{ state = 'Published'; runbookType = 'PowerShell'; runtimeEnvironment = 'PowerShell-76-Maester' }
+        }
+      }
+      'unmigrated-bound' {
+        $scenario.PublishedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Invoke-MaesterAutomationRunbook-2.2.0.ps1') -Raw
+        $scenario.Responses.runbooks.value[0].properties['runtimeEnvironment'] = 'PowerShell-76-Maester'
+      }
+    }
+    { Invoke-UpgradePreProvision -Scenario $scenario } | Should -Throw $Pattern
+    ($global:maesterUpgradeCalls -join '|') | Should -Not -Match 'env set|DELETE|--method PUT'
+  }
 }
 
 Describe 'Preservation contract CI coverage' {
@@ -499,9 +607,10 @@ Describe 'Compiled ARM preservation branches' {
     }
 
     function Get-UpgradeArmParameters {
-      param([string]$Existing = 'true', [string]$Preserve = 'true')
+      param([string]$Existing = 'true', [string]$Preserve = 'true', [string]$RuntimeName = 'PowerShell-76-Maester')
       @{
         existingAutomationResourcesOption = $Existing; preserveUpgradeAccessOption = $Preserve; location = 'eastus2'
+        automationRuntimeEnvironmentName = $RuntimeName
         includeWebAppOption = 'true'; includeExchangeOption = 'true'; includeTeamsOption = 'true'; enableResourceLocks = $true
       }
     }
@@ -537,10 +646,10 @@ Describe 'Compiled ARM preservation branches' {
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/schedules').Count | Should -Be $ScheduleCount
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments').Count | Should -Be 1
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 9
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 8
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks').Count | Should -Be $RunbookCount
     if ($Preserve -eq 'true') {
-      $active.Count | Should -Be 10
+      $active.Count | Should -Be 9
       @($active | Where-Object type -NotIn @(
         'Microsoft.Automation/automationAccounts/runtimeEnvironments', 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'
       )).Count | Should -Be 0
@@ -574,6 +683,7 @@ Describe 'Compiled ARM preservation branches' {
     $values = @{
       AZURE_ENV_NAME = 'test'; INCLUDE_WEB_APP = 'true'; INCLUDE_EXCHANGE = 'true'; INCLUDE_TEAMS = 'true'; INCLUDE_AZURE = 'false'
       AZURE_RBAC_SCOPES = '[]'; MAIL_RECIPIENT = ''; WEB_APP_SKU = 'F1'; AUTOMATION_JOB_SCHEDULE_ID = $script:upgradeJobId
+      AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester'
       AUTOMATION_EXISTING_RESOURCES = $Existing; AUTOMATION_UPGRADE_PRESERVE_ACCESS = $Preserve
       AUTOMATION_EXISTING_RUNBOOK_METADATA = ($metadata | ConvertTo-Json -Depth 5 -Compress)
     }
@@ -604,7 +714,7 @@ Describe 'Compiled ARM preservation branches' {
     $nameOutput.type | Should -Be 'string'
     $versionOutput.type | Should -Be 'string'
     (Resolve-UpgradeArmExpression -Expression $nameOutput.value -Parameters (Get-UpgradeArmParameters)) |
-      Should -BeExactly $script:upgradeTemplate.variables.runtimeEnvironmentName
+      Should -BeExactly 'PowerShell-76-Maester'
     $versionOutput.value | Should -BeExactly "[reference(resourceId('Microsoft.Automation/automationAccounts/runtimeEnvironments', variables('automationAccountName'), variables('runtimeEnvironmentName')), '2024-10-23').runtime.version]"
     ($script:upgradeTemplate.resources -is [array]) | Should -BeTrue
     if ($script:upgradeTemplate.PSObject.Properties['languageVersion']) { $script:upgradeTemplate.languageVersion | Should -Be '1.0' }
@@ -614,8 +724,8 @@ Describe 'Compiled ARM preservation branches' {
     $parameters = Get-UpgradeArmParameters
     $parameters.includeExchangeOption = 'false'; $parameters.includeTeamsOption = 'false'
     $active = @(Get-ActiveUpgradeResources -Parameters $parameters)
-    $active.Count | Should -Be 8
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 7
+    $active.Count | Should -Be 7
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 6
     @($active | Where-Object { $_.name -match "'ExchangeOnlineManagement'|'MicrosoftTeams'" }).Count | Should -Be 0
   }
 
@@ -625,7 +735,7 @@ Describe 'Compiled ARM preservation branches' {
     $properties = $runbook.properties
     $properties.runbookType | Should -BeExactly 'PowerShell'
     (Resolve-UpgradeArmExpression -Expression $properties.runtimeEnvironment -Parameters $parameters) |
-      Should -BeExactly $script:upgradeTemplate.variables.runtimeEnvironmentName
+      Should -BeExactly 'PowerShell-76-Maester'
     $properties.publishContentLink.uri | Should -Match '^https://raw\.githubusercontent\.com/maester365/maester/[a-f0-9]{40}/powershell/public/Invoke-Maester\.ps1$'
     $properties.publishContentLink.contentHash.algorithm | Should -Be 'sha256'
     $properties.publishContentLink.contentHash.value | Should -Match '^[A-F0-9]{64}$'
@@ -651,7 +761,7 @@ Describe 'Compiled ARM preservation branches' {
       ($package.dependsOn -join '|') | Should -Match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments',"
     }
     $runbook = @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks')[0]
-    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 9
+    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 8
     @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
   }
 }

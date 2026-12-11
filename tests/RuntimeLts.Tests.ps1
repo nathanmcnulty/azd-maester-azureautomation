@@ -5,11 +5,12 @@ Describe 'Automation PowerShell 7.6 / .NET 10 baseline' {
     }
 
     It 'uses a distinct 7.6 runtime environment and binds the runbook to it' {
-        $bicep | Should -Match "var runtimeEnvironmentName = 'PowerShell-76-Maester'"
+        $bicep | Should -Match "param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester-300'"
+        $bicep | Should -Match 'var runtimeEnvironmentName = automationRuntimeEnvironmentName'
         $bicep | Should -Match "resource runtime76 '[^']+/runtimeEnvironments@[^']+' = \{[\s\S]*?runtime: \{\s*language: 'PowerShell'\s*version: '7\.6'"
         $bicep | Should -Match 'runtimeEnvironment: runtime76\.name'
         $bicep | Should -Not -Match 'runtime74|PowerShell-74-Maester|version: ''7\.4'''
-        ([regex]::Matches($bicep, 'parent: runtime76')).Count | Should -Be 9
+        ([regex]::Matches($bicep, 'parent: runtime76')).Count | Should -Be 8
     }
 
     It 'advertises the supported baseline without rewriting historical package observations' {

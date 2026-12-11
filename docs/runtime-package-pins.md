@@ -19,14 +19,15 @@ same date. No Maester or Graph runbook execution was performed for this lock.
 | Package | Exact version | SHA-256 of `.nupkg` |
 | --- | --- | --- |
 | Az.Accounts | 5.5.3 | `5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615` |
-| Maester | 2.2.0 | `8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C` |
-| Pester | 6.2.0 | `E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239` |
+| Maester | 3.0.0 | `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10` |
 | NuGet | 1.3.3 | `FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033` |
 | PackageManagement | 1.4.8.1 | `7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E` |
 | PowerShellGet | 2.2.5 | `6B8CEBF2A464EAEB31B0A6D627355C30D9D1899DBA0CE3BDD0D4E7AFCA148673` |
 | Microsoft.Graph.Authentication | 2.41.0 | `42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD` |
 | ExchangeOnlineManagement | 3.10.1 | `545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3` |
 | MicrosoftTeams | 8.0.0 | `6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882` |
+
+`Pester` is intentionally excluded for native Maester 3.0.0. For paired rollback to effective Maester 2.2.0, retain `PowerShell-76-Maester` with `Maester 2.2.0` (`8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C`) and `Pester 6.2.0` (`E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239`).
 
 The Exchange and Teams package resources are conditional on their respective
 feature flags. A future update requires confirming compatibility, downloading
@@ -43,8 +44,10 @@ attached.
 
 ## Hosted runtime baseline
 
-The template selects `PowerShell-76-Maester` with PowerShell 7.6 on .NET 10 LTS
-and the nine exact package versions and hashes above. Package-import
+The template defaults to `PowerShell-76-Maester-300` (configurable via `AUTOMATION_RUNTIME_ENVIRONMENT_NAME`, keeping any existing `PowerShell-76-Maester` 2.2.0 runtime intact for rollback) with PowerShell 7.6 on .NET 10 LTS
+and the eight exact package versions and hashes above. Package-import
 observations do not establish runbook execution on this runtime. Microsoft documents
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);
 [PowerShell 7.6 uses .NET 10 LTS](https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
+
+See [Maester 3.0.0 qualification](maester-3-qualification.md) and the [disposable `sub-patriot-lab` acceptance plan](maester-3-lab-acceptance.md).

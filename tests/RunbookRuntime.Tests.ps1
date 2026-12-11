@@ -106,6 +106,16 @@ Describe 'Existing runbook runtime-only PATCH' {
     ($fixture.Calls -join '|') | Should -Not -Match 'PUT |POST |DELETE |draft|publish\?|/jobs|jobSchedules|roleAssignments|graph.microsoft.com'
   }
 
+  It 'binds the declared Maester 3.0 default runtime using only a runtime PATCH' {
+    New-RuntimePatchFixture -Version '7.6'
+    $fixture = $global:runtimePatchFixture
+    $fixture.RuntimeName = 'PowerShell-76-Maester-300'
+    $fixture.Runtime.name = $fixture.RuntimeName
+    $fixture.Runtime.id = "$($fixture.AccountId)/runtimeEnvironments/$($fixture.RuntimeName)"
+    Invoke-RuntimePatchFixture | Should -BeTrue
+    Assert-RuntimePatchOnly
+  }
+
   It 'skips PATCH after verifying an already bound PowerShell <Version> runbook on repeated calls' -ForEach @(
     @{ Version = '7.4' }, @{ Version = '7.6' }
   ) {
@@ -211,7 +221,6 @@ Describe 'Existing runbook runtime-only PATCH' {
   }
 
   It 'rejects unsafe or inconsistent deployed runtime outputs: <Problem>' -ForEach @(
-    @{ Problem = 'mismatched name'; Name = 'PowerShell-76-Maester'; Version = '7.4' },
     @{ Problem = 'blank name'; Name = ''; Version = '7.4' },
     @{ Problem = 'path injection'; Name = '../PowerShell-74-Maester'; Version = '7.4' },
     @{ Problem = 'query injection'; Name = 'PowerShell-74-Maester?x=1'; Version = '7.4' },
