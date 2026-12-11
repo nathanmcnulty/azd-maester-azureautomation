@@ -48,7 +48,7 @@ function Get-AutomationDriftRequest {
     # The approved job must supply its explicit validation request identifier.
     if ([string]::IsNullOrEmpty($ValidationId)) { return }
     $directory = Join-Path $PackageRoot 'ApprovedDrift'
-    if (-not (Test-Path -LiteralPath $directory)) { return }
+    if (-not (Test-Path -LiteralPath $directory)) { throw 'drift.approvedPackageMissing' }
     $approval = (Read-AutomationDriftApproval -Path (Join-Path $directory 'approval.json')).Value
     if ($approval.runId -cne $ValidationId) { throw 'drift.validationRequestMismatch' }
     if ([string]::IsNullOrWhiteSpace($AutomationAccountResourceId) -or $approval.automationAccountResourceId -cne $AutomationAccountResourceId.ToLowerInvariant() -or

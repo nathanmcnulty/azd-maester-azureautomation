@@ -309,6 +309,13 @@ Describe 'Automation package approval and validation request binding' {
         }
     }
 
+    It 'fails a selected drift request when the approved package is absent' {
+        $f = New-AutomationApprovalFixture
+        { Get-AutomationDriftRequest -PackageRoot $f.Arguments.PackageRoot -ValidationId $f.Fixture.Args.RunId } |
+            Should -Throw '*drift.approvedPackageMissing*'
+        Get-AutomationDriftRequest -PackageRoot $f.Arguments.PackageRoot | Should -BeNullOrEmpty
+    }
+
     It 'copies only checked bytes and requires the exact validation request and host' {
         $f = New-AutomationApprovalFixture
         $parameters = $f.Arguments
