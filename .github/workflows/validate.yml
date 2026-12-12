@@ -38,8 +38,9 @@ jobs:
         run: |
           Import-Module Pester -RequiredVersion 6.2.0 -Force
           $result = Invoke-Pester -Path ./tests -CI -PassThru
-          if ($result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
-              $result.FailedCount -ne 0 -or $result.SkippedCount -ne 0 -or
+          if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+              $result.FailedCount -ne 0 -or $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
+              $result.SkippedCount -ne 0 -or
               $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
             throw 'Every registered repository test must pass.'
           }
