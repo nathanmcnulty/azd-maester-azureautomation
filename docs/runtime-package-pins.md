@@ -11,10 +11,18 @@ managed identity connects to Graph; an enabled optional package is verified
 before its service connection and before Maester runs. These hashes establish
 byte integrity, not publisher authentication.
 
-Versions were observed in the succeeded `PowerShell-74-Maester` runtime package
-resources in the selected lab on 2026-10-03. Package hashes were then computed
-from `https://www.powershellgallery.com/api/v2/package/<name>/<version>` on the
-same date. No Maester or Graph runbook execution was performed for this lock.
+The 2026-10-03 package observations and PowerShell Gallery SHA-256 collection
+documented the historical Maester 2.2.0 and Pester 6.2.0 lock. The lab observations
+came from succeeded `PowerShell-74-Maester` package resources and covered package
+import only.[^october-lock] The [pre-promotion main lock][main-lock] retained
+those pins for `PowerShell-76-Maester`.
+
+The Maester 3.0.0 pin below comes from the 2026-12-02 characterization of the
+exact PowerShell Gallery package in the
+[main offline qualification](maester-3-main-offline-qualification.md).
+The [#56 promotion qualification](maester-3-qualification.md) records the local
+rehearsal with verified package bytes. Live native acceptance remains open
+under the [lab acceptance plan](maester-3-lab-acceptance.md).
 
 | Package | Exact version | SHA-256 of `.nupkg` |
 | --- | --- | --- |
@@ -45,8 +53,11 @@ attached.
 ## Hosted runtime baseline
 
 The template defaults to `PowerShell-76-Maester-300` (configurable via `AUTOMATION_RUNTIME_ENVIRONMENT_NAME`, keeping any existing `PowerShell-76-Maester` 2.2.0 runtime intact for rollback) with PowerShell 7.6 on .NET 10 LTS
-and the eight exact package versions and hashes above. Package-import
-observations do not establish runbook execution on this runtime. Microsoft documents
+and the eight exact package versions and hashes above. The earlier Azure
+Automation stack reported PowerShell `7.6.0-preview.5` on .NET 10.0.9, as
+recorded in the [main offline qualification](maester-3-main-offline-qualification.md#exact-package-and-host).
+Live runbook execution on the candidate runtime is part of the acceptance plan.
+Microsoft documents
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);
 [PowerShell 7.6 uses .NET 10 LTS](https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
 
@@ -57,3 +68,7 @@ listed for paired rollback. This was a nine-package lock. The
 uses that baseline's importer and substitutes Maester 3.0.0 locally.
 
 See [Maester 3.0.0 qualification](maester-3-qualification.md) and the [disposable `sub-patriot-lab` acceptance plan](maester-3-lab-acceptance.md).
+
+[^october-lock]: [October 3 package-lock record](https://github.com/nathanmcnulty/azd-maester-azureautomation/blob/c50ed1f9f5ce34d2567b2708e86fd54998328661/docs/runtime-package-pins.md#L14-L17).
+
+[main-lock]: https://github.com/nathanmcnulty/azd-maester-azureautomation/blob/fa3b09d41e6f58e4d0ef66c3970200b9161cd162/docs/runtime-package-pins.md
