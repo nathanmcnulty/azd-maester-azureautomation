@@ -50,4 +50,10 @@ observations do not establish runbook execution on this runtime. Microsoft docum
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);
 [PowerShell 7.6 uses .NET 10 LTS](https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
 
+The pre-promotion main template used `PowerShell-76-Maester` with the seven
+shared package pins in the table and the Maester 2.2.0 and Pester 6.2.0 pins
+listed for paired rollback. This was a nine-package lock. The
+[main offline characterization](maester-3-main-offline-qualification.md)
+uses that baseline's importer and substitutes Maester 3.0.0 locally.
+
 See [Maester 3.0.0 qualification](maester-3-qualification.md) and the [disposable `sub-patriot-lab` acceptance plan](maester-3-lab-acceptance.md).

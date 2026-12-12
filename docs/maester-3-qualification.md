@@ -51,6 +51,15 @@ Run from an isolated local PowerShell 7.6 / .NET 10 process using a directory co
 pwsh -NoProfile -File ./tests/fixtures/Invoke-Maester3Qualification.ps1 -PackageDirectory /path/to/packages
 ```
 
-The synthetic real-package fixture has a separate baseline failure at the assertion that the native exception and unavailable Pester are distinct errors and the native exception has a skipped JUnit testcase. This was reproduced from a fresh `git archive e30c9f362be94ef90aaf31a152c92310dbad838b scripts tests` with the same pinned package directory. The Minimal selection changes do not alter that fixture or the native-error publication gate.
+A historical rehearsal of baseline `e30c9f362be94ef90aaf31a152c92310dbad838b`
+reported a failure at the assertion that the native exception and unavailable
+Pester are distinct errors and the native exception has a skipped JUnit
+testcase. That result was reproduced at the time from a fresh
+`git archive e30c9f362be94ef90aaf31a152c92310dbad838b scripts tests` with the
+pinned package directory. The failure was not reproduced in the retained
+current verified-package rehearsals. The #56 promotion harness and the
+[separate #55 main-baseline harness](maester-3-main-offline-qualification.md)
+both passed with the verified Maester, Az.Accounts, and Graph Authentication
+packages in independent offline processes.
 
 Offline tests and the local harness qualify package verification, discovery, native/missing-Pester failure gates, typed receipts, Graph consent planning, and paired rollback mechanics. Live Azure Automation host import, managed-identity Graph execution, Blob/Kudu delivery, and live rollback remain gated on the disposable `sub-patriot-lab` acceptance run.
