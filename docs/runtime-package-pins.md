@@ -12,9 +12,9 @@ before its service connection and before Maester runs. These hashes establish
 byte integrity, not publisher authentication.
 
 The 2026-10-03 package observations and PowerShell Gallery SHA-256 collection
-documented the historical Maester 2.2.0 and Pester 6.2.0 lock. The lab observations
-came from succeeded `PowerShell-74-Maester` package resources and covered package
-import only.[^october-lock] The [pre-promotion main lock][main-lock] retained
+documented the historical Maester 2.2.0 and Pester 6.2.0 lock.
+Versions were observed in the succeeded `PowerShell-74-Maester` package resources.
+The observations covered package import only.[^october-lock] The [pre-promotion main lock][main-lock] retained
 those pins for `PowerShell-76-Maester`.
 
 The Maester 3.0.0 pin below comes from the 2026-12-02 characterization of the
