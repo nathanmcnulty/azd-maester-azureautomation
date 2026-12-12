@@ -1,6 +1,6 @@
 Describe 'Maester runner result boundary' {
   AfterAll {
-    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD') {
+    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD', 'RUNNER_TEST_DRIFT_DEFAULT') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
@@ -13,14 +13,20 @@ Describe 'Maester runner result boundary' {
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
     $harness = @'
+Import-Module Pester -RequiredVersion 6.2.0 -Force
 $ErrorActionPreference = 'Continue'
 $maesterInvokeParameters = @{}
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
+$testsPath = $tempRoot
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
 function Write-Step { param([string] $Message) }
 function Invoke-Maester {
+  if ($env:RUNNER_TEST_DRIFT_DEFAULT -eq '1') {
+    if ($null -ne [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')) { throw 'Ordinary run inherited a drift input path.' }
+    if ($maesterInvokeParameters.PesterConfiguration.Run.ExcludePath.Value -notcontains (Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) { throw 'Ordinary run did not exclude MT1060.' }
+  }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
   if ($env:RUNNER_TEST_MODE -eq 'result') {
     Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
@@ -38,6 +44,32 @@ function Set-BlobContent {
 '@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
     $harnessPath = Join-Path $TestDrive 'runner-harness.ps1'
     Set-Content -LiteralPath $harnessPath -Value $harness
+  }
+
+  It 'ignores inherited drift input in an ordinary job and restores its previous value' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'ordinary'
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $env:RUNNER_TEST_DRIFT_DEFAULT = '1'
+    $prior = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    try {
+      $env:MAESTER_FOLDER_DRIFT = 'ambient-fixture'
+      $output = & pwsh -NoProfile -Command "& '$harnessPath'; if (`$env:MAESTER_FOLDER_DRIFT -cne 'ambient-fixture') { throw 'Ambient state changed.' }" 2>&1
+      $LASTEXITCODE | Should -Be 0 -Because ($output -join ' ')
+      $output -join ' ' | Should -Match 'RUNNER_SUCCESS'
+    }
+    finally {
+      $env:RUNNER_TEST_DRIFT_DEFAULT = $null
+      $restore = if ($null -eq $prior) { [Management.Automation.Language.NullString]::Value } else { $prior }
+      [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restore, 'Process')
+    }
+  }
+
+  It 'rejects a drift request on the ordinary runbook before connecting' {
+    { & $runnerPath -ApprovedDriftValidationId '00000000-0000-0000-0000-000000000001' } |
+      Should -Throw '*explicitApprovedRequestRequired*'
   }
 
   It 'exits nonzero and never creates success HTML when Invoke-Maester throws' {

@@ -1,6 +1,6 @@
 BeforeDiscovery {
   $repoRoot = Split-Path $PSScriptRoot -Parent
-  $grantTargets = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Filter 'Grant-MaesterGraphPermissions.ps1' | ForEach-Object {
+  $grantTargets = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -Recurse -File -Filter 'Grant-MaesterGraphPermissions.ps1' | ForEach-Object {
     @{ hooksRoot = $_.Directory.FullName; targetName = [IO.Path]::GetRelativePath($repoRoot, $_.FullName) }
   })
 }
