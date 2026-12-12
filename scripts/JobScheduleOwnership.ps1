@@ -408,7 +408,7 @@ function Update-MaesterExistingRunbookRuntime {
   # never from an ambient override or the runbook's current binding.
   if ($ExpectedRuntimeName -isnot [string] -or $ExpectedRuntimeVersion -isnot [string] -or
       $ExpectedRuntimeVersion -cnotmatch '^[0-9]+\.[0-9]+$' -or
-      $ExpectedRuntimeName -cne "PowerShell-$($ExpectedRuntimeVersion.Replace('.', ''))-Maester") {
+      $ExpectedRuntimeName -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*\z') {
     throw 'The deployment runtime name/version outputs are missing or inconsistent.'
   }
   $runtimeId = "$ExpectedAccountId/runtimeEnvironments/$ExpectedRuntimeName"

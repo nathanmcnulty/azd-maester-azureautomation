@@ -20,7 +20,13 @@ param(
 
   [Parameter(Mandatory = $false)]
   [ValidateSet('Minimal', 'Extended')]
-  [string]$PermissionProfile = 'Extended'
+  [string]$PermissionProfile = 'Extended',
+
+  [Parameter(Mandatory = $false)]
+  [switch]$PlanOnly,
+
+  [Parameter(Mandatory = $false)]
+  [string]$ApprovedGraphPlanHash
 )
 
 Set-StrictMode -Version Latest
@@ -113,6 +119,31 @@ if ($preserveAccessValue -notin @('true', 'false')) {
 }
 $preserveExistingAccess = $preserveAccessValue -eq 'true'
 
+if (-not $PSBoundParameters.ContainsKey('PlanOnly')) {
+  if ($null -ne $env:MAESTER_PLAN_ONLY -and
+      $controlValues.ContainsKey('MAESTER_PLAN_ONLY') -and
+      $env:MAESTER_PLAN_ONLY -ine [string]$controlValues['MAESTER_PLAN_ONLY']) {
+    throw 'The process MAESTER_PLAN_ONLY differs from the selected azd environment.'
+  }
+  $planOnlyValue = if ($controlValues.ContainsKey('MAESTER_PLAN_ONLY')) {
+    [string]$controlValues['MAESTER_PLAN_ONLY']
+  } elseif ($null -ne $env:MAESTER_PLAN_ONLY) {
+    $env:MAESTER_PLAN_ONLY
+  } else { 'false' }
+  if ($planOnlyValue -notin @('true', 'false')) {
+    throw 'MAESTER_PLAN_ONLY must be true or false.'
+  }
+  $PlanOnly = $planOnlyValue -eq 'true'
+}
+if (-not $PSBoundParameters.ContainsKey('ApprovedGraphPlanHash')) {
+  if ($controlValues.ContainsKey('MAESTER_APPROVED_GRAPH_PLAN_HASH') -and -not [string]::IsNullOrWhiteSpace([string]$controlValues['MAESTER_APPROVED_GRAPH_PLAN_HASH'])) {
+    $ApprovedGraphPlanHash = ([string]$controlValues['MAESTER_APPROVED_GRAPH_PLAN_HASH']).Trim()
+  }
+  elseif ($env:MAESTER_APPROVED_GRAPH_PLAN_HASH) {
+    $ApprovedGraphPlanHash = $env:MAESTER_APPROVED_GRAPH_PLAN_HASH.Trim()
+  }
+}
+
 Write-Host 'Running postprovision setup...'
 
 $setupParams = @{
@@ -130,8 +161,18 @@ if ($SecurityGroupObjectId) {
 if ($SecurityGroupDisplayName) {
   $setupParams['SecurityGroupDisplayName'] = $SecurityGroupDisplayName
 }
+if ($PlanOnly) {
+  $setupParams['PlanOnly'] = $true
+}
+if (-not [string]::IsNullOrWhiteSpace($ApprovedGraphPlanHash)) {
+  $setupParams['ApprovedGraphPlanHash'] = $ApprovedGraphPlanHash
+}
 
-& "$PSScriptRoot\Setup-PostDeploy.ps1" @setupParams
+$setupResult = & "$PSScriptRoot\Setup-PostDeploy.ps1" @setupParams
+if ($PlanOnly) {
+  Write-Host 'PlanOnly mode completed without any Azure, Graph, validation, or summary writes.'
+  return $setupResult
+}
 
 $easyAuthAppObjectId = 'n/a'
 $easyAuthAppClientIdFromEnv = 'n/a'

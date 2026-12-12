@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [Parameter(Mandatory = $false)]
   [string]$SubscriptionId,
@@ -32,7 +32,16 @@ param(
   [switch]$IncludeAzure,
 
   [Parameter(Mandatory = $false)]
-  [string[]]$AzureScopes
+  [string[]]$AzureScopes,
+
+  [Parameter(Mandatory = $false)]
+  [switch]$IncludeMailSend,
+
+  [Parameter(Mandatory = $false)]
+  [switch]$PlanOnly,
+
+  [Parameter(Mandatory = $false)]
+  [string]$ApprovedGraphPlanHash
 )
 
 Set-StrictMode -Version Latest
@@ -43,6 +52,7 @@ Set-Location $projectRoot
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-Helpers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Maester-GraphConsent.psm1') -Force
 
 
 # ──────────────────────────────────────────────
@@ -94,6 +104,12 @@ if (-not $PSBoundParameters.ContainsKey('IncludeTeams')) {
 }
 if (-not $PSBoundParameters.ContainsKey('IncludeAzure')) {
   $IncludeAzure = ConvertTo-BoolOrDefault -Value $env:INCLUDE_AZURE -Default $false
+}
+if (-not $PSBoundParameters.ContainsKey('IncludeMailSend')) {
+  $IncludeMailSend = ConvertTo-BoolOrDefault -Value $env:INCLUDE_MAIL_SEND -Default $false
+}
+if (-not $PSBoundParameters.ContainsKey('ApprovedGraphPlanHash') -and $env:MAESTER_APPROVED_GRAPH_PLAN_HASH) {
+  $ApprovedGraphPlanHash = $env:MAESTER_APPROVED_GRAPH_PLAN_HASH.Trim()
 }
 
 if (-not $PSBoundParameters.ContainsKey('AzureScopes')) {
@@ -196,6 +212,7 @@ $ownershipParameters = @{
   AdoptJobScheduleId = [string]$deploymentValues['AUTOMATION_ADOPT_JOB_SCHEDULE_ID']
 }
 
+$runbookName = 'maester-runbook'
 function Get-MaesterPostDeployAutomationState {
   # Never interpret an unreadable, malformed, or truncated inventory as absence.
   $account = Resolve-MaesterMainDeploymentTarget -EnvironmentValues $deploymentValues `
@@ -225,7 +242,11 @@ function Get-MaesterPostDeployAutomationState {
   $resources = Assert-MaesterExistingAutomationResources -ExpectedAccountId $expectedAutomationAccountId `
     -Account $account -JobSchedules $inventories['jobSchedules'] -Schedules $inventories['schedules'] `
     -Runbooks $inventories['runbooks'] -Ownership $ownership -RequireExisting:$preserveExistingAccess
-  return [pscustomobject]@{ Account = $account; Resources = $resources }
+  return [pscustomobject]@{
+    Account = $account
+    Resources = $resources
+    RunbookIsScheduled = @($inventories['jobSchedules'] | Where-Object { $_.properties.runbook.name -ieq $runbookName }).Count -gt 0
+  }
 }
 
 # Complete all exact-target, ownership, and live-child checks before any write.
@@ -241,10 +262,114 @@ if ($null -ne $existingResourcesValue -and
     (($existingResourcesValue -eq 'true') -ne $existingAutomationResources)) {
   throw 'The live Automation resources differ from the verified preprovision state.'
 }
-if ($preserveExistingAccess) {
+$runbookContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
+$armApiVersion = '2024-10-23'
+$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+$contentUri = "$expectedAutomationAccountId/runbooks/$runbookName/content?api-version=$armApiVersion"
+
+# Verify source before consent, storage role assignments, or setup receipts.
+# A disabled schedule still has an association and publication can rotate its ID.
+$publishLocalContent = -not $initialAutomationState.RunbookIsScheduled
+if (-not $publishLocalContent) {
+  $originalContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
+  $normalizedOriginalContent = $originalContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
+  $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
+  Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
+  if ($normalizedOriginalContent -cne $expectedRunbookContent) {
+    $publicationBlocker = Get-MaesterScheduledPublicationBlocker
+    if ($PlanOnly) {
+      Write-Warning "Apply is blocked. $publicationBlocker"
+    }
+    elseif ($preserveExistingAccess) {
+      throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. $publicationBlocker"
+    }
+    else {
+      throw $publicationBlocker
+    }
+  }
+}
+
+if ($PlanOnly) {
+  $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
+    param($method, $uri, $tenant)
+    Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
+  }
+  $consentPlan = New-MaesterGraphConsentPlan `
+    -TenantId $TenantId `
+    -PrincipalObjectId $principalId `
+    -PermissionProfile $PermissionProfile `
+    -IncludeMailSend:$IncludeMailSend `
+    -ExistingRoleValues $graphInventory.PreExistingRoleValues `
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId `
+    -ExistingAssignments @($graphInventory.PreExistingAssignments)
+  Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
+  if ($preserveExistingAccess) {
+    Write-Host "Graph consent plan generated in preservation mode (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write (including runtime PATCH and runbook publish)."
+  }
+  else {
+    Write-Host "Graph consent plan generated (planHash: $($consentPlan.planHash)). PlanOnly mode stops before any write."
+  }
+  return $consentPlan
+}
+elseif ($preserveExistingAccess) {
   Write-Host 'Verified existing Automation deployment; preserving all permissions, setup receipts, and Easy Auth settings.'
 }
 else {
+  # ──────────────────────────────────────────────
+  # Compute and verify Graph consent plan BEFORE any write
+  # ──────────────────────────────────────────────
+
+  # Never infer Mail.Send from MAIL_RECIPIENT; require explicit IncludeMailSend opt-in.
+  $requireGraphConsentPlan = -not [string]::IsNullOrWhiteSpace($ApprovedGraphPlanHash) -or
+    (ConvertTo-BoolOrDefault -Value $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN -Default $true)
+  $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
+    param($method, $uri, $tenant)
+    Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
+  }
+  $consentPlan = New-MaesterGraphConsentPlan `
+    -TenantId $TenantId `
+    -PrincipalObjectId $principalId `
+    -PermissionProfile $PermissionProfile `
+    -IncludeMailSend:$IncludeMailSend `
+    -ExistingRoleValues $graphInventory.PreExistingRoleValues `
+    -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId `
+    -ExistingAssignments @($graphInventory.PreExistingAssignments)
+  if ($requireGraphConsentPlan) {
+    Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
+    Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
+  }
+
+  $rawPendingIntent = ([string]$deploymentValues['GRAPH_PENDING_APPROLE_INTENT']).Trim()
+  $pendingResponseId = ''
+  if ($rawPendingIntent) {
+    try {
+      $pendingIntent = ConvertFrom-Json -InputObject $rawPendingIntent -AsHashtable -ErrorAction Stop
+    }
+    catch {
+      throw 'Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT is malformed and must be inspected before retrying.'
+    }
+    if ($pendingIntent -isnot [System.Collections.IDictionary] -or
+        [string]$pendingIntent['tenantId'] -ine $TenantId -or
+        [string]$pendingIntent['principalObjectId'] -ine $principalId -or
+        [string]$pendingIntent['resourceServicePrincipalId'] -ine $graphInventory.ResourceServicePrincipalId -or
+        [string]::IsNullOrWhiteSpace([string]$pendingIntent['appRoleId'])) {
+      throw 'Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT does not match the current tenant, principal, Graph resource, or role.'
+    }
+    $pendingResponseId = $pendingIntent['responseAssignmentId']
+    if ($pendingResponseId -isnot [string] -or $pendingResponseId -cnotmatch '^[^;|\s]+\z') {
+      throw 'Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT has no durable POST response assignment ID. Inspect the original attempt before retrying.'
+    }
+    # Graph inventory is already filtered to this principal and resource. Require the
+    # exact response ID and role to be visible before clearing the intent.
+    $responseMatches = @($graphInventory.PreExistingAssignments | Where-Object {
+      [string]$_.id -ceq $pendingResponseId -and [string]$_.appRoleId -ceq [string]$pendingIntent['appRoleId']
+    })
+    if ($responseMatches.Count -ne 1) {
+      throw "Graph ownership reconciliation blocked: GRAPH_PENDING_APPROLE_INTENT response ID '$pendingResponseId' did not match exactly one live assignment for the recorded role. Retry after confirming the exact assignment."
+    }
+  }
+
   # ──────────────────────────────────────────────
   # Storage Blob Data Reader for signed-in user
   # ──────────────────────────────────────────────
@@ -296,17 +421,95 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_MI_PRINCIPAL_ID' -Value $principalId
 
   # ──────────────────────────────────────────────
-  # Grant Graph API permissions
+  # Grant Graph API permissions (exact approved delta only via local adapter)
+  # Preserve tracked created assignment ownership across retries and no-op reruns
+  # for the same tenant, principal, and Microsoft Graph resource SP.
   # ──────────────────────────────────────────────
 
-  $mailRecipientForGraph = if ($env:MAIL_RECIPIENT) { $env:MAIL_RECIPIENT.Trim() } else { '' }
-  $includeMailSend = -not [string]::IsNullOrWhiteSpace($mailRecipientForGraph)
+  $priorCreatedIds = @()
+  $storedOwnerTenant = [string]$deploymentValues['GRAPH_OWNERSHIP_TENANT_ID']
+  $storedOwnerPrincipal = [string]$deploymentValues['GRAPH_OWNERSHIP_PRINCIPAL_ID']
+  $storedOwnerResource = [string]$deploymentValues['GRAPH_OWNERSHIP_RESOURCE_SP_ID']
+  $sameOwnershipScope = (
+    ($storedOwnerTenant -ieq $TenantId) -and
+    ($storedOwnerPrincipal -ieq $principalId) -and
+    ($storedOwnerResource -ieq $graphInventory.ResourceServicePrincipalId)
+  )
+  if (-not $sameOwnershipScope -and
+      [string]::IsNullOrWhiteSpace($storedOwnerTenant) -and
+      [string]::IsNullOrWhiteSpace($storedOwnerPrincipal) -and
+      [string]::IsNullOrWhiteSpace($storedOwnerResource) -and
+      ([string]$deploymentValues['AUTOMATION_MI_PRINCIPAL_ID'] -ieq $principalId) -and
+      ([string]$deploymentValues['AZURE_TENANT_ID'] -ieq $TenantId)) {
+    $sameOwnershipScope = $true
+  }
 
-  & (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') `
-    -TenantId $TenantId `
-    -PrincipalObjectId $principalId `
-    -PermissionProfile $PermissionProfile `
-    -IncludeMailSend $includeMailSend
+  $rawPriorCreated = ([string]$deploymentValues['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']).Trim()
+  if ($sameOwnershipScope -and -not [string]::IsNullOrWhiteSpace($rawPriorCreated)) {
+    if ($rawPriorCreated.StartsWith('[')) {
+      try {
+        $parsedPrior = ConvertFrom-Json -InputObject $rawPriorCreated -ErrorAction Stop
+        $priorCreatedIds = @($parsedPrior | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+      }
+      catch {
+        $priorCreatedIds = @()
+      }
+    }
+    else {
+      $priorCreatedIds = @($rawPriorCreated -split ';' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    }
+  }
+
+  $liveAssignmentIds = @($graphInventory.PreExistingAssignmentIds)
+  # Keep prior ownership when Graph temporarily omits a tracked assignment.
+  $carriedCreatedAssignmentIds = @($priorCreatedIds + $pendingResponseId | Where-Object { $_ } | Sort-Object -Unique)
+  $graphPreExistingAssignmentIds = @($liveAssignmentIds | Where-Object { $_ -notin $carriedCreatedAssignmentIds } | Sort-Object -Unique)
+  $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds)
+
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_TENANT_ID' -Value $TenantId
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_PRINCIPAL_ID' -Value $principalId
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_OWNERSHIP_RESOURCE_SP_ID' -Value $graphInventory.ResourceServicePrincipalId
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS' -Values @($graphPreExistingAssignmentIds)
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($graphCreatedAssignmentIds)
+  if ($pendingResponseId) {
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ''
+  }
+
+  if (@($consentPlan.missing).Count -gt 0) {
+    $grantResult = Invoke-MaesterApprovedGraphGrants `
+      -TenantId $TenantId `
+      -PrincipalObjectId $principalId `
+      -Plan $consentPlan `
+      -ApprovedPlanHash $ApprovedGraphPlanHash `
+      -RequireApproval:$requireGraphConsentPlan `
+      -ExpectedPreExistingAssignments @($graphInventory.PreExistingAssignments) `
+      -InvokeRequest {
+        param($method, $uri, $tenant, $body)
+        if ($method -eq 'POST') {
+          Invoke-GraphRestRequest -Method POST -Uri $uri -TenantId $tenant -Body $body
+        }
+        else {
+          Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
+        }
+      } `
+      -OnBeforeAssignmentPost {
+        param($intent)
+        Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ($intent | ConvertTo-Json -Depth 5 -Compress)
+      } `
+      -OnAssignmentCreated {
+        param($createdIdsSoFar, $responseReceipt)
+        Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ($responseReceipt | ConvertTo-Json -Depth 5 -Compress)
+        $combined = @($carriedCreatedAssignmentIds + @($createdIdsSoFar) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+        Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -Values @($combined)
+        Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'GRAPH_PENDING_APPROLE_INTENT' -Value ''
+      }
+    if ($null -ne $grantResult -and $grantResult.PSObject.Properties['CreatedAssignmentIds']) {
+      $graphCreatedAssignmentIds = @($carriedCreatedAssignmentIds + @($grantResult.CreatedAssignmentIds) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+    }
+  }
+  else {
+    Write-Host 'All reviewed Microsoft Graph permissions are already assigned; no Graph app role assignments were created.'
+  }
 
   Write-Host "Automation account '$automationAccountName' managed identity is configured for Maester Graph permissions."
 
@@ -513,35 +716,39 @@ else {
 # Publish runbook to Automation Account
 # ──────────────────────────────────────────────
 
-$runbookContentPath = Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAutomationRunbook.ps1'
-if (-not (Test-Path -Path $runbookContentPath)) {
-  throw "Runbook content file was not found: $runbookContentPath"
-}
+function Assert-MaesterPublicationTargetUnscheduled {
+  param([string]$Operation)
 
-$runbookName = 'maester-runbook'
-$runbookContent = Get-Content -Path $runbookContentPath -Raw
-$armApiVersion = '2024-10-23'
-
-$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-$contentUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/content?api-version=$armApiVersion"
-$publishLocalContent = $true
-if ($existingAutomationResources) {
-  $originalContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
-  $normalizedOriginalContent = $originalContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
-  $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
-  $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
-  Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
-  $publishLocalContent = $normalizedOriginalContent -cne $expectedRunbookContent
-  if ($preserveExistingAccess -and $publishLocalContent) {
-    throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. Reconcile the runbook before upgrading."
+  $uri = "https://management.azure.com$expectedAutomationAccountId/jobSchedules?api-version=2023-11-01"
+  try {
+    $inventory = Invoke-RestMethod -Method GET -Uri $uri -Headers $armHeaders
+    Assert-MaesterCompleteInventory -Response $inventory -Name 'jobSchedules'
+    foreach ($association in $inventory.value) {
+      Assert-MaesterJobScheduleIdentity -ExpectedAccountId $expectedAutomationAccountId `
+        -ExpectedJobScheduleId $association.properties.jobScheduleId -JobSchedule $association
+      $linkedRunbook = $association.properties.runbook.name
+      if ($linkedRunbook -isnot [string] -or [string]::IsNullOrWhiteSpace($linkedRunbook)) {
+        throw 'The association inventory contains an unreadable runbook link.'
+      }
+      if ($linkedRunbook -ieq $runbookName) {
+        throw "Runbook '$runbookName' has an existing jobSchedule association."
+      }
+    }
+  }
+  catch {
+    throw "Cannot verify that publication target '$runbookName' is unscheduled before ${Operation}: $($_.Exception.Message)"
   }
 }
+
+# ARM inventory reads and runbook writes do not share a transaction. Operators
+# must exclude concurrent scheduling writers throughout publication.
 if ($publishLocalContent) {
   $draftUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/draft/content?api-version=$armApiVersion"
+  Assert-MaesterPublicationTargetUnscheduled -Operation 'draft upload'
   Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$draftUri" -Headers $armHeaders -Body $runbookContent -ContentType 'text/powershell' | Out-Null
   Write-Host "Uploaded draft content for runbook '$runbookName'."
-
   $publishUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/publish?api-version=$armApiVersion"
+  Assert-MaesterPublicationTargetUnscheduled -Operation 'publish'
   Invoke-RestMethod -Method POST -Uri "https://management.azure.com$publishUri" -Headers $armHeaders -Body '{}' -ContentType 'application/json' | Out-Null
   Write-Host "Published runbook '$runbookName' with local script content."
 }
@@ -778,10 +985,8 @@ if ($webApp -and -not $preserveExistingAccess) {
 
 # The infrastructure creates the weekly schedule without an association. Attach it
 # only after the locally maintained runbook has replaced the pinned seed content.
-$expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
 $publishedLocalRunbook = $false
 $runbookResourceUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName`?api-version=$armApiVersion"
-$contentUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/runbooks/$runbookName/content?api-version=$armApiVersion"
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
   $runbookResource = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$runbookResourceUri" -Headers $armHeaders
   if ($runbookResource.properties.state -eq 'Published') {
@@ -799,7 +1004,8 @@ if (-not $publishedLocalRunbook) { throw 'Local Maester runbook publication was 
 # draft even without content. Rebind only through the documented direct PATCH,
 # after fresh exact ownership/linkage and published/local content verification.
 if ($existingAutomationResources) {
-  $beforeRuntimeState = Get-MaesterPostDeployAutomationState
+  try { $beforeRuntimeState = Get-MaesterPostDeployAutomationState }
+  catch { throw "Automation preservation before the runtime PATCH: $($_.Exception.Message)" }
   if (-not $beforeRuntimeState.Resources.Existing -or
       (ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeState.Resources.JobSchedule.properties) -cne $originalAssociationProperties -or
       (ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
@@ -822,7 +1028,8 @@ if ($existingAutomationResources) {
 
 # Re-read all children after publication, before touching any association. Existing
 # associations are read back only, retaining custom parameters, runOn, and IDs.
-$finalAutomationState = Get-MaesterPostDeployAutomationState
+try { $finalAutomationState = Get-MaesterPostDeployAutomationState }
+catch { throw "Automation preservation after the runtime binding step: $($_.Exception.Message)" }
 if ([bool]$finalAutomationState.Resources.Existing -ne $existingAutomationResources) {
   throw 'The Automation association changed during postdeployment; refusing to recreate or overwrite it.'
 }

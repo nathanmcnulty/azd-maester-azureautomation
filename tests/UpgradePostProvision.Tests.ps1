@@ -1,23 +1,34 @@
-BeforeAll {
+﻿BeforeAll {
   $script:repoRoot = Split-Path -Parent $PSScriptRoot
+  Import-Module (Join-Path $script:repoRoot 'scripts/Maester-GraphConsent.psm1') -Force
   function Import-UpgradeFixture {
     param([switch]$Wrapper)
     $root = Join-Path $TestDrive ([guid]::NewGuid().ToString())
     $scripts = Join-Path $root 'scripts'
     New-Item -ItemType Directory -Path (Join-Path $scripts 'vendor/Azd.MaesterHooks') -Force | Out-Null
-    foreach ($name in @('Setup-PostDeploy.ps1', 'Run-AzdPostProvision.ps1', 'Resolve-DeploymentTargets.ps1', 'JobScheduleOwnership.ps1', 'PreservationMetadata.ps1', 'Resolve-AutomationStorageTarget.ps1')) {
+    foreach ($name in @('Setup-PostDeploy.ps1', 'Run-AzdPostProvision.ps1', 'Resolve-DeploymentTargets.ps1', 'JobScheduleOwnership.ps1', 'PreservationMetadata.ps1', 'Resolve-AutomationStorageTarget.ps1', 'Maester-GraphConsent.psm1')) {
       Copy-Item (Join-Path $script:repoRoot "scripts/$name") (Join-Path $scripts $name)
     }
     $localContent = "# locally maintained runbook`nWrite-Output 'local'`n"
     [IO.File]::WriteAllText((Join-Path $scripts 'Invoke-MaesterAutomationRunbook.ps1'), $localContent)
     Set-Content (Join-Path $scripts 'vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1') @'
-param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend)
+param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend, $AppRoleValues, $ExpectedExistingRoleValues, [switch]$StrictDelta, [switch]$PassThru)
 $global:upgradeFixture.GraphGrantCalls++
+$global:upgradeFixture.GrantedAppRoleValues = @($AppRoleValues)
+if ($PassThru) {
+  return [pscustomobject]@{
+    ResourceServicePrincipalId = '55555555-5555-4555-8555-555555555555'
+    CreatedAssignments         = @($AppRoleValues | ForEach-Object { [pscustomobject]@{ id = "created-$_"; roleValue = $_ } })
+    CreatedAssignmentIds       = @($AppRoleValues | ForEach-Object { "created-$_" })
+    PreExistingAssignmentIds   = @('preexisting-id-1')
+  }
+}
 '@
     if ($Wrapper) {
       Set-Content (Join-Path $scripts 'Setup-PostDeploy.ps1') @'
-param($SubscriptionId, $EnvironmentName, $ResourceGroupName, $PermissionProfile, $TenantId, $SecurityGroupObjectId, $SecurityGroupDisplayName)
+param($SubscriptionId, $EnvironmentName, $ResourceGroupName, $PermissionProfile, $TenantId, $SecurityGroupObjectId, $SecurityGroupDisplayName, [switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
 $global:upgradeFixture.SetupCalls++
+if ($PlanOnly) { return [pscustomobject]@{ planHash = 'stub-plan-hash' } }
 '@
     }
     Set-Content (Join-Path $scripts 'Invoke-RunbookValidation.ps1') @'
@@ -122,7 +133,7 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
       LocalContent = $localContent; PublishedContent = $localContent; Draft = ''; Calls = [Collections.Generic.List[string]]::new()
       RuntimePatchBodies = [Collections.Generic.List[string]]::new(); RuntimePatchAttempts = 0; FailRuntimePatch = ''; AfterRuntimePatch = $null; RuntimeReads = 0; RunbookReads = 0; FinalRunbookReads = 0; BeforeRunbookRead = $null; BeforeFinalRunbookRead = $null; BeforeContentRead = $null; ContentReads = 0
       RunbookInventoryResponses = [Collections.Generic.List[object]]::new()
-      SetupCalls = 0; ValidationCalls = 0; GraphGrantCalls = 0; FailPublication = $false; DisappearOnFinalRead = $false; InventoryReads = 0; ReadbackJob = $readbackJob; BeforeJobListRead = $null; BeforeExactJobRead = $null; ExactJobReads = 0
+      SetupCalls = 0; ValidationCalls = 0; GraphGrantCalls = 0; DisappearOnFinalRead = $false; InventoryReads = 0; ReadbackJob = $readbackJob; BeforeJobListRead = $null; BeforeExactJobRead = $null; ExactJobReads = 0
     }
   }
   # All external commands are mocked, including module import. These tests never
@@ -214,11 +225,55 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
     Should -Invoke Test-DirectoryRoleAssignment -Times 0 -Exactly
     Should -Invoke Test-AzureReaderRoleAssignment -Times 0 -Exactly
   }
+  function Set-UpgradeGraphInventoryMock {
+    param([string[]]$AssignedRoles = @(), [string[]]$ExtraRoles = @(), [switch]$ReturnSignedInUser)
+    $allRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended) + @($ExtraRoles) | Select-Object -Unique
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allRoles | ForEach-Object {
+      [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') }
+    })
+    $assignedSet = if ($AssignedRoles.Count -gt 0) { $AssignedRoles } else { $allRoles }
+    $assignmentObjects = @($assignedSet | ForEach-Object {
+      [pscustomobject]@{ id = "pre-$_"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$_" }
+    })
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.GraphMockAssignments = [pscustomobject]@{ value = $assignmentObjects }
+    $global:upgradeFixture.GraphMockReturnUser = [bool]$ReturnSignedInUser
+    $global:upgradeFixture.GrantedAppRoleValues = @()
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId, $Body)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') {
+        if ($global:upgradeFixture.GraphMockReturnUser) {
+          return [pscustomobject]@{ id = '66666666-6666-4666-8666-666666666666'; userPrincipalName = 'admin@contoso.com' }
+        }
+        return $null
+      }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $global:upgradeFixture.GraphGrantCalls++
+        $roleVal = ([string]$Body.appRoleId) -replace '^role-', ''
+        $global:upgradeFixture.GrantedAppRoleValues += $roleVal
+        return [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+      }
+      if ($Uri -like '*/appRoleAssignments*') { return $global:upgradeFixture.GraphMockAssignments }
+      return $null
+    }
+  }
   function Invoke-UpgradeSetup {
-    & (Join-Path $global:upgradeFixture.Scripts 'Setup-PostDeploy.ps1') -SubscriptionId $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID -EnvironmentName test -ResourceGroupName rg-test -TenantId tenant-test
+    param([switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
+    $p = @{ SubscriptionId = $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID; EnvironmentName = 'test'; ResourceGroupName = 'rg-test'; TenantId = '44444444-4444-4444-8444-444444444444' }
+    if ($PlanOnly) { $p['PlanOnly'] = $true }
+    if ($ApprovedGraphPlanHash) { $p['ApprovedGraphPlanHash'] = $ApprovedGraphPlanHash }
+    & (Join-Path $global:upgradeFixture.Scripts 'Setup-PostDeploy.ps1') @p
   }
   function Invoke-UpgradeWrapper {
-    & (Join-Path $global:upgradeFixture.Scripts 'Run-AzdPostProvision.ps1') -SubscriptionId $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID -EnvironmentName test -ResourceGroupName rg-test -TenantId tenant-test
+    param([switch]$PlanOnly, [string]$ApprovedGraphPlanHash)
+    $p = @{ SubscriptionId = $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID; EnvironmentName = 'test'; ResourceGroupName = 'rg-test'; TenantId = '44444444-4444-4444-8444-444444444444' }
+    if ($PlanOnly) { $p['PlanOnly'] = $true }
+    if ($ApprovedGraphPlanHash) { $p['ApprovedGraphPlanHash'] = $ApprovedGraphPlanHash }
+    & (Join-Path $global:upgradeFixture.Scripts 'Run-AzdPostProvision.ps1') @p
   }
 }
 
@@ -232,7 +287,7 @@ Describe 'Existing upgrade postdeployment preservation' {
     }
     Import-UpgradeFixture
     Mock Import-Module { }
-    Mock Get-AzCliSubscriptionContext { [pscustomobject]@{ tenantId = 'tenant-test' } }
+    Mock Get-AzCliSubscriptionContext { [pscustomobject]@{ tenantId = '44444444-4444-4444-8444-444444444444' } }
     Mock az {
       $global:upgradeFixture.Calls.Add("az $($args -join ' ')")
       if ($args[0] -ne 'account' -or $args[1] -ne 'get-access-token') { throw "Unexpected Azure CLI call: $args" }
@@ -258,6 +313,16 @@ Describe 'Existing upgrade postdeployment preservation' {
       $fixture = $global:upgradeFixture
       $fixture.Calls.Add("$Method $Uri")
       $path = $Uri -replace '\?.*$', ''
+      $writeStage = switch -Regex ("$Method $path") {
+        '^PATCH .*/runbooks/maester-runbook$' { 'bind' }
+      }
+      if ($writeStage -and $fixture['RotateAssociationAt'] -eq $writeStage) {
+        $replacementId = '727bea4a-7a46-4c43-a26c-c592e9540e55'
+        $replacement = $fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+        $replacement.id = "$($fixture.Account.id)/jobSchedules/$replacementId"
+        $replacement.properties.jobScheduleId = $replacementId
+        $fixture.JobList = [pscustomobject]@{ value = @($replacement) }
+      }
       if ($Method -ne 'GET') {
         if ($Method -eq 'PATCH' -and $path -eq "https://management.azure.com$($fixture.Runbook.id)") {
           $fixture.RuntimePatchAttempts++
@@ -269,7 +334,6 @@ Describe 'Existing upgrade postdeployment preservation' {
           if ($fixture.FailRuntimePatch -eq 'after apply') { throw 'simulated runtime PATCH response failure after apply' }
           return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
         }
-        if ($fixture.FailPublication) { throw 'simulated local publication failure' }
         if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
         if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
         if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
@@ -921,49 +985,72 @@ Describe 'Existing upgrade postdeployment preservation' {
     Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
   }
 
-  It 'publishes changed local content before runtime PATCH once while the existing association remains GET-only on repeated runs' {
+  It 'blocks changed source through the normal apply hook before writes with a <ScheduleState> schedule' -ForEach @(
+    @{ ScheduleState = 'paused'; Enabled = $false; Migration = 'true' },
+    @{ ScheduleState = 'enabled'; Enabled = $true; Migration = 'false' }
+  ) {
     Set-UpgradeRawJobSchedule
     Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
-    $global:upgradeFixture.PublishedContent = '# older published content'
-    Invoke-UpgradeSetup
-    Invoke-UpgradeSetup
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'PUT */draft/content?*' }).Count | Should -Be 1
-    @($global:upgradeFixture.Calls | Where-Object { $_ -like 'POST */publish?*' }).Count | Should -Be 1
-    $global:upgradeFixture.RuntimePatchAttempts | Should -Be 1
-    $publishIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^POST .*/publish\?' })
-    $patchIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PATCH .*/runbooks/maester-runbook\?' })
-    $publishIndex | Should -BeLessThan $patchIndex
-    $global:upgradeFixture.Runbook.properties.runtimeEnvironment | Should -BeExactly 'PowerShell-76-Maester'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
-    $global:upgradeFixture.Job.properties.parameters.ExistingParameter | Should -Be 'retained'
-    $global:upgradeFixture.Job.properties.runOn | Should -Be 'existing-hybrid-worker'
+    $fixture = $global:upgradeFixture
+    $fixture.Schedule.properties.isEnabled = $Enabled
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = $Migration
+    $fixture.PublishedContent = '# older published content'
+    $fixture.Values.AUTOMATION_PREFLIGHT_RUNBOOK_SHA256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fixture.PublishedContent)))
+    $before = $fixture.Values | ConvertTo-Json -Depth 30 -Compress
+
+    { Invoke-UpgradeWrapper } | Should -Throw '*scheduledRunbookPublicationBlocked*parallel unscheduled runbook*'
+
+    Assert-UpgradeNoWrites
+    ($fixture.Calls -join '|') | Should -Match 'GET [^|]*/runbooks/maester-runbook/content\?'
+    ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $before
+    $fixture.PublishedContent | Should -BeExactly '# older published content'
   }
 
-  It 'checks complete live schedule runbook and association inventories before the first publication write' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
-    $global:upgradeFixture.PublishedContent = '# old'
-    Invoke-UpgradeSetup
-    $firstWrite = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^(PUT|POST) |^azd env set' })
-    $firstWrite | Should -BeGreaterThan 0
-    foreach ($segment in @('jobSchedules', 'schedules', 'runbooks')) {
-      @($global:upgradeFixture.Calls.GetRange(0, $firstWrite) | Where-Object { [regex]::IsMatch($_, "^GET .*/$segment\?api-version=", [Text.RegularExpressions.RegexOptions]::IgnoreCase) }).Count | Should -Be 1
-    }
+  It 'also blocks changed source for an existing runbook linked only to a non-template schedule' {
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $fixture.Values.Remove($key) }
+    $otherId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    $other = $fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    $other.id = "$($fixture.Account.id)/jobSchedules/$otherId"
+    $other.properties.jobScheduleId = $otherId
+    $other.properties.schedule.name = 'custom-schedule'
+    $fixture.JobList = [pscustomobject]@{ value = @($other) }
+    $fixture.PublishedContent = '# different published content'
+
+    { Invoke-UpgradeSetup } | Should -Throw '*scheduledRunbookPublicationBlocked*'
+    Assert-UpgradeNoWrites
   }
 
-  It 'leaves the live association and receipts unchanged when authorized local publication fails' {
-    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
-    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
-    Mock Invoke-GraphRestRequest { $null }
-    $global:upgradeFixture.PublishedContent = '# old'
-    $global:upgradeFixture.FailPublication = $true
-    { Invoke-UpgradeSetup } | Should -Throw '*simulated local publication failure*'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match 'azd env set -e test AUTOMATION_OWNED_'
-    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/'
+  It 'continues normal exact-source setup and binds the runtime without publishing or rewriting the old association' {
+    Set-UpgradeRawJobSchedule
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.WEB_APP_ENABLED = 'false'
+    Set-UpgradeGraphInventoryMock
+    $fixture.PublishedContent = [char]0xFEFF + $fixture.PublishedContent.Replace("`n", "`r`n")
+    Invoke-UpgradeSetup
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules)/|/draft/|/publish\?'
+    $fixture.Job.properties.parameters.ExistingParameter | Should -Be 'retained'
+    $fixture.Job.properties.runOn | Should -Be 'existing-hybrid-worker'
+  }
+
+  It 'continues to reject association replacement during a permitted exact-source runtime bind' {
+    Set-UpgradeRawJobSchedule
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture = $global:upgradeFixture
+    $fixture.RotateAssociationAt = 'bind'
+    $receipt = $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID
+
+    { Invoke-UpgradeSetup } | Should -Throw '*after the runtime binding step*'
+
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) [^|]*/(jobSchedules|schedules|jobs)/|/draft/|/publish\?'
+    $fixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -Be $receipt
   }
 
   It 'fails before mutation for malformed explicit mode values' -ForEach @('yes', '1', ' true ') {
@@ -1077,8 +1164,43 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
   }
 
+  It 'stops before <Boundary> for <Failure> in the current association inventory' -ForEach @(
+    @{ Boundary = 'draft upload'; Read = 2; DraftWrites = 0; Failure = 'attached'; Message = 'existing jobSchedule association' },
+    @{ Boundary = 'publish'; Read = 3; DraftWrites = 1; Failure = 'attached'; Message = 'existing jobSchedule association' },
+    @{ Boundary = 'draft upload'; Read = 2; DraftWrites = 0; Failure = 'paginated'; Message = 'inventory was incomplete' },
+    @{ Boundary = 'publish'; Read = 3; DraftWrites = 1; Failure = 'request failed'; Message = 'simulated association inventory read failure' }
+  ) {
+    Set-UpgradeGraphInventoryMock
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $fixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $fixture.Values.Remove($key) }
+    $fixture.JobList = [pscustomobject]@{ value = @() }
+    $fixture.Schedule.properties.isEnabled = $false
+    $fixture.PublicationReadFailure = @{ Read = $Read; Kind = $Failure }
+    $fixture.BeforeJobListRead = {
+      param($Response, $State)
+      if ($State.InventoryReads -ne $State.PublicationReadFailure.Read) { return }
+      switch ($State.PublicationReadFailure.Kind) {
+        'attached' { $Response.value = @($State.Job) }
+        'paginated' { $Response | Add-Member -NotePropertyName nextLink -NotePropertyValue 'https://management.azure.com/next' }
+        'request failed' { throw 'simulated association inventory read failure' }
+      }
+    }
+
+    { Invoke-UpgradeSetup } | Should -Throw "*unscheduled before $Boundary*$Message*"
+
+    $fixture.InventoryReads | Should -Be $Read
+    $fixture.Calls[-1] | Should -Match '^GET .*/jobSchedules\?'
+    ($fixture.Calls -join '|') | Should -Match 'azd env set'
+    @($fixture.Calls | Where-Object { $_ -match '^PUT .*/draft/content\?' }).Count | Should -Be $DraftWrites
+    ($fixture.Calls -join '|') | Should -Not -Match '\bPOST [^|]*/publish\?|\bPUT [^|]*/jobSchedules/'
+    $fixture.Values.Contains('AUTOMATION_OWNED_JOB_SCHEDULE_ID') | Should -BeFalse
+  }
+
   It 'retains the first deployment branch that publishes before creating its association' {
-    Mock Invoke-GraphRestRequest { $null }
+    Set-UpgradeGraphInventoryMock
     $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
     $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
@@ -1090,6 +1212,9 @@ Describe 'Existing upgrade postdeployment preservation' {
     $associationIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PUT .*/jobSchedules/' })
     $publishIndex | Should -BeGreaterThan 0
     $publishIndex | Should -BeLessThan $associationIndex
+    $draftIndex = $global:upgradeFixture.Calls.FindIndex([Predicate[string]]{ param($call) $call -match '^PUT .*/draft/content\?' })
+    $global:upgradeFixture.Calls[$draftIndex - 1] | Should -Match '^GET .*/jobSchedules\?'
+    $global:upgradeFixture.Calls[$publishIndex - 1] | Should -Match '^GET .*/jobSchedules\?'
     $global:upgradeFixture.Values.AUTOMATION_OWNED_JOB_SCHEDULE_ID | Should -Be $global:upgradeFixture.Job.properties.jobScheduleId
     $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES | Should -Be 'true'
     Invoke-UpgradeSetup
@@ -1213,5 +1338,363 @@ Describe 'Existing upgrade postdeployment preservation' {
     $global:upgradeFixture.SetupCalls | Should -Be 0
     $global:upgradeFixture.ValidationCalls | Should -Be 0
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+  }
+
+  It 'returns the same read-only consent plan and reports the apply blocker for changed scheduled source' {
+    $fixture = $global:upgradeFixture
+    $fixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $fixture.Values.AUTOMATION_MIGRATE_MAESTER_300 = 'true'
+    Set-UpgradeGraphInventoryMock
+    $matchingPlan = Invoke-UpgradeWrapper -PlanOnly
+    $fixture.PublishedContent = '# older published content'
+    Mock Write-Warning {}
+    $blockedPlan = Invoke-UpgradeWrapper -PlanOnly
+    $blockedPlan.planHash | Should -BeExactly $matchingPlan.planHash
+    Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*Apply is blocked*scheduledRunbookPublicationBlocked*' }
+    ($fixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    $fixture.GraphGrantCalls | Should -Be 0
+    $fixture.RuntimePatchAttempts | Should -Be 0
+    $fixture.ValidationCalls | Should -Be 0
+  }
+
+  It 'enforces strict zero-write PlanOnly through Run-AzdPostProvision in preservation mode even with a different target runtime' {
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'true'
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All')
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.planHash | Should -Match '^[0-9a-f]{64}$'
+    $plan.missing.Count | Should -Be 18
+    $global:upgradeFixture.RuntimePatchAttempts | Should -Be 0
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    $global:upgradeFixture.ValidationCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    Test-Path -LiteralPath (Join-Path $global:upgradeFixture.Root 'outputs/test-setup-summary.md') | Should -BeFalse
+  }
+
+  It 'enforces strict zero-write PlanOnly through Run-AzdPostProvision in fresh mode and blocks unapproved Graph expansion before Storage RBAC' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All') -ReturnSignedInUser
+
+    # 1. PlanOnly through the actual wrapper: zero writes
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.planHash | Should -Match '^[0-9a-f]{64}$'
+    $plan.existing | Should -Be @('Directory.Read.All')
+    $plan.missing.Count | Should -Be 18
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    $global:upgradeFixture.ValidationCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+
+    # 2. Without ApprovedGraphPlanHash: fails BEFORE Storage Blob Data Reader PUT or azd env set
+    $global:upgradeFixture.Calls.Clear()
+    { Invoke-UpgradeWrapper } | Should -Throw '*requires approval of plan hash*'
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+
+    # 3. With ApprovedGraphPlanHash: applies ONLY the approved missing delta and records created vs pre-existing IDs
+    $global:upgradeFixture.Calls.Clear()
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/providers/Microsoft.Authorization/roleAssignments') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/providers/Microsoft.Authorization/roleAssignments/*') { return [pscustomobject]@{ id = $path } }
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 18
+    $global:upgradeFixture.GrantedAppRoleValues.Count | Should -Be 18
+    $global:upgradeFixture.GrantedAppRoleValues | Should -Not -Contain 'Directory.Read.All'
+    $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'created-'
+    $global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS'] | Should -Match 'pre-Directory\.Read\.All'
+  }
+
+  It 'rejects role-same/new-ID assignment drift between PlanOnly and apply before any grant or Storage RBAC write' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+    Set-UpgradeGraphInventoryMock -AssignedRoles @('Directory.Read.All') -ExtraRoles @('AuditLog.Read.All') -ReturnSignedInUser
+
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.existingAssignmentIdentities | Should -Contain 'pre-Directory.Read.All|role-Directory.Read.All'
+
+    # Rotate assignment ID for the exact same role between PlanOnly and apply
+    $global:upgradeFixture.GraphMockAssignments = [pscustomobject]@{
+      value = @(
+        [pscustomobject]@{ id = 'pre-Directory.Read.All-rotated'; principalId = $global:upgradeFixture.Account.identity.principalId; resourceId = '55555555-5555-4555-8555-555555555555'; appRoleId = 'role-Directory.Read.All' }
+      )
+    }
+    $global:upgradeFixture.Calls.Clear()
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash } | Should -Throw '*requires approval of plan hash*'
+    $global:upgradeFixture.GraphGrantCalls | Should -Be 0
+    ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
+  }
+
+  It 'keeps pending Graph intent across reruns after <Failure> through Setup-PostDeploy' -ForEach @(
+    @{ Failure = 'a conflict'; Outcome = 'Conflict'; ErrorText = '*HTTP 409*' }
+    @{ Failure = 'an empty POST response'; Outcome = 'Missing'; ErrorText = '*no usable assignment ID*' }
+    @{ Failure = 'a failed response receipt write'; Outcome = 'ReceiptWriteFailure'; ErrorText = '*response receipt write failed*' }
+  ) {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+
+    $allProfileRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended)
+    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 3))
+    $missingRoles = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 3))
+    $missingRoles.Count | Should -Be 3
+
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allProfileRoles | ForEach-Object { [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
+    $liveList = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $preAssigned) {
+      $liveList.Add([pscustomobject]@{ id = "pre-$r"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$r" })
+    }
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.PostOutcome = $Outcome
+    $global:upgradeFixture.PartialPostCount = 0
+    $global:upgradeFixture.LiveAssignmentsList = $liveList
+
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId, $Body)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') { return $null }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $global:upgradeFixture.PartialPostCount++
+        if ($global:upgradeFixture.PartialPostCount -eq 1) {
+          $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+          $global:upgradeFixture.LiveAssignmentsList.Add($created)
+          return $created
+        }
+        $global:upgradeFixture.ConcurrentAssignment = [pscustomobject]@{
+          id = 'other-operator-id'; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId
+        }
+        if ($global:upgradeFixture.PostOutcome -eq 'Conflict') {
+          throw 'Microsoft Graph request failed. HTTP 409: Permission being assigned already exists.'
+        }
+        if ($global:upgradeFixture.PostOutcome -eq 'ReceiptWriteFailure') {
+          return [pscustomobject]@{ id = 'response-id-that-was-never-persisted' }
+        }
+        # A singleton already visible during the POST cannot supply its response ID.
+        $global:upgradeFixture.LiveAssignmentsList.Add($global:upgradeFixture.ConcurrentAssignment)
+        return $null
+      }
+      if ($Uri -like '*/appRoleAssignments*') {
+        return [pscustomobject]@{ value = @($global:upgradeFixture.LiveAssignmentsList.ToArray()) }
+      }
+      return $null
+    }
+
+    Mock azd {
+      $global:LASTEXITCODE = 0
+      $global:upgradeFixture.Calls.Add("azd $($args -join ' ')")
+      if ($args[1] -eq 'get-values') { return ($global:upgradeFixture.Values | ConvertTo-Json -Depth 30 -Compress) }
+      if ($args[1] -eq 'set') {
+        if ($args[4] -eq 'GRAPH_PENDING_APPROLE_INTENT' -and $args[5] -like '*response-id-that-was-never-persisted*') {
+          throw 'simulated response receipt write failed'
+        }
+        $global:upgradeFixture.Values[[string]$args[4]] = [string]$args[5]
+        return
+      }
+      throw "Unexpected azd call: $args"
+    }
+
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+
+    $plan = Invoke-UpgradeWrapper -PlanOnly
+    $plan.missing.Count | Should -Be 3
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan.planHash } | Should -Throw $ErrorText
+    $global:upgradeFixture.PartialPostCount | Should -Be 2
+    $pending = $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']
+    $intent = $pending | ConvertFrom-Json -AsHashtable
+    $intent['appRoleId'] | Should -Be "role-$($missingRoles[1])"
+    $intent.Contains('responseAssignmentId') | Should -BeFalse
+    $createdId = "created-role-$($missingRoles[0])"
+    $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Be $createdId
+
+    # First rerun has zero matches for the attempted role. The second has the
+    # other operator's exact tuple and a plan with no missing roles.
+    $null = $liveList.Remove($global:upgradeFixture.ConcurrentAssignment)
+    $liveList.Add([pscustomobject]@{ id = 'unattempted-role-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$($missingRoles[2])" })
+    foreach ($showConcurrentAssignment in @($false, $true)) {
+      if ($showConcurrentAssignment) { $liveList.Add($global:upgradeFixture.ConcurrentAssignment) }
+      $retryPlan = Invoke-UpgradeWrapper -PlanOnly
+      @($retryPlan.missing).Count | Should -Be ([int](-not $showConcurrentAssignment))
+      $global:upgradeFixture.Calls.Clear()
+      { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $retryPlan.planHash } | Should -Throw '*no durable POST response assignment ID*'
+      $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -BeExactly $pending
+      $global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS'] | Should -Be $createdId
+      ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set'
+    }
+    $global:upgradeFixture.PartialPostCount | Should -Be 2
+  }
+
+  It 'reconciles the durable POST response ID after ownership persistence failure and retains tracked IDs on incomplete reads' {
+    $global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS = 'false'
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
+    $global:upgradeFixture.Values.WEB_APP_ENABLED = 'false'
+    foreach ($key in @('AUTOMATION_OWNED_ACCOUNT_ID', 'AUTOMATION_OWNED_PRINCIPAL_ID', 'AUTOMATION_OWNED_JOB_SCHEDULE_ID')) { $global:upgradeFixture.Values.Remove($key) }
+    $global:upgradeFixture.JobList = [pscustomobject]@{ value = @() }
+
+    $allProfileRoles = @(Get-MaesterReviewedGraphRoles -PermissionProfile Extended)
+    $preAssigned = @($allProfileRoles | Select-Object -First ($allProfileRoles.Count - 2))
+    $missingTwo = @($allProfileRoles | Select-Object -Skip ($allProfileRoles.Count - 2))
+
+    $graphSpId = '55555555-5555-4555-8555-555555555555'
+    $principal = $global:upgradeFixture.Account.identity.principalId
+    $roleObjects = @($allProfileRoles | ForEach-Object { [pscustomobject]@{ id = "role-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
+    $roleObjects += [pscustomobject]@{ id = 'role-AuditLog.Read.All'; value = 'AuditLog.Read.All'; isEnabled = $true; allowedMemberTypes = @('Application') }
+    $liveList = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $preAssigned) {
+      $liveList.Add([pscustomobject]@{ id = "pre-$r"; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$r" })
+    }
+    $global:upgradeFixture.GraphMockSp = [pscustomobject]@{ value = @([pscustomobject]@{ id = $graphSpId; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $roleObjects }) }
+    $global:upgradeFixture.LiveAssignmentsList = $liveList
+    $global:upgradeFixture.FailCreatedPersistOnce = $true
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $false
+
+    Mock Invoke-GraphRestRequest {
+      param($Method, $Uri, $TenantId, $Body)
+      $global:upgradeFixture.Calls.Add("GRAPH $Method $Uri")
+      if ($Uri -like '*/me?*') { return $null }
+      if ($Uri.Contains('/servicePrincipals?')) { return $global:upgradeFixture.GraphMockSp }
+      if ($Method -eq 'POST' -and $Uri -like '*/appRoleAssignments*') {
+        $created = [pscustomobject]@{ id = "created-$($Body.appRoleId)"; principalId = $Body.principalId; resourceId = $Body.resourceId; appRoleId = $Body.appRoleId }
+        $global:upgradeFixture.LiveAssignmentsList.Add($created)
+        return $created
+      }
+      if ($Uri -like '*/appRoleAssignments*') {
+        $items = @($global:upgradeFixture.LiveAssignmentsList.ToArray())
+        if ($global:upgradeFixture.OmitFirstCreatedOnRead) {
+          $items = @($items | Where-Object { $_.id -cne "created-role-$($missingTwo[0])" })
+        }
+        return [pscustomobject]@{ value = $items }
+      }
+      return $null
+    }
+
+    Mock azd {
+      $global:LASTEXITCODE = 0
+      $global:upgradeFixture.Calls.Add("azd $($args -join ' ')")
+      if ($args[1] -eq 'get-values') { return ($global:upgradeFixture.Values | ConvertTo-Json -Depth 30 -Compress) }
+      if ($args[1] -eq 'set') {
+        if ([string]$args[4] -eq 'GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS' -and -not [string]::IsNullOrWhiteSpace([string]$args[5]) -and $global:upgradeFixture.FailCreatedPersistOnce) {
+          $global:upgradeFixture.FailCreatedPersistOnce = $false
+          throw 'simulated persistence failure after Graph POST'
+        }
+        $global:upgradeFixture.Values[[string]$args[4]] = [string]$args[5]
+        return
+      }
+      throw "Unexpected azd call: $args"
+    }
+
+    Mock Invoke-RestMethod {
+      param($Method, $Uri, $Headers, $Body, $ContentType)
+      $fixture = $global:upgradeFixture
+      $fixture.Calls.Add("$Method $Uri")
+      $path = $Uri -replace '\?.*$', ''
+      if ($Method -eq 'GET' -and $path -like '*/resources') { return [pscustomobject]@{ value = @() } }
+      if ($Method -eq 'PUT' -and $path -like '*/runbooks/maester-runbook/draft/content') { $fixture.Draft = $Body; return }
+      if ($Method -eq 'POST' -and $path -like '*/runbooks/maester-runbook/publish') { $fixture.PublishedContent = $fixture.Draft; return }
+      if ($Method -eq 'PUT' -and $path -eq "https://management.azure.com$($fixture.Job.id)") { $fixture.JobList = [pscustomobject]@{ value = @($fixture.Job) }; return }
+      if ($path -eq "https://management.azure.com$($fixture.Account.id)") { return $fixture.Account }
+      if ($path -eq "https://management.azure.com$($fixture.Group.id)") { return $fixture.Group }
+      if ($path -eq "https://management.azure.com$($fixture.Storage.id)") { return $fixture.Storage }
+      if ($path -eq "https://management.azure.com$($fixture.WebApp.id)") { return $fixture.WebApp }
+      if ($path -like '*/jobSchedules') { return ($fixture.JobList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/schedules') { return ($fixture.ScheduleList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -like '*/runbooks') { return ($fixture.RunbookList | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Job.id)") { return ($fixture.Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)") { return ($fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runtime.id)") { return ($fixture.Runtime | ConvertTo-Json -Depth 30 | ConvertFrom-Json) }
+      if ($path -eq "https://management.azure.com$($fixture.Runbook.id)/content") { return $fixture.PublishedContent }
+      return [pscustomobject]@{ value = @() }
+    }
+
+    # 1. POST #1 succeeds in Graph, then persistence fails: GRAPH_PENDING_APPROLE_INTENT MUST be durably recorded
+    $plan1 = Invoke-UpgradeWrapper -PlanOnly
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan1.planHash } | Should -Throw '*simulated persistence failure after Graph POST*'
+    $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -Match ([regex]::Escape("role-$($missingTwo[0])"))
+    @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ }).Count | Should -Be 0
+
+    # Add an unrelated unexplained extra assignment before retry to prove reconciliation NEVER adopts unexplained assignments
+    $global:upgradeFixture.LiveAssignmentsList.Add([pscustomobject]@{ id = 'unexplained-extra-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = 'role-AuditLog.Read.All' })
+
+    $pendingReceipt = $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']
+    ($pendingReceipt | ConvertFrom-Json).responseAssignmentId | Should -BeExactly "created-role-$($missingTwo[0])"
+    $otherAssignment = [pscustomobject]@{ id = 'other-operator-id'; principalId = $principal; resourceId = $graphSpId; appRoleId = "role-$($missingTwo[0])" }
+    $liveList.Add($otherAssignment)
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $true
+    $laggingPlan = Invoke-UpgradeWrapper -PlanOnly
+    { Invoke-UpgradeWrapper -ApprovedGraphPlanHash $laggingPlan.planHash } | Should -Throw '*did not match exactly one live assignment*'
+    $global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT'] | Should -BeExactly $pendingReceipt
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $false
+    $null = $liveList.Remove($otherAssignment)
+
+    # 2. Retry: reconciles ONLY the pending intent into GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS, clears intent, completes second role
+    $plan2 = Invoke-UpgradeWrapper -PlanOnly
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan2.planHash
+    $createdAfterReconcile = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $preAfterReconcile = @(([string]$global:upgradeFixture.Values['GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterReconcile | Should -Be (@("created-role-$($missingTwo[0])", "created-role-$($missingTwo[1])") | Sort-Object)
+    $createdAfterReconcile | Should -Not -Contain 'unexplained-extra-id'
+    $preAfterReconcile | Should -Contain 'unexplained-extra-id'
+    $preAfterReconcile | Should -Not -Contain "created-role-$($missingTwo[0])"
+    [string]::IsNullOrWhiteSpace([string]$global:upgradeFixture.Values['GRAPH_PENDING_APPROLE_INTENT']) | Should -BeTrue
+
+    # 3. Incomplete read omitting first created ID: MUST retain tracked created ID (never drop on one omission)
+    $global:upgradeFixture.Values.AUTOMATION_EXISTING_RESOURCES = 'true'
+    $global:upgradeFixture.OmitFirstCreatedOnRead = $true
+    $plan3 = Invoke-UpgradeWrapper -PlanOnly
+    Invoke-UpgradeWrapper -ApprovedGraphPlanHash $plan3.planHash
+    $createdAfterIncomplete = @(([string]$global:upgradeFixture.Values['GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS']) -split ';' | Where-Object { $_ })
+    $createdAfterIncomplete | Should -Contain "created-role-$($missingTwo[0])"
+    $createdAfterIncomplete | Should -Contain "created-role-$($missingTwo[1])"
   }
 }
