@@ -15,11 +15,47 @@
   [string]$ExportContainer = 'archive',
 
   [Parameter(Mandatory = $false)]
-  [string]$DashboardContainer = 'latest'
+  [string]$DashboardContainer = 'latest',
+
+  [string]$ApprovedCustomManifestSha256
 )
 
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
+
+# The offline renderer replaces this one assignment in a private copy of the runbook.
+$approvedCustomDefinition = $null
+$approvedCustomRequested = $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256')
+if ($approvedCustomRequested -ne [bool]$approvedCustomDefinition) {
+  throw 'custom.explicitApprovalRequired'
+}
+$approvedCustomPackage = $null
+$approvedPrivateOutput = $null
+$approvedPackageModule = $null
+$verifiedModuleRoot = $null
+$previousModulePath = $env:PSModulePath
+try {
+if ($approvedCustomRequested) {
+  if ($PSVersionTable.PSVersion -lt [version]'7.6' -or
+      $ApprovedCustomManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or
+      $ApprovedCustomManifestSha256 -cne $approvedCustomDefinition.ManifestSha256) {
+    throw 'custom.approvalOrRuntimeMismatch'
+  }
+  if ($approvedCustomDefinition.ManifestBase64.Length -gt 174764 -or
+      $approvedCustomDefinition.ArchiveBase64.Length -gt 11184812) { throw 'custom.sizeLimit' }
+  if ($env:MAESTER_FOLDER_DRIFT) { throw 'custom.ambientDriftNotAllowed' }
+  $approvedPackageModule = New-Module -Name 'Maester.ApprovedAutomationCustom' -ScriptBlock $approvedCustomDefinition.Verifier
+  Import-Module -ModuleInfo $approvedPackageModule -Prefix Approved
+  $approvedCustomPackage = Read-ApprovedMaesterCustomPackageBytes `
+    -ManifestBytes ([Convert]::FromBase64String($approvedCustomDefinition.ManifestBase64)) `
+    -ArchiveBytes ([Convert]::FromBase64String($approvedCustomDefinition.ArchiveBase64)) `
+    -ManifestSha256 $ApprovedCustomManifestSha256
+  if ($approvedCustomPackage.Manifest.PermissionGaps.Count) { throw 'custom.unresolvedPermissions' }
+  if ($StorageAccountName -and $StorageAccountName -cne $approvedCustomDefinition.StorageAccountName) {
+    throw 'custom.approvedArchiveMismatch'
+  }
+  $StorageAccountName = $approvedCustomDefinition.StorageAccountName
+}
 
 # Azure Automation currently accepts a package contentLink with an incorrect
 # contentHash. Verify the bytes again in the runbook before importing modules.
@@ -100,12 +136,29 @@ function ConvertTo-BoolOrDefault {
 }
 
 function Get-PlainToken {
-  param([Parameter(Mandatory = $true)][string]$ResourceUrl)
+  param([Parameter(Mandatory = $true)][string]$ResourceUrl, [string]$ExpectedTenantId)
 
-  $tokenResponse = Get-AzAccessToken -ResourceUrl $ResourceUrl -AsSecureString
+  $tokenParameters = @{ ResourceUrl = $ResourceUrl; AsSecureString = $true; ErrorAction = 'Stop' }
+  if ($ExpectedTenantId) { $tokenParameters.TenantId = $ExpectedTenantId }
+  $tokenResponse = Get-AzAccessToken @tokenParameters
   $ssPtr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($tokenResponse.Token)
   try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ssPtr) }
   finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ssPtr) }
+}
+
+function Assert-ApprovedAutomationReportTarget {
+  param([string]$TenantId, [string]$SubscriptionId, [string]$StorageAccountResourceId)
+  $armToken = Get-PlainToken -ResourceUrl 'https://management.azure.com/' -ExpectedTenantId $TenantId
+  $headers = @{ Authorization = "Bearer $armToken" }
+  $subscriptionUri = "https://management.azure.com/subscriptions/${SubscriptionId}?api-version=2022-12-01"
+  $selected = Invoke-RestMethod -Method Get -Uri $subscriptionUri -Headers $headers
+  if ($selected.subscriptionId -ne $SubscriptionId -or $selected.tenantId -ne $TenantId -or $selected.state -cne 'Enabled') {
+    throw 'custom.subscriptionTargetMismatch'
+  }
+  $archiveUri = "https://management.azure.com${StorageAccountResourceId}?api-version=2023-05-01"
+  $storage = Invoke-RestMethod -Method Get -Uri $archiveUri -Headers $headers
+  if ($storage.id -ne $StorageAccountResourceId -or $storage.properties.allowBlobPublicAccess -isnot [bool] -or
+      $storage.properties.allowBlobPublicAccess) { throw 'custom.approvedArchiveMismatch' }
 }
 
 function Set-BlobContent {
@@ -117,13 +170,15 @@ function Set-BlobContent {
     [Parameter(Mandatory = $true)][string]$StorageToken,
     [Parameter(Mandatory = $true)][string]$ContentType,
     [string]$AccessTier = 'Cool',
-    [string]$ContentEncoding
+    [string]$ContentEncoding,
+    [switch]$CreateOnly
   )
 
   $uri = "https://$AccountName.blob.core.windows.net/$Container/$BlobName"
   $headers = @{
     'Authorization' = "Bearer $StorageToken"
     'x-ms-version' = '2021-12-02'
+    'x-ms-date' = [datetime]::UtcNow.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
     'x-ms-blob-type' = 'BlockBlob'
     'x-ms-access-tier' = $AccessTier
   }
@@ -132,6 +187,7 @@ function Set-BlobContent {
     $headers['x-ms-blob-content-encoding'] = $ContentEncoding
   }
 
+  if ($CreateOnly) { $headers['If-None-Match'] = '*' }
   Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
 }
 
@@ -188,8 +244,21 @@ foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts'
   Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
 }
 
-Connect-AzAccount -Identity | Out-Null
-Connect-MgGraph -Identity -NoWelcome | Out-Null
+if ($approvedCustomRequested) {
+  Disable-AzContextAutosave -Scope Process | Out-Null
+  Connect-AzAccount -Identity -Tenant $approvedCustomPackage.Manifest.TenantId `
+    -Subscription $approvedCustomPackage.Manifest.SubscriptionId -Scope Process -ErrorAction Stop | Out-Null
+  Connect-MgGraph -Identity -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Null
+  $armContext = Get-AzContext -ErrorAction Stop
+  $graphContext = Get-MgContext -ErrorAction Stop
+  if ($armContext.Account.Type -cne 'ManagedService' -or $graphContext.AuthType -cne 'ManagedIdentity' -or
+      $graphContext.TokenCredentialType -cne 'ManagedIdentity') { throw 'custom.managedIdentityRequired' }
+  Assert-ApprovedMaesterCustomTarget $approvedCustomPackage $graphContext.TenantId $armContext.Tenant.Id $armContext.Subscription.Id
+}
+else {
+  Connect-AzAccount -Identity | Out-Null
+  Connect-MgGraph -Identity -NoWelcome | Out-Null
+}
 
 $tenantId = $null
 try {
@@ -388,9 +457,6 @@ if (-not $MailRecipient) {
   }
 }
 
-$tempRoot = Join-Path -Path $env:TEMP -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
-New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
-
 $maesterModule = Get-Module -Name Maester |
   Where-Object { $_.Version -eq [version]'2.2.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
   Select-Object -First 1
@@ -423,6 +489,43 @@ if (-not $testsPath) {
 
 Write-Output "Using Maester test path: $testsPath"
 
+if ($approvedCustomRequested) {
+  $expectedTenant = $approvedCustomPackage.Manifest.TenantId
+  $subscriptionId = $approvedCustomPackage.Manifest.SubscriptionId
+  $archiveResourceId = $approvedCustomDefinition.StorageAccountResourceId
+  Assert-ApprovedAutomationReportTarget -TenantId $expectedTenant -SubscriptionId $subscriptionId -StorageAccountResourceId $archiveResourceId
+
+  $approvedPrivateOutput = New-ApprovedMaesterCustomPrivateRoot
+  $config = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
+  $assessment = Invoke-ApprovedMaesterAutomationCustomAssessment -Package $approvedCustomPackage -BuiltInTestsPath $testsPath -InvokeParameters @{
+    OutputFolder = $approvedPrivateOutput
+    PesterConfiguration = $config
+    NonInteractive = $true
+    SkipGraphConnect = $true
+  }
+  $archiveName = "maester-custom-$ApprovedCustomManifestSha256-$([guid]::NewGuid().ToString('N')).html.gz"
+  $gzipPath = Join-Path $approvedPrivateOutput $archiveName
+  Compress-GzipFile -InputPath $assessment.ReportPath -OutputPath $gzipPath
+  $storageToken = Get-PlainToken -ResourceUrl 'https://storage.azure.com/' -ExpectedTenantId $expectedTenant
+  Assert-ApprovedAutomationReportTarget -TenantId $expectedTenant -SubscriptionId $subscriptionId -StorageAccountResourceId $archiveResourceId
+  Set-BlobContent -AccountName $StorageAccountName -Container 'archive' -BlobName $archiveName -SourcePath $gzipPath `
+    -StorageToken $storageToken -ContentType 'application/gzip' -ContentEncoding gzip -CreateOnly
+  [IO.Directory]::Delete($approvedPrivateOutput, $true)
+  $approvedPrivateOutput = $null
+  [ordered]@{
+    status = 'Archived'
+    archiveBlob = $archiveName
+    manifestSha256 = $ApprovedCustomManifestSha256
+    archiveSha256 = $assessment.Evidence.ArchiveSha256
+    sourceRevision = $assessment.Evidence.SourceRevision
+    executed = $assessment.Evidence.ExecutedCount
+    findings = $assessment.FailedCount
+  } | ConvertTo-Json -Compress | Write-Output
+  return
+}
+
+$tempRoot = Join-Path -Path $env:TEMP -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
+New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
 $pesterConfig = [PesterConfiguration]@{
@@ -507,3 +610,15 @@ elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
 }
 
 Write-Output "Runbook finished at $(Get-Date -Format 'u')"
+}
+finally {
+  if ($approvedCustomRequested) {
+    $env:PSModulePath = $previousModulePath
+    try {
+      if ($approvedPrivateOutput) { [IO.Directory]::Delete($approvedPrivateOutput, $true) }
+    }
+    finally {
+      if ($approvedPackageModule) { Remove-Module -ModuleInfo $approvedPackageModule -Force }
+    }
+  }
+}
