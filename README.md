@@ -7,6 +7,8 @@ Deploys a production-style Maester automation solution on Azure with:
 - Storage-backed report history (`archive`) and latest pointer (`latest/latest.html`)
 - Optional App Service + Easy Auth portal in WebApp mode
 
+For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
+
 ## Quickstart (recommended)
 
 After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the template root:
