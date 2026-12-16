@@ -76,10 +76,18 @@ connections, assessment, report publication or notification are reached.
 Exchange and Teams retain their separate optional gates and are not included in
 the receipt. All nine package locks remain unchanged.
 
-Offline tests execute the actual entrypoints using strict boundary stubs and tiny
-local package fixtures; these tests do not qualify real Gallery modules or Azure
-sandbox behavior. Native PowerShell 7.6 availability, published source/parameter
-binding, seven real package imports and receipt inspection remain Codex-owned
-sub-mvp gates. Managed identity, optional workloads, assessment, report access,
-retention/rollback and owned cleanup remain separate gates. This mode neither
-publishes changed runbook content nor bypasses the existing preservation contract.
+Offline tests execute the actual entrypoints using strict boundary stubs and
+small package fixtures. For a live runtime check, verify the configured runtime,
+the actual process versions in the receipt, and the job's runbook source.
+
+On 2026-12-16 a fresh West US Automation account configured for PowerShell 7.6
+ran the maintained source at `677690da3bf5eb86a1d5fc9d6a0e4cdc97bb221f`. Its
+single runtime-only job reported stable PowerShell 7.6.9 and .NET 10.0.14 and
+imported all seven pinned modules, including Maester 2.2.0. The immutable job
+source matched the maintained runbook. The disposable account had no managed
+identity or triggers. [Runtime observation and preview history](https://github.com/nathanmcnulty/azd-maester-azureautomation/issues/45)
+
+Use the process versions from your own run to qualify the selected account. The
+earlier preview-host workaround remains historical evidence. Managed identity,
+optional workloads, ordinary assessments, report access and retention or
+rollback each require their own live checks.
