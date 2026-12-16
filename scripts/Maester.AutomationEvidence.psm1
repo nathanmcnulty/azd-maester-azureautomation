@@ -18,7 +18,7 @@ function Get-EvidenceCount {
 function Assert-EvidenceObject {
   param($Value, [string[]]$Keys)
   if ($Value -isnot [Collections.IDictionary] -or $Value.get_Count() -ne $Keys.Count) { throw 'validation.receiptShape' }
-  foreach ($key in $Value.Keys) { if ($key -cnotin $Keys) { throw 'validation.receiptShape' } }
+  foreach ($key in $Value.Keys) { if ([array]::IndexOf($Keys, $key) -lt 0) { throw 'validation.receiptShape' } }
 }
 
 function Assert-EvidenceStrings {
@@ -33,6 +33,7 @@ function ConvertFrom-MaesterReceiptJson {
   if ($Json.Length -gt 16384) { throw 'validation.receiptOversized' }
   $doc = [Text.Json.JsonDocument]::Parse($Json)
   try {
+    if ($doc.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'validation.receiptShape' }
     $stack = [Collections.Generic.Stack[Text.Json.JsonElement]]::new()
     $stack.Push($doc.RootElement)
     while ($stack.Count) {
@@ -54,7 +55,7 @@ function ConvertFrom-MaesterReceiptJson {
 function Assert-AutomationEvidenceRuntime {
   param([string]$PowerShell, [string]$DotNet, [string]$Edition = 'Core')
   if ($PowerShell -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z' -or
-      $DotNet -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z' -or $Edition -cne 'Core') { throw 'validation.runtimeInvalid' }
+      $DotNet -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z' -or -not [string]::Equals($Edition, 'Core', [StringComparison]::Ordinal)) { throw 'validation.runtimeInvalid' }
   $version = [System.Management.Automation.SemanticVersion]$PowerShell
   $netVersion = [version]$DotNet
   $stable = [string]::IsNullOrEmpty($version.PreReleaseLabel) -and $version -ge [version]'7.6'
@@ -106,8 +107,8 @@ function Assert-AutomationAssessmentReceipt {
     if ($r.Runtime.Modules -isnot [Collections.IDictionary]) { throw 'modules' }
     foreach ($name in $required) { if (-not $r.Runtime.Modules.Contains($name)) { throw 'modules' } }
     foreach ($name in $r.Runtime.Modules.Keys) {
-      if ($name -cnotin @($Packages.Keys) -or $r.Runtime.Modules[$name] -isnot [string] -or
-          $r.Runtime.Modules[$name] -cne $Packages[$name]) { throw 'modules' }
+      if ([array]::IndexOf([string[]]@($Packages.Keys), $name) -lt 0 -or $r.Runtime.Modules[$name] -isnot [string] -or
+          -not [string]::Equals($r.Runtime.Modules[$name], $Packages[$name], [StringComparison]::Ordinal)) { throw 'modules' }
     }
     Assert-EvidenceObject $r.Assessment @('Outcome','Counts','CoreCases','JunitErrors','JunitTests','ReportSha256','JunitSha256')
     Assert-EvidenceObject $r.Assessment.Counts @('TotalCount','PassedCount','FailedCount','ErrorCount','InvestigateCount','SkippedCount','NotRunCount')
@@ -118,22 +119,24 @@ function Assert-AutomationAssessmentReceipt {
     Assert-EvidenceStrings $r.Assessment @('Outcome','ReportSha256','JunitSha256')
     Assert-EvidenceStrings $r.Assessment.CoreCases @($script:CoreCases.Keys)
     Assert-EvidenceStrings $r.Publication @($r.Publication.Keys)
-    if ((Get-EvidenceCount $r.SchemaVersion) -ne 1 -or $r.Kind -cne 'MaesterAutomationAssessment' -or $r.RequestedJobId -cne $JobId) { throw 'identity' }
+    if ((Get-EvidenceCount $r.SchemaVersion) -ne 1 -or -not [string]::Equals($r.Kind, 'MaesterAutomationAssessment', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($r.RequestedJobId, $JobId, [StringComparison]::Ordinal)) { throw 'identity' }
     $started = [datetimeoffset]::ParseExact($r.StartedAt, 'o', [Globalization.CultureInfo]::InvariantCulture)
     $completed = [datetimeoffset]::ParseExact($r.CompletedAt, 'o', [Globalization.CultureInfo]::InvariantCulture)
     if ($started -lt $NotBefore.AddMinutes(-2) -or $completed -lt $started -or $completed -gt $Now.AddMinutes(2)) { throw 'time' }
     Assert-AutomationEvidenceRuntime $r.Runtime.PowerShell $r.Runtime.DotNet $r.Runtime.Edition
     $a = $r.Assessment
-    if ($a.Outcome -cne 'Completed' -or (Get-EvidenceCount $a.Counts.ErrorCount) -ne 0 -or (Get-EvidenceCount $a.JunitErrors) -ne 0) { throw 'assessment' }
+    if (-not [string]::Equals($a.Outcome, 'Completed', [StringComparison]::Ordinal) -or (Get-EvidenceCount $a.Counts.ErrorCount) -ne 0 -or (Get-EvidenceCount $a.JunitErrors) -ne 0) { throw 'assessment' }
     $sum = 0L
     foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') { $sum += Get-EvidenceCount $a.Counts[$state + 'Count'] }
     if ($sum -ne (Get-EvidenceCount $a.Counts.TotalCount) -or $sum -eq 0 -or $sum -ne (Get-EvidenceCount $a.JunitTests) -or
         ($a.Counts.PassedCount + $a.Counts.FailedCount) -lt $script:CoreCases.Count) { throw 'counts' }
-    foreach ($id in $script:CoreCases.Keys) { if ($a.CoreCases[$id] -cnotin @('Passed','Failed')) { throw 'core' } }
+    foreach ($id in $script:CoreCases.Keys) { if ([array]::IndexOf(@('Passed','Failed'), $a.CoreCases[$id]) -lt 0) { throw 'core' } }
     foreach ($name in 'ReportSha256','JunitSha256') { if ($a[$name] -cnotmatch '^[0-9a-f]{64}\z') { throw 'hash' } }
-    if ($r.Publication.Archive -cne 'Published' -or $r.Publication.Latest -cne 'Published' -or
-        $r.Publication.WebApp -cnotin @('Published','Disabled') -or ($ExpectWebApp -and $r.Publication.WebApp -cne 'Published') -or
-        $r.Publication.Mail -cnotin @('Disabled','UpstreamUnverified') -or ($RequireNoMail -and $r.Publication.Mail -cne 'Disabled')) { throw 'publication' }
+    if (-not [string]::Equals($r.Publication.Archive, 'Published', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($r.Publication.Latest, 'Published', [StringComparison]::Ordinal) -or
+        [array]::IndexOf(@('Published','Disabled'), $r.Publication.WebApp) -lt 0 -or ($ExpectWebApp -and -not [string]::Equals($r.Publication.WebApp, 'Published', [StringComparison]::Ordinal)) -or
+        [array]::IndexOf(@('Disabled','UpstreamUnverified'), $r.Publication.Mail) -lt 0 -or ($RequireNoMail -and -not [string]::Equals($r.Publication.Mail, 'Disabled', [StringComparison]::Ordinal))) { throw 'publication' }
     $r
   }
   catch { throw 'validation.receiptInvalidOrMismatched' }
@@ -166,15 +169,15 @@ function Read-AutomationJobEvidence {
       $r = ConvertFrom-MaesterReceiptJson $lines[0]
       Assert-EvidenceObject $r @('Kind','SchemaVersion','PowerShellVersion','DotNetVersion','Modules')
       Assert-EvidenceStrings $r @('Kind','PowerShellVersion','DotNetVersion')
-      if ($r.Kind -cne 'Maester.RuntimeValidation' -or (Get-EvidenceCount $r.SchemaVersion) -ne 1) { throw 'runtime kind' }
+      if (-not [string]::Equals($r.Kind, 'Maester.RuntimeValidation', [StringComparison]::Ordinal) -or (Get-EvidenceCount $r.SchemaVersion) -ne 1) { throw 'runtime kind' }
       Assert-AutomationEvidenceRuntime $r.PowerShellVersion $r.DotNetVersion
       if ($r.Modules -isnot [array] -or $r.Modules.Count -ne 7) { throw 'runtime modules' }
       $modules = @{}
       foreach ($module in $r.Modules) {
         Assert-EvidenceObject $module @('Name','Version','Path','ModuleBase')
         Assert-EvidenceStrings $module @('Name','Version','Path','ModuleBase')
-        if ($modules.ContainsKey($module.Name) -or $module.Name -cnotin @('NuGet','PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester') -or
-            $module.Version -cne $packages[$module.Name]) { throw 'runtime module mismatch' }
+        if ($modules.ContainsKey($module.Name) -or [array]::IndexOf(@('NuGet','PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester'), $module.Name) -lt 0 -or
+            -not [string]::Equals($module.Version, $packages[$module.Name], [StringComparison]::Ordinal)) { throw 'runtime module mismatch' }
         $modules[$module.Name] = $module.Version
       }
       return [ordered]@{ Scope = 'RuntimeImportsOnly'; MailDeliveryVerified = $false; WorkloadCoverageVerified = $false; RunbookSha256 = $source; Runtime = @{ PowerShell = $r.PowerShellVersion; DotNet = $r.DotNetVersion; Modules = $modules } }

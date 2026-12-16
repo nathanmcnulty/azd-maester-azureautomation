@@ -83,6 +83,19 @@ Describe 'Strict Automation job receipt and source binding' {
   It 'rejects malformed, duplicate-key and oversized receipt JSON' -ForEach @('{broken','{"SchemaVersion":1,"schemaVersion":1}',(' ' * 16385)) {
     { Assert-AutomationAssessmentReceipt -Json $_ @expected } | Should -Throw '*receiptInvalidOrMismatched*'
   }
+  It 'rejects a single-object array as the raw receipt root' {
+    $json = '[' + ($receipt | ConvertTo-Json -Depth 8 -Compress) + ']'
+    { Assert-AutomationAssessmentReceipt -Json $json @expected } | Should -Throw '*receiptInvalidOrMismatched*'
+  }
+  It 'rejects ordinally different job IDs' {
+    $receipt.RequestedJobId += [char]0x00AD
+    { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected } | Should -Throw '*receiptInvalidOrMismatched*'
+  }
+  It 'rejects ordinally different completion and publication tokens' -ForEach @('Outcome','Archive','Latest','WebApp','Mail') {
+    $fields = if ($_ -eq 'Outcome') { $receipt.Assessment } else { $receipt.Publication }
+    $fields[$_] += [char]0x00AD
+    { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected } | Should -Throw '*receiptInvalidOrMismatched*'
+  }
   It 'rejects source/output fault <_> even for a Completed job' -ForEach @('source','source-whitespace','source-shape','source-empty','missing','duplicate','inline-marker','oversized','output-shape','truncated') {
     $output = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress)
     switch ($_) {
