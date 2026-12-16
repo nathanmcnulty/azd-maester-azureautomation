@@ -27,7 +27,7 @@ Those remain separate live acceptance gates in issue #24 and the backlog.
 ## Canonical target guards
 
 The deployment hooks vendor `maester-azd-hooks` 1.0.0 (pilot) from the reviewed
-Reference #111 candidate `fd26f7351f36c569067ae37edcb35d6b6cc40f29`.
+merged Reference #161 revision `c30bb99fbb89a0fa7b03c314fc52660579acf7cc`.
 `azd-components.lock.json` records the exact source revision and file hashes;
 there is no runtime dependency on a reference checkout.
 
