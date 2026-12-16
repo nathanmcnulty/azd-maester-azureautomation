@@ -408,9 +408,9 @@ function Update-MaesterExistingRunbookRuntime {
   # These selected-environment outputs come from the declared runtime resource,
   # never from an ambient override or the runbook's current binding.
   if ($ExpectedRuntimeName -isnot [string] -or $ExpectedRuntimeVersion -isnot [string] -or
-      $ExpectedRuntimeVersion -cnotmatch '^[0-9]+\.[0-9]+$' -or
-      $ExpectedRuntimeName -cne "PowerShell-$($ExpectedRuntimeVersion.Replace('.', ''))-Maester") {
-    throw 'The deployment runtime name/version outputs are missing or inconsistent.'
+      $ExpectedRuntimeName -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*\z' -or
+      $ExpectedRuntimeVersion -cnotmatch '^[0-9]+\.[0-9]+\z') {
+    throw 'The deployment runtime name/version outputs are missing or invalid.'
   }
   $runtimeId = "$ExpectedAccountId/runtimeEnvironments/$ExpectedRuntimeName"
   $runtime = & $GetResource "$runtimeId`?api-version=2024-10-23"

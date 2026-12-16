@@ -1,9 +1,8 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
   function New-RuntimePatchFixture {
-    param([string]$Version = '7.4')
+    param([string]$Version = '7.4', [string]$RuntimeName = "PowerShell-$($Version.Replace('.', ''))-Maester")
     $accountId = '/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test'
-    $runtimeName = "PowerShell-$($Version.Replace('.', ''))-Maester"
     # Use deserialized ARM JSON rather than synthetic hashtables. False, zero,
     # null, missing fields and escaped text must retain their service types.
     $runbook = @'
@@ -84,10 +83,12 @@ BeforeAll {
 Describe 'Existing runbook runtime-only PATCH' {
   BeforeEach { New-RuntimePatchFixture }
 
-  It 'binds PowerShell <Version> by one exact PATCH and preserves raw metadata and content' -ForEach @(
-    @{ Version = '7.4' }, @{ Version = '7.6' }
+  It 'binds <Name> by one exact PATCH and preserves raw metadata and content' -ForEach @(
+    @{ Version = '7.4'; Name = 'PowerShell-74-Maester' },
+    @{ Version = '7.6'; Name = 'PowerShell-76-Maester' },
+    @{ Version = '7.6'; Name = 'PowerShell-76-Maester-230' }
   ) {
-    New-RuntimePatchFixture -Version $Version
+    New-RuntimePatchFixture -Version $Version -RuntimeName $Name
     $fixture = $global:runtimePatchFixture
     $before = $fixture.Runbook | ConvertTo-Json -Depth 30 | ConvertFrom-Json
     $before.properties.runtimeEnvironment = $fixture.RuntimeName
@@ -106,10 +107,12 @@ Describe 'Existing runbook runtime-only PATCH' {
     ($fixture.Calls -join '|') | Should -Not -Match 'PUT |POST |DELETE |draft|publish\?|/jobs|jobSchedules|roleAssignments|graph.microsoft.com'
   }
 
-  It 'skips PATCH after verifying an already bound PowerShell <Version> runbook on repeated calls' -ForEach @(
-    @{ Version = '7.4' }, @{ Version = '7.6' }
+  It 'skips PATCH after verifying an already bound <Name> runbook on repeated calls' -ForEach @(
+    @{ Version = '7.4'; Name = 'PowerShell-74-Maester' },
+    @{ Version = '7.6'; Name = 'PowerShell-76-Maester' },
+    @{ Version = '7.6'; Name = 'PowerShell-76-Maester-230' }
   ) {
-    New-RuntimePatchFixture -Version $Version
+    New-RuntimePatchFixture -Version $Version -RuntimeName $Name
     $fixture = $global:runtimePatchFixture
     $fixture.Runbook.properties.runtimeEnvironment = $fixture.RuntimeName
     $before = $fixture.Runbook | ConvertTo-Json -Depth 30 -Compress
@@ -210,12 +213,23 @@ Describe 'Existing runbook runtime-only PATCH' {
     ($fixture.Calls -join '|') | Should -Not -Match 'PATCH |PUT |POST |DELETE '
   }
 
-  It 'rejects unsafe or inconsistent deployed runtime outputs: <Problem>' -ForEach @(
-    @{ Problem = 'mismatched name'; Name = 'PowerShell-76-Maester'; Version = '7.4' },
+  It 'rejects a version mismatch on a valid custom target after its live resource read' {
+    New-RuntimePatchFixture -Version '7.6' -RuntimeName 'PowerShell-76-Maester-230'
+    $fixture = $global:runtimePatchFixture
+    $fixture.Runtime.properties.runtime.version = '7.4'
+    { Invoke-RuntimePatchFixture } | Should -Throw '*exact deployment runtime does not match*'
+    $fixture.Calls | Should -Be @("GET $($fixture.Runtime.id)?api-version=2024-10-23")
+    $fixture.PatchAttempts | Should -Be 0
+  }
+
+  It 'rejects malformed deployed runtime outputs: <Problem>' -ForEach @(
+    @{ Problem = 'name starts with a digit'; Name = '76-Maester'; Version = '7.6' },
     @{ Problem = 'blank name'; Name = ''; Version = '7.4' },
     @{ Problem = 'path injection'; Name = '../PowerShell-74-Maester'; Version = '7.4' },
     @{ Problem = 'query injection'; Name = 'PowerShell-74-Maester?x=1'; Version = '7.4' },
     @{ Problem = 'name whitespace'; Name = ' PowerShell-74-Maester'; Version = '7.4' },
+    @{ Problem = 'name line break'; Name = "PowerShell-76-Maester-230`n"; Version = '7.6' },
+    @{ Problem = 'version line break'; Name = 'PowerShell-76-Maester-230'; Version = "7.6`n" },
     @{ Problem = 'version whitespace'; Name = 'PowerShell-74-Maester'; Version = '7.4 ' },
     @{ Problem = 'non-numeric version'; Name = 'PowerShell-74-Maester'; Version = 'current' }
   ) {
