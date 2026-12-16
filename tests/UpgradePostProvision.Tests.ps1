@@ -463,7 +463,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.InventoryReads | Should -Be 6
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
@@ -495,7 +495,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.SetupCalls | Should -Be 0
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     $fixture.RunbookInventoryResponses.Count | Should -Be 6
     foreach ($response in $fixture.RunbookInventoryResponses) {
       $response.value[0].properties.PSObject.Properties['runtimeEnvironment'] | Should -BeNullOrEmpty
@@ -548,10 +548,46 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     if ($Unbound) { Assert-UpgradeRuntimePatchOnly; $fixture.RuntimePatchAttempts | Should -Be 1 }
     else { Assert-UpgradeNoWrites }
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
+  }
+
+  It 'preserves populated exact association parameters omitted by the list endpoint' {
+    $fixture = $global:upgradeFixture
+    Set-UpgradeJobParameters -Job $fixture.Job -Json 'null'
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json '{"RuntimeValidationOnly":"true"}'
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $beforeExact = $fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress
+
+    Invoke-UpgradeSetup
+
+    Assert-UpgradeRuntimePatchOnly
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
+  }
+
+  It 'rejects exact-only parameter drift on read <Read> with <ExpectedPatches> runtime PATCH attempts' -ForEach @(
+    @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH' },
+    @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment' }
+  ) {
+    $fixture = $global:upgradeFixture
+    Set-UpgradeJobParameters -Job $fixture.Job -Json 'null'
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json '{"RuntimeValidationOnly":"true"}'
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture.ChangedExactRead = $Read
+    $fixture.BeforeExactJobRead = {
+      param($response, $f)
+      if ($f.ExactJobReads -eq $f.ChangedExactRead) { $response.properties.parameters.RuntimeValidationOnly = 'false' }
+    }
+
+    { Invoke-UpgradeSetup } | Should -Throw "*association properties changed $Stage*"
+
+    if ($ExpectedPatches) { Assert-UpgradeRuntimePatchOnly }
+    else { Assert-UpgradeNoWrites }
+    $fixture.RuntimePatchAttempts | Should -Be $ExpectedPatches
+    $fixture.ExactJobReads | Should -Be $Read
   }
 
   It 'accepts only null/empty list serialization changes at <Stage>: <Initial> to <Next>' -ForEach @(
@@ -608,7 +644,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.InventoryReads | Should -Be 3
-    $fixture.ExactJobReads | Should -Be 0
+    $fixture.ExactJobReads | Should -Be 2
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact

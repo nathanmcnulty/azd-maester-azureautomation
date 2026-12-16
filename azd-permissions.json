@@ -643,7 +643,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         }
       ]
     },
@@ -669,7 +669,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         }
       ]
     },
@@ -691,7 +691,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -717,7 +717,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -743,7 +743,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -769,7 +769,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -795,7 +795,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -821,7 +821,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
@@ -847,7 +847,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "424f29efce2b0e59bad4e3b7b10be2a681163d019758a15f52a61ae65cc08b35"
+          "sha256": "c2251cc627105a36c065d95a06051bfde86df8a8876fd0d09b290036ff68aae0"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
