@@ -1,5 +1,6 @@
 BeforeAll {
   . (Join-Path $PSScriptRoot '../scripts/JobScheduleOwnership.ps1')
+  $script:quotaRead = 'az rest --method GET --uri https://management.azure.com/subscriptions/sub-test/providers/Microsoft.Automation/automationAccounts?api-version=2024-10-23 --subscription sub-test -o json --only-show-errors'
   $script:hookPath = Join-Path $PSScriptRoot '../scripts/Run-AzdPreProvision.ps1'
   $script:accountId = '/subscriptions/sub-test/resourceGroups/rg-test/providers/Microsoft.Automation/automationAccounts/aa-test'
   $script:principalId = '11111111-1111-1111-1111-111111111111'
@@ -48,7 +49,9 @@ BeforeAll {
         $global:maesterOfflineCalls.Add("az $command")
         $global:LASTEXITCODE = 0
         if ($command -like 'group exists *') { return $global:maesterOfflineScenario.GroupExists }
-        if ($command -like 'automation account list *') { return '[]' }
+        if ($command -eq 'rest --method GET --uri https://management.azure.com/subscriptions/sub-test/providers/Microsoft.Automation/automationAccounts?api-version=2024-10-23 --subscription sub-test -o json --only-show-errors') {
+          return '{"value":[]}'
+        }
         if ($command -like 'rest --method GET *') {
           if ($command -like '*/runbooks/maester-runbook/content?*') {
             if ($global:maesterOfflineScenario.ContainsKey('FailContent') -and $global:maesterOfflineScenario.FailContent) { $global:LASTEXITCODE = 1; return }
@@ -137,10 +140,11 @@ Describe 'Automation jobSchedule ownership rules' {
 }
 
 Describe 'Preprovision hook preserves Azure state' {
-  It 'generates an ID for a verified absent resource group without listing or deleting resources' {
+  It 'generates an ID for a verified absent group with only the subscription quota read' {
     $scenario = New-OfflineScenario -GroupExists 'false'
     Invoke-OfflinePreProvision -Scenario $scenario
-    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'rest|DELETE|lock delete'
+    @($global:maesterOfflineCalls | Where-Object { $_ -like 'az rest *' }) | Should -BeExactly $script:quotaRead
+    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'DELETE|lock delete'
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 
@@ -148,7 +152,8 @@ Describe 'Preprovision hook preserves Azure state' {
     $scenario = New-OfflineScenario
     $scenario.Values.Remove('AZURE_RESOURCE_GROUP')
     Invoke-OfflinePreProvision -Scenario $scenario
-    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'group exists|rest|DELETE'
+    @($global:maesterOfflineCalls | Where-Object { $_ -like 'az rest *' }) | Should -BeExactly $script:quotaRead
+    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'group exists|DELETE'
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 
