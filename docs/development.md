@@ -4,7 +4,8 @@ Use PowerShell 7.6 or newer for local setup, azd hooks, runbook validation,
 and the maintained Automation runbook. Owned scripts in `scripts/` enforce
 this minimum before executing their bodies. Shared vendored sources retain
 their reviewed immutable revisions; historical validation receipts retain
-the versions originally tested.
+the versions originally tested. See [Azure Automation runtime observations](runtime-observations.md)
+for the recorded hosts and exact runbook qualification.
 
 Run the repository tests from its root in PowerShell 7.6 or newer:
 
