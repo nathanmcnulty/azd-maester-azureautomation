@@ -6,7 +6,7 @@ Microsoft.PowerShell.Core\Import-Module Pester -RequiredVersion 6.2.0
 $global:assessmentProbe = @{
   Imports = [Collections.Generic.List[string]]::new(); Auth = 0; Invokes = 0
   Uploads = [Collections.Generic.List[string]]::new(); Output = [Collections.Generic.List[object]]::new()
-  Mail = ''; Error = ''; ErrorDetails = ''; Drift = ''
+  Mail = ''; Error = ''; ErrorDetails = ''; Drift = ''; TelemetryDisabled = $false
 }
 $locks = Get-Content (Join-Path $Fixtures 'locks.json') -Raw | ConvertFrom-Json -AsHashtable
 function Invoke-WebRequest {
@@ -75,6 +75,7 @@ function Invoke-Maester {
   [CmdletBinding()]
   param($Path,$OutputFolder,$OutputFolderFileName,[switch]$PassThru,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$SkipVersionCheck,$PesterConfiguration,$MailRecipient,$MailUserId)
   $assessmentProbe.Invokes++
+  $assessmentProbe.TelemetryDisabled = $DisableTelemetry.IsPresent
   $assessmentProbe.Mail = [string]$MailRecipient
   $assessmentProbe.Drift = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
   if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or -not $SkipVersionCheck -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }

@@ -56,6 +56,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r = Invoke-OfflineAssessment -RequireNoMail
     $r.ExitCode | Should -Be 0 -Because "$($r.Error) $($r.ErrorDetails)"
     $r.Invokes | Should -Be 1
+    $r.TelemetryDisabled | Should -BeTrue
     $r.Auth | Should -Be 2
     $r.Uploads.Count | Should -Be 2
     $receipt = Get-OfflineReceipt $r
