@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $EnvironmentName = if ($env:AZURE_ENV_NAME) { $env:AZURE_ENV_NAME } else { '' }
 if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { throw 'AZURE_ENV_NAME must identify the selected azd environment.' }
 $ambientValues = Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName
+Assert-MaesterViewerSelection -EnvironmentValues $ambientValues
 if (($SubscriptionId -and $ambientValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) -or
     ($env:AZURE_SUBSCRIPTION_ID -and $ambientValues['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
     ($TenantId -and $ambientValues['AZURE_TENANT_ID'] -ine $TenantId) -or
@@ -51,6 +52,7 @@ if (($env:AZURE_SUBSCRIPTION_ID -and $selectedValues['AZURE_SUBSCRIPTION_ID'] -i
     ($TenantId -and $selectedValues['AZURE_TENANT_ID'] -ine $TenantId)) {
   throw 'The preprovision wizard selected a different Azure target.'
 }
+Assert-MaesterViewerSelection -EnvironmentValues $selectedValues
 if (-not $SubscriptionId) { $SubscriptionId = [string]$selectedValues['AZURE_SUBSCRIPTION_ID'] }
 $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {

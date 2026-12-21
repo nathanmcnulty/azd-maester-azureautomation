@@ -17,6 +17,31 @@ function Assert-MaesterAzdEnvironmentContext {
   return $defaultValues
 }
 
+function Assert-MaesterViewerSelection {
+  param([Parameter(Mandatory)][System.Collections.IDictionary]$EnvironmentValues)
+
+  $enabled = @()
+  foreach ($name in @('INCLUDE_WEB_APP', 'INCLUDE_CONTAINER_WEB_APP', 'INCLUDE_STATIC_WEB_APP')) {
+    $selected = $EnvironmentValues[$name]
+    $process = [Environment]::GetEnvironmentVariable($name)
+    if ($name -ne 'INCLUDE_WEB_APP') {
+      foreach ($value in @($selected, $process)) {
+        if ($null -ne $value -and ($value -isnot [string] -or $value -notmatch '\A(?:true|false)\z')) {
+          throw "$name must be true or false."
+        }
+      }
+    }
+    if ($selected -ieq 'true' -or $process -ieq 'true') { $enabled += $name }
+  }
+  if ($enabled.Count -gt 1) { throw 'Select only one Maester report viewer.' }
+  if ($enabled -contains 'INCLUDE_CONTAINER_WEB_APP') {
+    throw 'Caddy report viewing requires the reviewed signed worker and proxy image set and completed host activation.'
+  }
+  if ($enabled -contains 'INCLUDE_STATIC_WEB_APP') {
+    throw 'Static Web App report viewing has no activated Automation host integration.'
+  }
+}
+
 function Get-MaesterDeploymentValues {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroupName)
