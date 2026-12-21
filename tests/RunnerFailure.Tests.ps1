@@ -23,6 +23,10 @@ $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
 function Write-Step { param([string] $Message) }
 function Invoke-Maester {
+  param([switch]$DisableTelemetry)
+  if ($DisableTelemetry) {
+    New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
+  }
   if ($env:RUNNER_TEST_DRIFT_DEFAULT -eq '1') {
     if ($null -ne [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')) { throw 'Ordinary run inherited a drift input path.' }
     if ($maesterInvokeParameters.PesterConfiguration.Run.ExcludePath.Value -notcontains (Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) { throw 'Ordinary run did not exclude MT1060.' }
@@ -105,6 +109,7 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
+    (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'telemetry-disabled')) | Should -BeTrue
     Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
   }
 

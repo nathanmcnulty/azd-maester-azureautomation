@@ -371,7 +371,7 @@ function ConvertTo-MaesterCanonicalJson {
 }
 
 function ConvertTo-MaesterJobSchedulePropertiesJson {
-  param([Parameter(Mandatory)]$Properties)
+  param([Parameter(Mandatory)]$Properties, [switch]$OmitParameterValues)
 
   # Observed GET/list responses use {} and null for no supplied parameters.
   # Copy only the outer bag: never alter raw evidence or nested parameter values.
@@ -385,10 +385,10 @@ function ConvertTo-MaesterJobSchedulePropertiesJson {
   else { throw 'Automation association properties must be an object.' }
   if ($copy.Contains('parameters')) {
     $parameters = $copy['parameters']
-    if ($null -eq $parameters) { $copy['parameters'] = @{} }
-    elseif ($parameters -isnot [System.Collections.IDictionary] -and $parameters -isnot [pscustomobject]) {
+    if ($null -ne $parameters -and $parameters -isnot [System.Collections.IDictionary] -and $parameters -isnot [pscustomobject]) {
       throw 'Automation association parameters must be an object or null.'
     }
+    if ($null -eq $parameters -or $OmitParameterValues) { $copy['parameters'] = @{} }
   }
   return ConvertTo-MaesterCanonicalJson $copy
 }
@@ -408,9 +408,9 @@ function Update-MaesterExistingRunbookRuntime {
   # These selected-environment outputs come from the declared runtime resource,
   # never from an ambient override or the runbook's current binding.
   if ($ExpectedRuntimeName -isnot [string] -or $ExpectedRuntimeVersion -isnot [string] -or
-      $ExpectedRuntimeVersion -cnotmatch '^[0-9]+\.[0-9]+$' -or
-      $ExpectedRuntimeName -cne "PowerShell-$($ExpectedRuntimeVersion.Replace('.', ''))-Maester") {
-    throw 'The deployment runtime name/version outputs are missing or inconsistent.'
+      $ExpectedRuntimeName -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*\z' -or
+      $ExpectedRuntimeVersion -cnotmatch '^[0-9]+\.[0-9]+\z') {
+    throw 'The deployment runtime name/version outputs are missing or invalid.'
   }
   $runtimeId = "$ExpectedAccountId/runtimeEnvironments/$ExpectedRuntimeName"
   $runtime = & $GetResource "$runtimeId`?api-version=2024-10-23"
