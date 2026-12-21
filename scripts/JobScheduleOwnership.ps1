@@ -36,7 +36,8 @@ function Assert-MaesterOwnershipReceiptTarget {
     [Parameter(Mandatory = $true)]$Account,
     [Parameter(Mandatory = $true)]$JobSchedule
   )
-  if ($JobSchedule -isnot [pscustomobject] -and $JobSchedule -isnot [System.Collections.IDictionary]) {
+  if ($JobSchedule -is [array] -or
+      ($JobSchedule -isnot [pscustomobject] -and $JobSchedule -isnot [System.Collections.IDictionary])) {
     throw 'The exact Automation association detail must be a single object.'
   }
   Assert-MaesterJobScheduleIdentity -ExpectedAccountId $ExpectedAccountId -ExpectedJobScheduleId $ExpectedJobScheduleId -JobSchedule $JobSchedule
