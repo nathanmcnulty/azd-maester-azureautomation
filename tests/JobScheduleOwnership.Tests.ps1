@@ -36,6 +36,9 @@ BeforeAll {
         $global:maesterOfflineCalls.Add("azd $($args -join ' ')")
         $global:LASTEXITCODE = 0
         if ($args[0] -eq 'env' -and $args[1] -eq 'get-values') {
+          if ($args -contains '-e' -and $global:maesterOfflineScenario.ContainsKey('SelectedValues')) {
+            return ($global:maesterOfflineScenario.SelectedValues | ConvertTo-Json -Compress)
+          }
           return ($global:maesterOfflineScenario.Values | ConvertTo-Json -Compress)
         }
         if ($args[0] -eq 'env' -and $args[1] -eq 'set') {
@@ -140,6 +143,24 @@ Describe 'Automation jobSchedule ownership rules' {
 }
 
 Describe 'Preprovision hook preserves Azure state' {
+  It 'rejects <label> in the actual preprovision target before resource access or writes' -ForEach @(
+    @{ label = 'a default environment array'; key = 'AZURE_ENV_NAME'; value = @(); defaultRead = $true }
+    @{ label = 'a default subscription array'; key = 'AZURE_SUBSCRIPTION_ID'; value = @('sub-test'); defaultRead = $true }
+    @{ label = 'a selected environment array'; key = 'AZURE_ENV_NAME'; value = @(); defaultRead = $false }
+    @{ label = 'a selected subscription array'; key = 'AZURE_SUBSCRIPTION_ID'; value = @('sub-test'); defaultRead = $false }
+    @{ label = 'a selected tenant array'; key = 'AZURE_TENANT_ID'; value = @(); defaultRead = $false }
+    @{ label = 'a selected boolean tenant'; key = 'AZURE_TENANT_ID'; value = $false; defaultRead = $false }
+  ) {
+    $scenario = New-OfflineScenario -GroupExists 'false'
+    $scenario.SelectedValues = $scenario.Values.Clone()
+    if ($defaultRead) { $scenario.Values[$key] = $value }
+    else { $scenario.SelectedValues[$key] = $value }
+
+    $expected = if ($defaultRead) { '*default azd environment*' } else { '*after the preprovision wizard*' }
+    { Invoke-OfflinePreProvision -Scenario $scenario } | Should -Throw $expected
+    @($global:maesterOfflineCalls | Where-Object { $_ -match '^az |^azd env set ' }).Count | Should -Be 0
+  }
+
   It 'generates an ID for a verified absent group with only the subscription quota read' {
     $scenario = New-OfflineScenario -GroupExists 'false'
     Invoke-OfflinePreProvision -Scenario $scenario
