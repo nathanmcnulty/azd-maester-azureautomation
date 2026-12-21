@@ -27,6 +27,7 @@ Import-Module Pester -RequiredVersion 6.2.0
 $ErrorActionPreference = 'Continue'
 $maesterInvokeParameters = @{}
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
+$testsPath = $tempRoot
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
@@ -36,6 +37,9 @@ if ($env:RUNNER_TEST_MAIL_JOB_ID) {
 }
 $latestPath = Join-Path $tempRoot 'latest.blob'
 Set-Content -LiteralPath $latestPath -Value '<html>last good assessment</html>'
+if ($env:RUNNER_TEST_MODE -eq 'stale-junit') {
+  Set-Content -LiteralPath (Join-Path $tempRoot 'pester-junit.xml') '<testsuites tests="2" errors="0" failures="1" disabled="0" />'
+}
 function Write-Step { param([string] $Message) }
 function Get-AutomationVariable {
   param([string]$Name)
@@ -59,7 +63,7 @@ Import-Module (New-Module -Name Maester -ScriptBlock {
 })
 function Invoke-Maester {
   [CmdletBinding()]
-  param($Path,$OutputFolder,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration,
+  param($Path,$OutputFolder,$OutputFolderFileName,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration,
         $MailRecipient,$MailUserId)
   if ($PSBoundParameters.ContainsKey('MailRecipient') -or $PSBoundParameters.ContainsKey('MailUserId')) {
     throw 'Inline mail arguments reached the assessment.'
@@ -73,14 +77,24 @@ function Invoke-Maester {
     catch {}
   }
   if ($env:RUNNER_TEST_MODE -eq 'graph-stream-error') { Write-Error 'Graph entitlement management request forbidden (403).' }
+  $reportPath = Join-Path $tempRoot "$OutputFolderFileName.html"
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
-    Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
+    Set-Content -LiteralPath $reportPath -Value '<html>security finding</html>'
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'ambiguous-report') {
+    Set-Content -LiteralPath (Join-Path $tempRoot 'other.html') -Value '<html>another report</html>'
   }
   $outcome = 'Failed'
   $reason = 'PesterAssertionFailed'
   if ($env:RUNNER_TEST_MODE -eq 'graph-report-error') { $outcome = 'Error'; $reason = 'HttpRequestException' }
   if ($env:RUNNER_TEST_MODE -eq 'graph-failed-row') { $reason = 'HttpResponseException' }
   if ($PassThru) {
+    $engineErrors = [int]($env:RUNNER_TEST_MODE -eq 'mixed-discovery-error')
+    $engineCount = if ($env:RUNNER_TEST_MODE -eq 'junit-count-mismatch') { 3 } else { 2 }
+    $failures = [int]($outcome -eq 'Failed')
+    if ($env:RUNNER_TEST_MODE -ne 'junit-missing') {
+      Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"$engineCount`" errors=`"$engineErrors`" failures=`"$failures`" disabled=`"0`" />"
+    }
     [pscustomobject]@{
       EndOfJson = 'EndOfJson'
       CurrentVersion = [version]'2.2.0'
@@ -91,6 +105,7 @@ function Invoke-Maester {
       InvestigateCount = 0
       SkippedCount = 0
       NotRunCount = 0
+      OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
       Tests = @(
         [pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() }
         [pscustomobject]@{ Result = $outcome; ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = $reason }) }
@@ -152,7 +167,7 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') | Should -BeFalse
   }
 
   It 'exits nonzero when Maester produces no report' {
@@ -164,13 +179,18 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') | Should -BeFalse
   }
 
-  It 'fails a Graph-incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
+  It 'fails an incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
     @{ Mode = 'graph-stream-error'; Expected = 'assessment.invocationErrors' },
     @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
-    @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' }
+    @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' },
+    @{ Mode = 'mixed-discovery-error'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'junit-missing'; Expected = 'assessment.junitInvalid' },
+    @{ Mode = 'junit-count-mismatch'; Expected = 'assessment.junitCountMismatch' },
+    @{ Mode = 'stale-junit'; Expected = 'assessment.outputAlreadyExists' },
+    @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
     $env:RUNNER_TEST_MODE = $Mode
@@ -198,7 +218,7 @@ function Set-BlobContent {
     (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'telemetry-disabled')) | Should -BeTrue
     (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
       Should -BeExactly '<html>security finding</html>'
-    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
+    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') -Raw | Should -Match 'security finding'
   }
 
   It 'keeps optional mail out of the assessment and makes one sender call for <Name>' -ForEach @(
@@ -243,19 +263,29 @@ function Set-BlobContent {
     }
   }
 
-  It 'does not send mail when the structured assessment contains a provider error' {
-    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'mail-assessment-error'
-    $env:RUNNER_TEST_MODE = 'graph-report-error'
-    $env:RUNNER_TEST_STORAGE = ''
+  It 'does not claim or send mail when the assessment fails with <Mode>' -ForEach @(
+    @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
+    @{ Mode = 'mixed-discovery-error'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' },
+    @{ Mode = 'stale-junit'; Expected = 'assessment.outputAlreadyExists' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "mail-assessment-$Mode"
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'testaccount'
     $env:RUNNER_TEST_MAIL_PARAMETER = 'test@example.invalid'
+    $env:RUNNER_TEST_MAIL_JOB_ID = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'
     try {
       New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
       $output = & pwsh -NoProfile -File $harnessPath 2>&1
       $LASTEXITCODE | Should -Be 1
-      ($output -join "`n") | Should -Match 'assessment.maesterErrors'
+      ($output -join "`n") | Should -Match ([regex]::Escape($Expected))
       Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts') | Should -BeFalse
+      @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.claim').Count | Should -Be 0
     }
-    finally { $env:RUNNER_TEST_MAIL_PARAMETER = $null }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_JOB_ID = $null
+    }
   }
 
   It 'does not retry the exported mail command after <Transport> dispatch' -ForEach @(

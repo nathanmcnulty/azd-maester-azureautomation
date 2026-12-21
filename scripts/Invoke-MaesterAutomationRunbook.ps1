@@ -496,6 +496,11 @@ Write-Output "Using Maester test path: $testsPath"
 
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
+$junitPath = Join-Path $tempRoot 'pester-junit.xml'
+$outputHtmlPath = Join-Path $tempRoot 'assessment.html'
+if ((Test-Path -LiteralPath $junitPath) -or (Test-Path -LiteralPath $outputHtmlPath)) {
+  throw 'assessment.outputAlreadyExists'
+}
 $pesterConfig = [PesterConfiguration]@{
   Run = @{
     # Drift is not an enabled host feature; exclude it before discovery.
@@ -504,11 +509,18 @@ $pesterConfig = [PesterConfiguration]@{
   TestRegistry = @{
     Enabled = $false
   }
+  TestResult = @{
+    Enabled = $true
+    OutputFormat = 'JUnitXml'
+    OutputPath = $junitPath
+    OutputEncoding = 'UTF8'
+  }
 }
 
 $maesterInvokeParameters = @{
   Path                = $testsPath
   OutputFolder        = $tempRoot
+  OutputFolderFileName = 'assessment'
   NonInteractive      = $true
   DisableTelemetry    = $true
   PassThru            = $true
@@ -569,17 +581,51 @@ foreach ($test in $tests) {
     if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
   }
 }
+
+# Pester records discovery and container errors outside the rows returned by Maester.
+$reader = $null
+try {
+  $settings = [Xml.XmlReaderSettings]::new()
+  $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $settings.XmlResolver = $null
+  $settings.MaxCharactersInDocument = 16777216
+  $reader = [Xml.XmlReader]::Create($junitPath, $settings)
+  $document = [Xml.XmlDocument]::new()
+  $document.XmlResolver = $null
+  $document.Load($reader)
+  $root = $document.DocumentElement
+  if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw 'assessment.junitInvalid' }
+  $junit = @{}
+  foreach ($name in 'tests','errors','failures','disabled') {
+    $number = 0
+    $value = $root.GetAttribute($name)
+    if ($value -cnotmatch '^(0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
+      throw 'assessment.junitInvalid'
+    }
+    $junit[$name] = $number
+  }
+}
+catch { throw 'assessment.junitInvalid' }
+finally { if ($null -ne $reader) { $reader.Dispose() } }
+if ($junit.errors -ne 0) { throw 'assessment.junitErrors' }
+
+# Maester can reclassify a Pester failure or skip as Investigate.
+$investigateFailures = $junit.failures - $assessment.FailedCount
+$investigateDisabled = $junit.disabled - $assessment.SkippedCount - $assessment.NotRunCount
+if ($junit.tests -ne $assessment.TotalCount -or $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
+    ($investigateFailures + $investigateDisabled) -gt $assessment.InvestigateCount -or
+    ($junit.failures + $junit.disabled) -gt $junit.tests) {
+  throw 'assessment.junitCountMismatch'
+}
+$generatedHtml = @(Get-ChildItem -LiteralPath $tempRoot -Recurse -Filter '*.html' -File)
+if ([string]::IsNullOrWhiteSpace($assessment.OutputFiles.OutputHtmlFile) -or
+    [IO.Path]::GetFullPath($assessment.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($outputHtmlPath) -or
+    $generatedHtml.Count -ne 1 -or $generatedHtml[0].FullName -cne $outputHtmlPath -or $generatedHtml[0].Length -le 0) {
+  throw 'assessment.reportOutputInvalid'
+}
+
 Write-Output 'Invoke-Maester execution completed.'
-
-$generatedHtml = Get-ChildItem -Path $tempRoot -Recurse -Filter '*.html' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($generatedHtml -and $generatedHtml.Length -gt 0) {
-  $outputHtmlPath = $generatedHtml.FullName
-  Write-Output "Using generated HTML report: $outputHtmlPath"
-}
-else {
-  throw 'Invoke-Maester did not generate a nonempty HTML report.'
-}
-
+Write-Output "Using generated HTML report: $outputHtmlPath"
 Write-Output "Maester run completed. Report generated successfully."
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
