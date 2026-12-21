@@ -51,7 +51,8 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       Values = @{ AZURE_ENV_NAME = 'guard'; AZURE_SUBSCRIPTION_ID = $script:guardSub; AZURE_TENANT_ID = $script:guardTenant; AZURE_RESOURCE_GROUP = 'rg-guard'; AZURE_LOCATION = 'westus2' }
       Cli = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[string]]::new()
       Headers = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); Connects = [Collections.Generic.List[object]]::new()
-      DisableTargetAfterArmToken = $false
+      DisableTargetAfterArmToken = $false; SourceFault = ''
+      RunbookContent = Get-Content (Join-Path $script:guardRepo 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
       JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
     }
     function global:az {
@@ -93,7 +94,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       throw "Offline tripwire: unexpected azd call $args"
     }
     function global:Invoke-RestMethod {
-      param($Method, $Uri, $Headers, $Body, $ContentType, [switch]$SkipHttpErrorCheck, $StatusCodeVariable)
+      param($Method, $Uri, $Headers, $Body, $ContentType, [switch]$SkipHttpErrorCheck, $StatusCodeVariable, $MaximumRedirection, $TimeoutSec)
       $f = $global:targetGuard
       $f.Headers.Add([string]$Headers.Authorization)
       if ($Method -ne 'GET') {
@@ -122,6 +123,22 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         if ($path -match '/runbooks/maester-runbook/content$') { return $f.Published }
         if ($path -match '/runbooks/maester-runbook$') { return [pscustomobject]@{ properties = @{ state = 'Published' } } }
         if ($path -eq "https://management.azure.com$($f.Job.id)") { return $f.Job }
+      }
+      if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook\?') {
+        $id = "$($f.Metadata.id)/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/runbooks/maester-runbook"
+        if ($f.SourceFault -eq 'foreign metadata') { $id += '-other' }
+        return [pscustomobject]@{ id = $id; type = 'Microsoft.Automation/automationAccounts/runbooks'; properties = @{ state = 'Published'; runbookType = 'PowerShell' } }
+      }
+      if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook/content\?') {
+        if ($f.SourceFault -eq 'unavailable preflight') { throw 'Synthetic missing published content' }
+        if ($f.SourceFault -eq 'older published source') { return '# no runtime-only contract' }
+        if ($f.SourceFault -eq 'disabled after source') { $f.Metadata.state = 'Disabled' }
+        return $f.RunbookContent
+      }
+      if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/runbookContent\?') {
+        if ($f.SourceFault -eq 'unavailable job snapshot') { throw 'Synthetic missing job snapshot' }
+        if ($f.SourceFault -eq 'different job source') { return '# different executable' }
+        return $f.RunbookContent
       }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') { return [pscustomobject]@{ value = @() } }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+\?') { return [pscustomobject]@{ properties = @{ status = $f.JobStatus; exception = $f.JobException } } }
@@ -239,8 +256,24 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $f.Cli[2] | Should -Match "^account get-access-token .*--subscription $script:guardSub"
     $f.Cli[3] | Should -Match "^rest .*management.azure.com/subscriptions/${script:guardSub}\?"
     $f.Writes.Count | Should -Be 0
-    $f.Reads.Count | Should -Be 0
+    $f.Reads.Count | Should -Be 2
     $f.JobBodies.Count | Should -Be 0
+  }
+
+  It 'requires exact source through the actual runtime-only caller with <Fault>' -ForEach @(
+    @{ Fault = 'foreign metadata'; Expected = '*publishedRunbookInvalid*'; Submit = $false }
+    @{ Fault = 'unavailable preflight'; Expected = '*publishedContentUnavailable*'; Submit = $false }
+    @{ Fault = 'older published source'; Expected = '*publishedContentMismatch*'; Submit = $false }
+    @{ Fault = 'disabled after source'; Expected = '*Enabled*'; Submit = $false }
+    @{ Fault = 'different job source'; Expected = '*jobContentMismatch*'; Submit = $true }
+    @{ Fault = 'unavailable job snapshot'; Expected = '*jobContentUnavailable*'; Submit = $true }
+  ) {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.SourceFault = $Fault
+    { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw $Expected
+    $f.JobBodies.Count | Should -Be ([int]$Submit)
+    @($f.Reads | Where-Object { $_ -match '/jobs/[^/]+/runbookContent' }).Count | Should -Be ([int]$Submit)
   }
 
   It 'serializes the actual job parameter contract for <Mode>' -ForEach @(@{ Mode = 'default' }, @{ Mode = 'enabled' }, @{ Mode = 'explicit false' }) {
@@ -293,8 +326,15 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
 
 
 
-  It 'executes real Setup imports/publication and Exchange branch: <ExchangeMode>' -ForEach @(
-    @{ ExchangeMode = 'disabled' }, @{ ExchangeMode = 'valid' }, @{ ExchangeMode = 'wrong tenant' }, @{ ExchangeMode = 'missing token' }, @{ ExchangeMode = 'CLI failure' }
+  It 'executes real Setup with Exchange <ExchangeMode> and binding detail <NewDetail>' -ForEach @(
+    @{ ExchangeMode = 'disabled'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'valid'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'wrong tenant'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'missing token'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'CLI failure'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'unexpected parameters' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'hybrid worker' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'missing parameters' }
   ) {
     # Retain every real script/module except the external Graph grant boundary.
     $root = Join-Path $TestDrive ('setup-publication-' + [guid]::NewGuid().ToString('N'))
@@ -330,7 +370,12 @@ Export-ModuleMember -Function *
     $tags = @{ workload = 'maester'; solution = 'automation-account'; environment = 'guard'; managedBy = 'azd' }
     $f.Account = [pscustomobject]@{ id = "$scope/providers/Microsoft.Automation/automationAccounts/aa-guard"; name = 'aa-guard'; type = 'Microsoft.Automation/automationAccounts'; tags = $tags; identity = @{ type = 'SystemAssigned'; principalId = $principal } }
     $f.Storage = [pscustomobject]@{ id = "$scope/providers/Microsoft.Storage/storageAccounts/stguard"; name = 'stguard'; type = 'Microsoft.Storage/storageAccounts'; tags = $tags }
-    $f.Job = [pscustomobject]@{ id = "$($f.Account.id)/jobSchedules/$jobId"; properties = @{ jobScheduleId = $jobId; schedule = @{ name = 'maester-weekly-sunday' }; runbook = @{ name = 'maester-runbook' } } }
+    $f.Job = [pscustomobject]@{ id = "$($f.Account.id)/jobSchedules/$jobId"; properties = [pscustomobject]@{ jobScheduleId = $jobId; schedule = @{ name = 'maester-weekly-sunday' }; runbook = @{ name = 'maester-runbook' }; parameters = @{}; runOn = $null } }
+    switch ($NewDetail) {
+      'unexpected parameters' { $f.Job.properties.parameters = @{ RuntimeValidationOnly = 'true' } }
+      'hybrid worker' { $f.Job.properties.runOn = 'unexpected-worker' }
+      'missing parameters' { $f.Job.properties.PSObject.Properties.Remove('parameters') }
+    }
     $f.Values.automationAccountName = 'aa-guard'; $f.Values.automationPrincipalId = $principal
     $f.Values.STORAGE_ACCOUNT_NAME = 'stguard'; $f.Values.WEB_APP_ENABLED = 'false'
     $f.Values.AUTOMATION_JOB_SCHEDULE_ID = $jobId; $f.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
@@ -338,6 +383,13 @@ Export-ModuleMember -Function *
     try {
       & (Join-Path $root 'scripts/Setup-PostDeploy.ps1') -SubscriptionId $script:guardSub -TenantId $script:guardTenant -EnvironmentName guard -ResourceGroupName rg-guard -IncludeExchange:$exchangeEnabled -IncludeTeams:$false -IncludeAzure:$false
     } catch { $failure = $_ }
+    if ($NewDetail -ne 'expected') {
+      $failure | Should -Not -BeNullOrEmpty
+      $failure.Exception.Message | Should -Match 'new Automation association detail'
+      @($f.Writes | Where-Object { $_ -match '^PUT .*?/jobSchedules/' }).Count | Should -Be 1
+      $f.Values.ContainsKey('AUTOMATION_OWNED_JOB_SCHEDULE_ID') | Should -BeFalse
+      return
+    }
     if ($exchangeEnabled) {
       $exchangeCalls = @($f.Cli | Where-Object { $_ -match '--resource https://outlook.office365.com' })
       $exchangeCalls.Count | Should -Be 1

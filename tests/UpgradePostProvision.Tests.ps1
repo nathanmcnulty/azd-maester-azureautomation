@@ -485,6 +485,32 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
   }
 
+  It 'accepts a consistent null or populated list projection through <Operation> and preserves the exact parameter bag' -ForEach @(
+    @{ Operation = 'rollout'; StartNull = $true; Version = '7.6'; PreviousBinding = 'PowerShell-74-Maester' }
+    @{ Operation = 'rollback'; StartNull = $false; Version = '7.4'; PreviousBinding = 'PowerShell-76-Maester' }
+  ) {
+    $fixture = $global:upgradeFixture
+    $fixture.ProviderParameters = '{"StorageAccount":"stfixture","BundleBlob":"fixture.zip","BundleSha256":"' + ('a' * 64) + '","ScopeLabel":"fixture"}'
+    $fixture.StartNull = $StartNull
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json $fixture.ProviderParameters
+    Set-UpgradeJobParameters -Job $fixture.Job -Json $(if ($StartNull) { 'null' } else { $fixture.ProviderParameters })
+    Set-UpgradeRuntimeVersion -Version $Version
+    $fixture.Runbook.properties.runtimeEnvironment = $PreviousBinding
+    $fixture.BeforeJobListRead = {
+      param($response, $f)
+      if ($f.InventoryReads -eq 2) {
+        Set-UpgradeJobParameters -Job $response.value[0] -Json $(if ($f.StartNull) { $f.ProviderParameters } else { 'null' })
+      }
+    }
+    $before = $fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress
+
+    Invoke-UpgradeSetup
+
+    Assert-UpgradeRuntimePatchOnly
+    $fixture.ExactJobReads | Should -Be 3
+    ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $before
+  }
+
   It 'rejects exact-only parameter drift on read <Read> with <ExpectedPatches> runtime PATCH attempts' -ForEach @(
     @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH' },
     @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment' }

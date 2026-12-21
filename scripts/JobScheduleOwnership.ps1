@@ -36,8 +36,15 @@ function Assert-MaesterOwnershipReceiptTarget {
     [Parameter(Mandatory = $true)]$Account,
     [Parameter(Mandatory = $true)]$JobSchedule
   )
+  if ($JobSchedule -is [array] -or
+      ($JobSchedule -isnot [pscustomobject] -and $JobSchedule -isnot [System.Collections.IDictionary])) {
+    throw 'The exact Automation association detail must be a single object.'
+  }
   Assert-MaesterJobScheduleIdentity -ExpectedAccountId $ExpectedAccountId -ExpectedJobScheduleId $ExpectedJobScheduleId -JobSchedule $JobSchedule
-  if (-not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
+  $continuation = ([pscustomobject]$JobSchedule).PSObject.Properties['nextLink']
+  if (($continuation -and $null -ne $continuation.Value -and
+        ($continuation.Value -isnot [string] -or $continuation.Value -cne '')) -or
+      -not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
       [string]$Account.id -ine $ExpectedAccountId -or
       [string]$Account.identity.principalId -ine $ExpectedPrincipalId -or
       [string]$JobSchedule.properties.schedule.name -ine 'maester-weekly-sunday' -or
@@ -391,6 +398,20 @@ function ConvertTo-MaesterJobSchedulePropertiesJson {
     if ($null -eq $parameters -or $OmitParameterValues) { $copy['parameters'] = @{} }
   }
   return ConvertTo-MaesterCanonicalJson $copy
+}
+
+function Test-MaesterJobScheduleProjection {
+  param(
+    [Parameter(Mandatory)]$ListedProperties,
+    [Parameter(Mandatory)]$ExactProperties
+  )
+
+  # A null List parameter bag can hide saved values. Only detail supplies those
+  # values in that case. An object in List must agree with detail as returned.
+  $listed = [pscustomobject]$ListedProperties
+  $omitsParameters = $listed.PSObject.Properties['parameters'] -and $null -eq $listed.parameters
+  $expected = ConvertTo-MaesterJobSchedulePropertiesJson $ExactProperties -OmitParameterValues:$omitsParameters
+  return (ConvertTo-MaesterJobSchedulePropertiesJson $ListedProperties) -ceq $expected
 }
 
 function Update-MaesterExistingRunbookRuntime {
