@@ -2,7 +2,7 @@
 BeforeAll {
     $script:runner = Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
     $start = $script:runner.IndexOf('Write-Output "Running Invoke-Maester')
-    $end = $script:runner.IndexOf("if (`$invocationErrors.Count -gt 0)", $start)
+    $end = $script:runner.IndexOf('$assessmentEvidence = Get-MaesterAssessmentEvidence', $start)
     if ($start -lt 0 -or $end -lt $start) { throw 'Production invocation block was not found.' }
     $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($start, $end - $start))
     $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
