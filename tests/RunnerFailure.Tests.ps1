@@ -71,6 +71,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     (($r.Output -join "`n") + $r.Console) | Should -Not -Match 'private|offline-token|DIAGNOSTIC|ScriptBlock|ErrorRecord'
   }
   It 'keeps the last good report when Graph failures are present in <Mode>' -ForEach @(
+    @{ Mode = 'maester-error'; Expected = 'assessment.maesterErrors' },
     @{ Mode = 'graph-incomplete'; Expected = 'assessment.unclassifiedFailure' },
     @{ Mode = 'graph-nonterminating'; Expected = 'assessment.invocationErrors' }
   ) {

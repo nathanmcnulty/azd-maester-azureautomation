@@ -21,6 +21,18 @@ BeforeAll {
         param($Path,$OutputFolder,$OutputFolderFileName,$NonInteractive,$PassThru,$DisableTelemetry,$SkipVersionCheck,$PesterConfiguration)
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
         if ($script:throwDuringRun) { throw 'controlled Maester failure' }
+        [pscustomobject]@{
+            EndOfJson = 'EndOfJson'
+            CurrentVersion = [version]'2.2.0'
+            TotalCount = 1
+            PassedCount = 1
+            FailedCount = 0
+            ErrorCount = 0
+            InvestigateCount = 0
+            SkippedCount = 0
+            NotRunCount = 0
+            Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
+        }
     }
 }
 Describe 'Default-disabled drift isolation' {
