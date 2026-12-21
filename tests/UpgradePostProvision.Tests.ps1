@@ -485,18 +485,47 @@ Describe 'Existing upgrade postdeployment preservation' {
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
   }
 
-  It 'rejects exact-only parameter drift on read <Read> with <ExpectedPatches> runtime PATCH attempts' -ForEach @(
-    @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH' },
-    @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment' }
+  It 'accepts a consistent null or populated list projection through <Operation> and preserves the exact parameter bag' -ForEach @(
+    @{ Operation = 'rollout'; StartNull = $true; Version = '7.6'; PreviousBinding = 'PowerShell-74-Maester' }
+    @{ Operation = 'rollback'; StartNull = $false; Version = '7.4'; PreviousBinding = 'PowerShell-76-Maester' }
+  ) {
+    $fixture = $global:upgradeFixture
+    $fixture.ProviderParameters = '{"StorageAccount":"stfixture","BundleBlob":"fixture.zip","BundleSha256":"' + ('a' * 64) + '","ScopeLabel":"fixture"}'
+    $fixture.StartNull = $StartNull
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json $fixture.ProviderParameters
+    Set-UpgradeJobParameters -Job $fixture.Job -Json $(if ($StartNull) { 'null' } else { $fixture.ProviderParameters })
+    Set-UpgradeRuntimeVersion -Version $Version
+    $fixture.Runbook.properties.runtimeEnvironment = $PreviousBinding
+    $fixture.BeforeJobListRead = {
+      param($response, $f)
+      if ($f.InventoryReads -eq 2) {
+        Set-UpgradeJobParameters -Job $response.value[0] -Json $(if ($f.StartNull) { $f.ProviderParameters } else { 'null' })
+      }
+    }
+    $before = $fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress
+
+    Invoke-UpgradeSetup
+
+    Assert-UpgradeRuntimePatchOnly
+    $fixture.ExactJobReads | Should -Be 3
+    ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $before
+  }
+
+  It 'rejects exact-only parameter drift <Kind> on read <Read> with <ExpectedPatches> runtime PATCH attempts' -ForEach @(
+    @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH'; Kind = 'plain' }
+    @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment'; Kind = 'plain' }
+    @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH'; Kind = 'ordinal only' }
+    @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment'; Kind = 'ordinal only' }
   ) {
     $fixture = $global:upgradeFixture
     Set-UpgradeJobParameters -Job $fixture.Job -Json 'null'
     Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json '{"RuntimeValidationOnly":"true"}'
     Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
     $fixture.ChangedExactRead = $Read
+    $fixture.ChangedParameter = if ($Kind -eq 'ordinal only') { 'tr' + [char]0x00AD + 'ue' } else { 'false' }
     $fixture.BeforeExactJobRead = {
       param($response, $f)
-      if ($f.ExactJobReads -eq $f.ChangedExactRead) { $response.properties.parameters.RuntimeValidationOnly = 'false' }
+      if ($f.ExactJobReads -eq $f.ChangedExactRead) { $response.properties.parameters.RuntimeValidationOnly = $f.ChangedParameter }
     }
 
     { Invoke-UpgradeSetup } | Should -Throw "*association properties changed $Stage*"
@@ -576,6 +605,7 @@ Describe 'Existing upgrade postdeployment preservation' {
     @{ Problem = 'nonempty parameter loss to null'; ListJson = '{"ExistingParameter":"retained"}'; ExactJson = 'null' },
     @{ Problem = 'nonempty parameter change'; ListJson = '{"ExistingParameter":"retained"}'; ExactJson = '{"ExistingParameter":"changed"}' },
     @{ Problem = 'nonempty parameter addition'; ListJson = '{}'; ExactJson = '{"ExistingParameter":"added"}' },
+    @{ Problem = 'ordinal parameter change'; ListJson = '{"ExistingParameter":"retained"}'; ExactJson = '{"ExistingParameter":"re\u00adtained"}' },
     @{ Problem = 'nested null removal'; ListJson = '{"Config":{"Nested":null}}'; ExactJson = '{"Config":{}}' },
     @{ Problem = 'nested null versus empty string'; ListJson = '{"Config":{"Nested":null}}'; ExactJson = '{"Config":{"Nested":""}}' },
     @{ Problem = 'nested boolean versus string'; ListJson = '{"Config":{"Nested":false}}'; ExactJson = '{"Config":{"Nested":"false"}}' },

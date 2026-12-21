@@ -6,6 +6,8 @@ The ownership checks fail closed on unreadable, malformed, paginated, missing, c
 
 Azure Automation [jobSchedule GET responses](https://learn.microsoft.com/en-us/rest/api/automation/job-schedule/get?view=rest-automation-2024-10-23) can omit top-level `name` and `type`. Association identity therefore requires the exact full resource ID and matching `properties.jobScheduleId`; any supplied name/type must agree. The required GUID is never recovered from a label, raw responses are not rewritten, and a replacement GUID still requires explicit reconciliation even when schedule/runbook linkage is unchanged. Schedule and runbook resource checks remain strict.
 
+Azure can return `parameters: null` in List even when the exact association contains saved parameters. The hooks read the selected association by GUID. A populated List response must agree with the exact detail, and a null List projection can omit only the parameter values. Postprovision compares exact detail again before a runtime rebind and at final readback. A newly created association must read back with no parameters and no hybrid worker before the ownership receipt is saved. For rollback, capture the original association's exact detail along with the runtime and published script, then compare it with exact detail after rebinding.
+
 ## Bounded runtime-only mode
 
 For an existing verified deployment, explicitly set:

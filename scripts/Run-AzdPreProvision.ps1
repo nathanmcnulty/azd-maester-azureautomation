@@ -165,6 +165,20 @@ if ($account) {
 $verifiedResources = Assert-MaesterExistingAutomationResources -ExpectedAccountId $expectedAccountId `
   -Account $account -JobSchedules $jobSchedules -Schedules $schedules -Runbooks $runbooks `
   -Ownership $ownership -RequireExisting:$preserveUpgradeAccess
+if ($verifiedResources.Existing) {
+  $detailUri = "https://management.azure.com$expectedAccountId/jobSchedules/$($ownership.OwnedJobScheduleId)?api-version=2023-11-01"
+  $detailJson = & az rest --method GET --uri $detailUri --subscription $SubscriptionId -o json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($detailJson)) {
+    throw 'Could not inspect the exact Automation jobSchedule.'
+  }
+  $association = ConvertFrom-Json -InputObject ($detailJson -join "`n") -NoEnumerate -ErrorAction Stop
+  Assert-MaesterOwnershipReceiptTarget -ExpectedAccountId $expectedAccountId -ExpectedPrincipalId $account.identity.principalId `
+    -ExpectedJobScheduleId $ownership.OwnedJobScheduleId -Account $account -JobSchedule $association
+  if (-not (Test-MaesterJobScheduleProjection -ListedProperties $verifiedResources.JobSchedule.properties `
+        -ExactProperties $association.properties)) {
+    throw 'The existing Automation association properties changed or disagree with the inventory.'
+  }
+}
 if ($preserveUpgradeAccess) {
   # The bounded mode leaves non-runtime infrastructure untouched. Its existing
   # outputs must still resolve to the exact deployed resources before ARM runs.
@@ -201,7 +215,7 @@ if ($preserveUpgradeAccess) {
     $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($publishedContent)))
     $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localContent)))
     Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
-    if ($publishedContent -cne $localContent) {
+    if (-not [string]::Equals($publishedContent, $localContent, [StringComparison]::Ordinal)) {
       throw 'Runtime-only upgrade requires matching published/local runbook content; review and separately authorize any script replacement before retrying.'
     }
   }
