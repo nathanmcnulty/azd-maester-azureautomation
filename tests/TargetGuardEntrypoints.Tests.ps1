@@ -128,6 +128,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         if ($Uri -match '/content\?') {
           if ($f.EvidenceFault -eq 'published-mismatch') { return '# obsolete published runbook' }
           if ($f.EvidenceFault -eq 'published-shape') { return ,@($f.RunbookContent) }
+          if ($f.EvidenceFault -eq 'subscription-disabled-after-read') { $f.Metadata.state = 'Disabled' }
           return $f.RunbookContent
         }
         $identity = "$($f.Metadata.id)/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/runbooks/maester-runbook"
@@ -432,6 +433,16 @@ Export-ModuleMember -Function *
     $f.JobBodies.Count | Should -Be 1
     ($f.Reads -join '|') | Should -Not -Match '/streams'
     @($f.Reads | Where-Object { $_ -match '/runbooks/maester-runbook/content\?api-version=2024-10-23$' }).Count | Should -Be 1
+  }
+  It 'refuses to submit when the selected subscription becomes disabled after published source readback' {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.EvidenceFault = 'subscription-disabled-after-read'
+    { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw '*Enabled*'
+    $f.Cli[-1] | Should -Match "^rest .*management.azure.com/subscriptions/${script:guardSub}\?"
+    $f.Reads[-1] | Should -Match '/runbooks/maester-runbook/content\?'
+    $f.Writes.Count | Should -Be 0
+    $f.JobBodies.Count | Should -Be 0
   }
   It 'propagates explicit no-mail qualification and binds both exact job read endpoints' {
     $f = $global:targetGuard; $f.AllowValidation = $true

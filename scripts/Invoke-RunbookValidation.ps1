@@ -95,6 +95,7 @@ if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -
 }
 $publishedContent = $null
 
+$null = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 $startedAt = [datetimeoffset]::UtcNow
 Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders -Body $jobBody -ContentType 'application/json' | Out-Null
 Write-Host "Started runbook job: $jobId"
