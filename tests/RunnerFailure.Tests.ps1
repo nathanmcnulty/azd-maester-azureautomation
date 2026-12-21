@@ -52,6 +52,17 @@ function Invoke-Maester {
     Set-Content -LiteralPath $recommendationsTest -Value (@('# Fixture') * ($line - 1) + $failure)
     try { & $recommendationsTest } catch {}
   }
+  if ($env:RUNNER_TEST_MODE -in 'entitlement-denied','entitlement-not-found','unrelated-entitlement-denial') {
+    $directory = Join-Path $Path 'Maester/Entra'
+    $null = New-Item -ItemType Directory -Path $directory -Force
+    $fileName = if ($env:RUNNER_TEST_MODE -eq 'unrelated-entitlement-denial') { 'Test-Unrelated.Tests.ps1' }
+      else { 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1' }
+    $suite = Join-Path $directory $fileName
+    $status = if ($env:RUNNER_TEST_MODE -eq 'entitlement-not-found') { 404 } else { 403 }
+    $failure = 'throw [Net.Http.HttpRequestException]::new("Synthetic response", $null, [Net.HttpStatusCode]{0})' -f $status
+    Set-Content -LiteralPath $suite -Value @('# Fixture', '# Request site follows', $failure)
+    try { & $suite } catch {}
+  }
   $reportPath = Join-Path $tempRoot "$OutputFolderFileName.html"
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     Set-Content -LiteralPath $reportPath -Value '<html>security finding</html>'
@@ -147,6 +158,7 @@ function Set-BlobContent {
   It 'fails an incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
     @{ Mode = 'graph-stream-error'; Expected = 'assessment.invocationErrors' },
     @{ Mode = 'recommendation-denied'; Expected = 'assessment.recommendationDiscoveryRequestFailed' },
+    @{ Mode = 'entitlement-denied'; Expected = 'assessment.entitlementAuthorizationFailed' },
     @{ Mode = 'recommendation-empty'; Expected = 'assessment.junitErrors' },
     @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
     @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' },
@@ -209,6 +221,8 @@ function Set-BlobContent {
   It 'preserves genuine test findings as a successful runner result for <Mode>' -ForEach @(
     @{ Mode = 'result' }
     @{ Mode = 'unrelated-discovery-error' }
+    @{ Mode = 'entitlement-not-found' }
+    @{ Mode = 'unrelated-entitlement-denial' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "finding-$Mode"
     $env:RUNNER_TEST_MODE = $Mode

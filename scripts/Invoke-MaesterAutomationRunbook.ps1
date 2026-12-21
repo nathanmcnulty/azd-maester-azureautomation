@@ -516,13 +516,31 @@ finally {
 
   # Locked Maester 2.2.0 catches MT.1024's request error before discovering rows.
   # Match that request site only, leaving assertions and empty-ForEach errors to their existing gates.
-  $recommendationsSuite = [IO.Path]::GetFullPath((Join-Path $testsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'))
+  $entraSuiteDirectory = [IO.Path]::GetFullPath((Join-Path $testsPath 'Maester/Entra'))
   $regexOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
-  $requestSite = $regexOptions + [regex]::Escape(", ${recommendationsSuite}: line 3") + '\r?$'
+  $entraCallSite = $regexOptions + [regex]::Escape(", ${entraSuiteDirectory}$([IO.Path]::DirectorySeparatorChar)")
+  $requestSite = $entraCallSite + 'Test-EntraRecommendations\.Tests\.ps1: line 3\r?$'
   if (@($assessmentInvocationErrors | Where-Object {
     $_ -is [Management.Automation.ErrorRecord] -and $_.ScriptStackTrace -cmatch $requestSite
   }).Count -gt 0) {
     throw 'assessment.recommendationDiscoveryRequestFailed'
+  }
+  # Some entitlement controls catch denied reads and still emit ordinary-looking details.
+  # Use the locked test call site and typed HTTP status, preserving actual not-found findings.
+  $entitlementCallSite = $entraCallSite + 'Test-MtEntitlementManagement(?:DeletedGroups|InactivePolicies|OrphanedResources|ValidApprovers|ValidResourceRoles)\.Tests\.ps1: line 3\r?$'
+  foreach ($requestError in $assessmentInvocationErrors) {
+    if ($requestError -isnot [Management.Automation.ErrorRecord] -or $requestError.ScriptStackTrace -cnotmatch $entitlementCallSite) {
+      continue
+    }
+    $exception = $requestError.Exception
+    if ($exception -isnot [Net.Http.HttpRequestException]) { continue }
+    $status = $exception.StatusCode
+    if ($null -eq $status -and $exception.GetType().FullName -ceq 'Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException') {
+      $status = $exception.Response?.StatusCode
+    }
+    if ($status -in [Net.HttpStatusCode]::Unauthorized, [Net.HttpStatusCode]::Forbidden) {
+      throw 'assessment.entitlementAuthorizationFailed'
+    }
   }
 }
 if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
