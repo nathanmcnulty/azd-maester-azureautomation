@@ -17,8 +17,25 @@ BeforeAll {
         [Environment]::SetEnvironmentVariable($Name, $valueToRestore, 'Process')
     }
     function Invoke-Maester {
+        param($Path, $OutputFolder, $OutputFolderFileName, [switch]$NonInteractive, [switch]$DisableTelemetry, [switch]$PassThru, $PesterConfiguration)
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
         if ($script:throwDuringRun) { throw 'controlled Maester failure' }
+        $reportPath = Join-Path $OutputFolder "$OutputFolderFileName.html"
+        Set-Content -LiteralPath $reportPath '<html>complete assessment</html>'
+        Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value '<testsuites tests="1" errors="0" failures="0" disabled="0" />'
+        [pscustomobject]@{
+            EndOfJson = 'EndOfJson'
+            CurrentVersion = [version]'2.2.0'
+            TotalCount = 1
+            PassedCount = 1
+            FailedCount = 0
+            ErrorCount = 0
+            InvestigateCount = 0
+            SkippedCount = 0
+            NotRunCount = 0
+            OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
+            Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
+        }
     }
 }
 Describe 'Default-disabled drift isolation' {
@@ -28,6 +45,7 @@ Describe 'Default-disabled drift isolation' {
     }
     It 'isolates and restores an inherited root when failure is <fails>' -ForEach @(@{fails=$false}, @{fails=$true}) {
         $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'
+        $tempRoot = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
         $script:throwDuringRun = $fails
         [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'unapproved-inherited-folder', 'Process')
         if ($fails) { { & $script:invokeBlock } | Should -Throw '*controlled Maester failure*' }
@@ -37,6 +55,7 @@ Describe 'Default-disabled drift isolation' {
     }
     It 'preserves an unset root after the run when failure is <fails>' -ForEach @(@{fails=$false}, @{fails=$true}) {
         $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'; $script:throwDuringRun = $false
+        $tempRoot = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
         [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
         $script:throwDuringRun = $fails
         if ($fails) { { & $script:invokeBlock } | Should -Throw '*controlled Maester failure*' }
@@ -65,6 +84,7 @@ Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
 param([string]$TestsPath)
 $ErrorActionPreference = 'Stop'
 Import-Module Pester -RequiredVersion 6.2.0 -Force
+$junitPath = Join-Path (Split-Path $TestsPath -Parent) 'discovery-results.xml'
 '@ + "`n" + $configuration + @'
 
 $pesterConfig.Run.Path = $TestsPath

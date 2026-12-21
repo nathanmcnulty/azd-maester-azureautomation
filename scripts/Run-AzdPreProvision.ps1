@@ -43,10 +43,8 @@ Invoke-MaesterPreProvision `
   -Location $location
 
 Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-$selectedValues = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-if ($LASTEXITCODE -ne 0 -or -not $selectedValues -or $selectedValues['AZURE_ENV_NAME'] -ine $EnvironmentName) {
-  throw 'Could not verify the selected azd environment after the preprovision wizard.'
-}
+$selectedValues = Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '-e', $EnvironmentName, '--output', 'json') `
+  -FailureMessage 'Could not verify the selected azd environment after the preprovision wizard.'
 if (($env:AZURE_SUBSCRIPTION_ID -and $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
     ($env:AZURE_TENANT_ID -and $selectedValues['AZURE_TENANT_ID'] -ine $env:AZURE_TENANT_ID) -or
     ($TenantId -and $selectedValues['AZURE_TENANT_ID'] -ine $TenantId)) {
@@ -60,6 +58,7 @@ if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUB
 }
 if ([string]::IsNullOrWhiteSpace($location)) { $location = [string]$selectedValues['AZURE_LOCATION'] }
 $aaName = "aa-$($EnvironmentName.ToLower())"
+$runtimeEnvironmentName = Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues $selectedValues
 $expectedSolutionTag = Resolve-MaesterPreservationSolutionTag -EnvironmentValues $selectedValues -SubscriptionId $SubscriptionId `
   -ResourceGroupName $rgName -EnvironmentName $EnvironmentName
 $explicitSolutionTag = Resolve-MaesterUpgradeControlValue -EnvironmentValues $selectedValues -Name 'AUTOMATION_ADOPT_SOLUTION_TAG'
@@ -214,6 +213,7 @@ if ($ownership.OwnedJobScheduleId) {
   Write-Host "Verified existing template jobSchedule '$($ownership.OwnedJobScheduleId)'; its linkage and resource lock remain intact."
 }
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_JOB_SCHEDULE_ID' -Value $ownership.JobScheduleId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_RUNTIME_ENVIRONMENT_NAME' -Value $runtimeEnvironmentName
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_EXISTING_RESOURCES' -Value $verifiedResources.Existing.ToString().ToLowerInvariant()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AUTOMATION_UPGRADE_PRESERVE_ACCESS' -Value $preserveUpgradeAccess.ToString().ToLowerInvariant()
 # Runtime-only upgrades never create an Automation account or consume account quota.

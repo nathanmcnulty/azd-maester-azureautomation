@@ -1,9 +1,9 @@
 # Azure Automation Caddy viewer pilot
 
-The Automation source candidate adopts the immutable Reference 0.2.0 source at
-`551bacfbf5a198f21f4e15bd77c5ebe277cc3bee`. The component lock records the
+The Automation source candidate adopts the immutable Reference 0.2.2 source at
+`b7c8e448022b86f6dc85376e4e2b03a57f3dfcb2`. The component lock records the
 14 managed file hashes. The installed baseline uses Maester 2.2.0 and requires
-a worker image with that version's qualified report template.
+a worker image with that version's qualified report template. The source recipe defaults to the Maester 2.2.0 pairing. Reference #213 verified both the default 2.2.0 build and an explicit 2.3.0 build. The signed image pair remains an activation requirement.
 
 The normal preprovision hook rejects overlapping App Service, Caddy, and SWA
 choices before Azure operations. Caddy and SWA fail closed pending activation.

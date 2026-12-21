@@ -457,6 +457,11 @@ Write-Output "Using Maester test path: $testsPath"
 
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
+$junitPath = Join-Path $tempRoot 'pester-junit.xml'
+$outputHtmlPath = Join-Path $tempRoot 'assessment.html'
+if ((Test-Path -LiteralPath $junitPath) -or (Test-Path -LiteralPath $outputHtmlPath)) {
+  throw 'assessment.outputAlreadyExists'
+}
 $pesterConfig = [PesterConfiguration]@{
   Run = @{
     # Drift is not an enabled host feature; exclude it before discovery.
@@ -465,12 +470,21 @@ $pesterConfig = [PesterConfiguration]@{
   TestRegistry = @{
     Enabled = $false
   }
+  TestResult = @{
+    Enabled = $true
+    OutputFormat = 'JUnitXml'
+    OutputPath = $junitPath
+    OutputEncoding = 'UTF8'
+  }
 }
 
 $maesterInvokeParameters = @{
   Path                = $testsPath
   OutputFolder        = $tempRoot
+  OutputFolderFileName = 'assessment'
   NonInteractive      = $true
+  DisableTelemetry    = $true
+  PassThru            = $true
   PesterConfiguration = $pesterConfig
 }
 
@@ -484,7 +498,8 @@ $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
-  Invoke-Maester @maesterInvokeParameters
+  # Capture emitted errors. ErrorVariable also captures handled Pester assertions.
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
 }
 catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
@@ -498,17 +513,86 @@ finally {
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
 }
+if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
+  throw 'assessment.invocationErrors'
+}
+
+# Maester can leave an HTML report even when its test run is incomplete.
+$assessments = @($maesterOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
+if ($assessments.Count -ne 1) { throw 'assessment.resultMissingOrAmbiguous' }
+$assessment = $assessments[0]
+if ($assessment.EndOfJson -cne 'EndOfJson' -or [string]$assessment.CurrentVersion -cne '2.2.0') { throw 'assessment.resultInvalid' }
+$tests = @($assessment.Tests)
+if ($tests.Count -ne $assessment.TotalCount -or ($assessment.PassedCount + $assessment.FailedCount) -le 0) {
+  throw 'assessment.countMismatch'
+}
+$classified = 0
+foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+  $count = @($tests | Where-Object Result -CEQ $state).Count
+  if ($assessment.($state + 'Count') -ne $count) { throw 'assessment.countMismatch' }
+  $classified += $count
+}
+if ($classified -ne $tests.Count) { throw 'assessment.resultInvalid' }
+if ($assessment.ErrorCount -gt 0) { throw 'assessment.maesterErrors' }
+foreach ($test in $tests) {
+  if (-not $test.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
+  $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+  $allowed = switch ($test.Result) {
+    'Failed' { @('PesterAssertionFailed') }
+    'Skipped' { @('PesterTestSkipped') }
+    'Investigate' { @('PesterAssertionFailed','PesterTestSkipped','PesterTestInconclusive') }
+    default { @() }
+  }
+  if ($test.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
+  foreach ($record in $records) {
+    if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
+  }
+}
+
+# Pester records discovery and container errors outside the rows returned by Maester.
+$reader = $null
+try {
+  $settings = [Xml.XmlReaderSettings]::new()
+  $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $settings.XmlResolver = $null
+  $settings.MaxCharactersInDocument = 16777216
+  $reader = [Xml.XmlReader]::Create($junitPath, $settings)
+  $document = [Xml.XmlDocument]::new()
+  $document.XmlResolver = $null
+  $document.Load($reader)
+  $root = $document.DocumentElement
+  if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw 'assessment.junitInvalid' }
+  $junit = @{}
+  foreach ($name in 'tests','errors','failures','disabled') {
+    $number = 0
+    $value = $root.GetAttribute($name)
+    if ($value -cnotmatch '^(0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
+      throw 'assessment.junitInvalid'
+    }
+    $junit[$name] = $number
+  }
+}
+catch { throw 'assessment.junitInvalid' }
+finally { if ($null -ne $reader) { $reader.Dispose() } }
+if ($junit.errors -ne 0) { throw 'assessment.junitErrors' }
+
+# Maester can reclassify a Pester failure or skip as Investigate.
+$investigateFailures = $junit.failures - $assessment.FailedCount
+$investigateDisabled = $junit.disabled - $assessment.SkippedCount - $assessment.NotRunCount
+if ($junit.tests -ne $assessment.TotalCount -or $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
+    ($investigateFailures + $investigateDisabled) -gt $assessment.InvestigateCount -or
+    ($junit.failures + $junit.disabled) -gt $junit.tests) {
+  throw 'assessment.junitCountMismatch'
+}
+$generatedHtml = @(Get-ChildItem -LiteralPath $tempRoot -Recurse -Filter '*.html' -File)
+if ([string]::IsNullOrWhiteSpace($assessment.OutputFiles.OutputHtmlFile) -or
+    [IO.Path]::GetFullPath($assessment.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($outputHtmlPath) -or
+    $generatedHtml.Count -ne 1 -or $generatedHtml[0].FullName -cne $outputHtmlPath -or $generatedHtml[0].Length -le 0) {
+  throw 'assessment.reportOutputInvalid'
+}
+
 Write-Output 'Invoke-Maester execution completed.'
-
-$generatedHtml = Get-ChildItem -Path $tempRoot -Recurse -Filter '*.html' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($generatedHtml -and $generatedHtml.Length -gt 0) {
-  $outputHtmlPath = $generatedHtml.FullName
-  Write-Output "Using generated HTML report: $outputHtmlPath"
-}
-else {
-  throw 'Invoke-Maester did not generate a nonempty HTML report.'
-}
-
+Write-Output "Using generated HTML report: $outputHtmlPath"
 Write-Output "Maester run completed. Report generated successfully."
 
 # ──────────────────────────────────────────────
