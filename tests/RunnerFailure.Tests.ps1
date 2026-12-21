@@ -1,156 +1,253 @@
-Describe 'Assessment evidence through the complete maintained Automation runbook' {
+Describe 'Maester runner result boundary' {
+  AfterAll {
+    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD', 'RUNNER_TEST_CONTROL_ID') {
+      [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+  }
   BeforeAll {
     $repoRoot = Split-Path $PSScriptRoot -Parent
-    $runbookPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
-    $runbookText = Get-Content $runbookPath -Raw
-    Import-Module (Join-Path $repoRoot 'scripts/Maester.AutomationEvidence.psm1') -Force
-    $locks = @{}
-    foreach ($match in [regex]::Matches($runbookText, "'(?<Name>[A-Za-z0-9.]+)' = @\{ Version = '(?<Version>[0-9.]+)'; Sha256 = '(?<Hash>[A-F0-9]{64})' \}")) {
-      $locks[$match.Groups['Name'].Value] = @{ Version=$match.Groups['Version'].Value; Hash=$match.Groups['Hash'].Value }
+    $runnerPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
+    $source = Get-Content -LiteralPath $runnerPath -Raw
+    $start = $source.IndexOf('Write-Output "Running Invoke-Maester')
+    $end = $source.IndexOf('# Publish to web app', $start)
+    if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
+    $runBlock = $source.Substring($start, $end - $start)
+    $harness = @'
+Import-Module Pester -RequiredVersion 6.2.0
+$ErrorActionPreference = 'Continue'
+$maesterInvokeParameters = @{}
+$tempRoot = $env:RUNNER_TEST_TEMP_ROOT
+$testsPath = $tempRoot
+function Copy-MaesterRecommendationSuite { param($SourcePath,$StageRoot); $SourcePath }
+$StorageAccountName = $env:RUNNER_TEST_STORAGE
+$ExportContainer = 'archive'
+$DashboardContainer = 'latest'
+$latestPath = Join-Path $tempRoot 'latest.blob'
+Set-Content -LiteralPath $latestPath -Value '<html>last good assessment</html>'
+if ($env:RUNNER_TEST_MODE -eq 'stale-junit') {
+  Set-Content -LiteralPath (Join-Path $tempRoot 'pester-junit.xml') '<testsuites tests="2" errors="0" failures="1" disabled="0" />'
+}
+function Write-Step { param([string] $Message) }
+function Invoke-Maester {
+  [CmdletBinding()]
+  param($Path,$OutputFolder,$OutputFolderFileName,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration)
+  if ($DisableTelemetry) {
+    New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
+  if ($env:RUNNER_TEST_MODE -eq 'result') {
+    try { Write-Error -ErrorAction Stop 'Handled assertion diagnostic inside Maester.' }
+    catch {}
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'graph-stream-error') { Write-Error 'Graph entitlement management request forbidden (403).' }
+  if ($env:RUNNER_TEST_MODE -in 'recommendation-denied','recommendation-empty','unrelated-discovery-error') {
+    $testDirectory = Join-Path $Path 'Maester/Entra'
+    if ($env:RUNNER_TEST_MODE -eq 'unrelated-discovery-error') {
+      $testDirectory = Join-Path $Path 'Other/Entra'
     }
-    $fixtures = Join-Path $TestDrive 'fixtures'
-    New-Item -ItemType Directory $fixtures | Out-Null
-    foreach ($name in $locks.Keys) {
-      $source = Join-Path $fixtures $name
-      New-Item -ItemType Directory $source | Out-Null
-      $version = $locks[$name].Version
-      Set-Content (Join-Path $source "$name.psd1") "@{RootModule='$name.psm1'; ModuleVersion='$version'; GUID='$([guid]::NewGuid())'; FunctionsToExport=@(); CmdletsToExport=@(); AliasesToExport=@()}"
-      Set-Content (Join-Path $source "$name.psm1") 'Export-ModuleMember -Function @() -Cmdlet @() -Alias @()'
-      if ($name -eq 'Maester') {
-        New-Item -ItemType Directory (Join-Path $source 'maester-tests') | Out-Null
-        Set-Content (Join-Path $source 'maester-tests/Fixture.Tests.ps1') '# Offline discovery fixture'
-      }
-      [IO.Compression.ZipFile]::CreateFromDirectory($source, (Join-Path $fixtures "$name.$version.nupkg"))
+    $null = New-Item -ItemType Directory -Path $testDirectory -Force
+    $recommendationsTest = Join-Path $testDirectory 'Test-EntraRecommendations.Tests.ps1'
+    $line = if ($env:RUNNER_TEST_MODE -eq 'recommendation-empty') { 11 } else { 13 }
+    $failure = if ($line -eq 11) { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
+      else { 'throw [Net.Http.HttpRequestException]::new("Denied synthetic request", $null, [Net.HttpStatusCode]::Unauthorized)' }
+    Set-Content -LiteralPath $recommendationsTest -Value (@('# Fixture') * ($line - 1) + $failure)
+    try { & $recommendationsTest } catch {}
+  }
+  if ($env:RUNNER_TEST_MODE -in 'entitlement-denied','entitlement-not-found','unrelated-entitlement-denial') {
+    $directory = Join-Path $Path 'Maester/Entra'
+    $null = New-Item -ItemType Directory -Path $directory -Force
+    $fileName = if ($env:RUNNER_TEST_MODE -eq 'unrelated-entitlement-denial') { 'Test-Unrelated.Tests.ps1' }
+      else { 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1' }
+    $suite = Join-Path $directory $fileName
+    $status = if ($env:RUNNER_TEST_MODE -eq 'entitlement-not-found') { 404 } else { 403 }
+    $failure = 'throw [Net.Http.HttpRequestException]::new("Synthetic response", $null, [Net.HttpStatusCode]{0})' -f $status
+    Set-Content -LiteralPath $suite -Value @('# Fixture', '# Request site follows', $failure)
+    try { & $suite } catch {}
+  }
+  $reportPath = Join-Path $tempRoot "$OutputFolderFileName.html"
+  if ($env:RUNNER_TEST_MODE -ne 'missing') {
+    Set-Content -LiteralPath $reportPath -Value '<html>security finding</html>'
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'ambiguous-report') {
+    Set-Content -LiteralPath (Join-Path $tempRoot 'other.html') -Value '<html>another report</html>'
+  }
+  $outcome = 'Failed'
+  $reason = 'PesterAssertionFailed'
+  if ($env:RUNNER_TEST_MODE -eq 'graph-report-error') { $outcome = 'Error'; $reason = 'HttpRequestException' }
+  if ($env:RUNNER_TEST_MODE -eq 'graph-failed-row') { $reason = 'HttpResponseException' }
+  $detail = switch -CaseSensitive ($env:RUNNER_TEST_MODE) {
+    'failed-authorization-detail' { @{
+      TestSkipped = 'Error'
+      SkippedReason = 'An error occurred while running the test. Status: 401 (Unauthorized)'
+      TestResult = 'Error. An error occurred while running the test.'
+    } }
+    'failed-policy-detail' { @{
+      TestSkipped = ''
+      SkippedReason = $null
+      TestResult = 'Policy permits unauthorized devices and a catalog name contains Forbidden.'
+    } }
+  }
+  if ($PassThru) {
+    $engineErrors = [int]($env:RUNNER_TEST_MODE -in 'mixed-discovery-error','recommendation-empty')
+    $engineCount = if ($env:RUNNER_TEST_MODE -eq 'junit-count-mismatch') { 3 } else { 2 }
+    $failures = [int]($outcome -eq 'Failed')
+    if ($env:RUNNER_TEST_MODE -ne 'junit-missing') {
+      Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"$engineCount`" errors=`"$engineErrors`" failures=`"$failures`" disabled=`"0`" />"
     }
-    $locks | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $fixtures 'locks.json')
-    function Invoke-OfflineAssessment {
-      param([string]$Mode='policy',[switch]$RequireNoMail,[switch]$RuntimeOnly,[switch]$NoCorrelation)
-      $caseRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-      $null = New-Item -ItemType Directory $caseRoot
-      $resultPath = Join-Path $caseRoot 'result.json'
-      $start = [Diagnostics.ProcessStartInfo]::new()
-      $start.FileName = (Get-Process -Id $PID).Path; $start.UseShellExecute=$false
-      $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
-      foreach ($name in 'TMPDIR','TEMP','TMP') { $start.Environment[$name]=$caseRoot }
-      foreach ($argument in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'fixtures/Invoke-OfflineAssessment.ps1'),'-RunbookPath',$runbookPath,'-Fixtures',$fixtures,'-ResultPath',$resultPath,'-Mode',$Mode)) { $start.ArgumentList.Add($argument) }
-      foreach ($flag in 'RequireNoMail','RuntimeOnly','NoCorrelation') { if ($PSBoundParameters[$flag]) { $start.ArgumentList.Add("-$flag") } }
-      $process = [Diagnostics.Process]::Start($start)
-      try {
-        $stdout = $process.StandardOutput.ReadToEndAsync(); $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(30000)) { $process.Kill($true); throw 'Offline assessment timed out.' }
-        if (-not (Test-Path $resultPath)) { throw "Harness failed: $($stdout.Result) $($stderr.Result)" }
-        $r = Get-Content $resultPath -Raw | ConvertFrom-Json
-        $r | Add-Member ExitCode $process.ExitCode
-        $r | Add-Member Console ($stdout.Result + $stderr.Result)
-        $r
-      }
-      finally { $process.Dispose() }
-    }
-    function Get-OfflineReceipt($Result) {
-      $lines = @($Result.Output | Where-Object { $_ -like 'MAESTER_ASSESSMENT_RECEIPT_V1:*' })
-      $lines.Count | Should -Be 1
-      $lines[0].Substring('MAESTER_ASSESSMENT_RECEIPT_V1:'.Length) | ConvertFrom-Json -AsHashtable -DateKind String
+    [pscustomobject]@{
+      EndOfJson = 'EndOfJson'
+      CurrentVersion = [version]'2.2.0'
+      TotalCount = 2
+      PassedCount = 1
+      FailedCount = [int]($outcome -eq 'Failed')
+      ErrorCount = [int]($outcome -eq 'Error')
+      InvestigateCount = 0
+      SkippedCount = 0
+      NotRunCount = 0
+      OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
+      Tests = @(
+        [pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() }
+        [pscustomobject]@{
+          Id = $env:RUNNER_TEST_CONTROL_ID
+          Result = $outcome
+          ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = $reason })
+          ResultDetail = $detail
+        }
+      )
     }
   }
-  It 'accepts legitimate policy failures and publishes a sanitized job-correlated receipt' {
-    $r = Invoke-OfflineAssessment -RequireNoMail
-    $r.ExitCode | Should -Be 0 -Because "$($r.Error) $($r.ErrorDetails)"
-    $r.Invokes | Should -Be 1
-    $r.TelemetryDisabled | Should -BeTrue
-    $r.Auth | Should -Be 2
-    $r.Uploads.Count | Should -Be 2
-    $r.Latest.Trim() | Should -BeExactly '<html>private policy findings</html>'
-    $receipt = Get-OfflineReceipt $r
-    $receipt.Assessment.Counts.FailedCount | Should -Be 1
-    $receipt.Publication.Mail | Should -BeExactly 'Disabled'
-    $receipt.Runtime.Modules.Count | Should -Be 7
-    $r.Drift | Should -BeNullOrEmpty
-    $r.RestoredDrift | Should -BeExactly 'unapproved-inherited-drift'
-    $e = Read-AutomationJobEvidence -Output ($r.Output -join "`n") -JobContent $runbookText -ExpectedContent $runbookText -JobId $receipt.RequestedJobId -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1)) -RequireNoMail
-    $e.Scope | Should -BeExactly 'NoMailAssessmentHealthAndPublication'
-    (($r.Output -join "`n") + $r.Console) | Should -Not -Match 'private|offline-token|DIAGNOSTIC|ScriptBlock|ErrorRecord'
+}
+function Get-PlainToken { 'test-token' }
+function Compress-GzipFile { param($InputPath, $OutputPath) }
+function Set-BlobContent {
+  param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
+  if ($BlobName -eq 'latest.html') {
+    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value 'yes'
+    if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
+    Copy-Item -LiteralPath $SourcePath -Destination $latestPath
   }
-  It 'keeps the last good report when Graph failures are present in <Mode>' -ForEach @(
-    @{ Mode = 'maester-error'; Expected = 'assessment.maesterErrors' },
-    @{ Mode = 'engine-error'; Expected = 'assessment.junitErrors' },
-    @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' },
-    @{ Mode = 'graph-incomplete'; Expected = 'assessment.unclassifiedFailure' },
-    @{ Mode = 'graph-nonterminating'; Expected = 'assessment.invocationErrors' }
+}
+'@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
+    $harnessPath = Join-Path $TestDrive 'runner-harness.ps1'
+    Set-Content -LiteralPath $harnessPath -Value $harness
+  }
+
+  It 'exits nonzero and never creates success HTML when Invoke-Maester throws' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'throw'
+    $env:RUNNER_TEST_MODE = 'throw'
+    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') | Should -BeFalse
+  }
+
+  It 'exits nonzero when Maester produces no report' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'missing'
+    $env:RUNNER_TEST_MODE = 'missing'
+    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') | Should -BeFalse
+  }
+
+  It 'fails an incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
+    @{ Mode = 'graph-stream-error'; Expected = 'assessment.invocationErrors' },
+    @{ Mode = 'recommendation-denied'; Expected = 'assessment.recommendationDiscoveryRequestFailed' },
+    @{ Mode = 'entitlement-denied'; Expected = 'assessment.entitlementAuthorizationFailed' },
+    @{ Mode = 'recommendation-empty'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
+    @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' },
+    @{ Mode = 'mixed-discovery-error'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'junit-missing'; Expected = 'assessment.junitInvalid' },
+    @{ Mode = 'junit-count-mismatch'; Expected = 'assessment.junitCountMismatch' },
+    @{ Mode = 'stale-junit'; Expected = 'assessment.outputAlreadyExists' },
+    @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' }
   ) {
-    $r = Invoke-OfflineAssessment -Mode $Mode -RequireNoMail
-    $r.ExitCode | Should -Be 1
-    $r.Error | Should -BeExactly $Expected
-    $r.Invokes | Should -Be 1
-    $r.Latest | Should -BeExactly '<html>last good assessment</html>'
-    $r.Uploads.Count | Should -Be 0
-    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:|assessment health verified'
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT -Force | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    ($output -join "`n") | Should -Match ([regex]::Escape($Expected))
+    ($output -join "`n") | Should -Not -Match 'RUNNER_SUCCESS|Uploaded latest report pointer'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
+    (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
+      Should -BeExactly '<html>last good assessment</html>'
   }
-  It 'fails closed for <_> before report publication or assessment receipt' -ForEach @('throw','nonterminating','stale-html-only','duplicate-result','zero','no-report','wrong-report','no-junit','maester-error','runtime-error','engine-error','core-missing') {
-    $r = Invoke-OfflineAssessment -Mode $_
-    $r.ExitCode | Should -Be 1
-    $r.Error | Should -Match '^assessment\.'
-    $r.Invokes | Should -Be 1
-    $r.Uploads.Count | Should -Be 0
-    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
-    (($r.Output -join "`n") + $r.Console + $r.Error) | Should -Not -Match 'private|DIAGNOSTIC|offline-token'
-    $r.RestoredDrift | Should -BeExactly 'unapproved-inherited-drift'
+
+  It 'handles <Mode> for <Id> before report publication' -ForEach @(
+    @{ Id = 'MT.1024.synthetic'; Mode = 'failed-authorization-detail'; Blocked = $true }
+    @{ Id = 'MT.1070'; Mode = 'failed-authorization-detail'; Blocked = $true }
+    @{ Id = 'MT.1106'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1107'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1108'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1109'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1110'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1070'; Mode = 'failed-policy-detail'; Blocked = $false }
+    @{ Id = 'MT.1024.synthetic'; Mode = 'failed-policy-detail'; Blocked = $false }
+    @{ Id = 'MT.10240.synthetic'; Mode = 'failed-assertion-only'; Blocked = $false }
+    @{ Id = 'MT.11060'; Mode = 'failed-assertion-only'; Blocked = $false }
+    @{ Id = 'MT.1005'; Mode = 'failed-assertion-only'; Blocked = $false }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "$Id-$Mode"
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_CONTROL_ID = $Id
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $null = New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT
+    try {
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be ([int]$Blocked)
+      $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob'
+      if ($Blocked) {
+        ($output -join [Environment]::NewLine) | Should -Match 'assessment.unverifiedPolicyFinding'
+        Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
+        (Get-Content -LiteralPath $latest -Raw).Trim() | Should -BeExactly '<html>last good assessment</html>'
+      }
+      else {
+        (Get-Content -LiteralPath $latest -Raw).Trim() | Should -BeExactly '<html>security finding</html>'
+      }
+    }
+    finally { [Environment]::SetEnvironmentVariable('RUNNER_TEST_CONTROL_ID', [Management.Automation.Language.NullString]::Value, 'Process') }
   }
-  It 'preserves scheduled ordinary execution without validation metadata' {
-    $r = Invoke-OfflineAssessment -NoCorrelation
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    (Get-OfflineReceipt $r).RequestedJobId | Should -BeNullOrEmpty
+
+  It 'preserves genuine test findings as a successful runner result for <Mode>' -ForEach @(
+    @{ Mode = 'result' }
+    @{ Mode = 'unrelated-discovery-error' }
+    @{ Mode = 'entitlement-not-found' }
+    @{ Mode = 'unrelated-entitlement-denial' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "finding-$Mode"
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 0
+    @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
+    (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'telemetry-disabled')) | Should -BeTrue
+    (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
+      Should -BeExactly '<html>security finding</html>'
+    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') -Raw | Should -Match 'security finding'
   }
-  It 'preserves upstream inline mail without claiming delivery' {
-    $r = Invoke-OfflineAssessment -Mode mail
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    $r.Mail | Should -BeExactly 'private-recipient@example.invalid'
-    (Get-OfflineReceipt $r).Publication.Mail | Should -BeExactly 'UpstreamUnverified'
-    (($r.Output -join "`n") + $r.Console) | Should -Not -Match 'private-recipient|DIAGNOSTIC'
-  }
-  It 'rejects resolved Automation-variable mail before invoking Maester for qualification' {
-    $r = Invoke-OfflineAssessment -Mode mail -RequireNoMail
-    $r.ExitCode | Should -Be 1
-    $r.Error | Should -BeExactly 'assessment.mailMustBeDisabled'
-    $r.Invokes | Should -Be 0
-    $r.Uploads.Count | Should -Be 0
-  }
-  It 'does not claim that a later runtime failure retracts upstream inline mail' {
-    $r = Invoke-OfflineAssessment -Mode mail-runtime-error
-    $r.ExitCode | Should -Be 1
-    $r.Mail | Should -BeExactly 'private-recipient@example.invalid'
-    $r.Uploads.Count | Should -Be 0
-    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
-  }
-  It 'records optional locked imports and successful Web App publication' {
-    $r = Invoke-OfflineAssessment -Mode optional
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    $receipt = Get-OfflineReceipt $r
-    $receipt.Runtime.Modules.ExchangeOnlineManagement | Should -BeExactly '3.10.1'
-    $receipt.Runtime.Modules.MicrosoftTeams | Should -BeExactly '8.0.0'
-    $r = Invoke-OfflineAssessment -Mode webapp
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    (Get-OfflineReceipt $r).Publication.WebApp | Should -BeExactly 'Published'
-    $r.Uploads.Count | Should -Be 3
-  }
-  It 'does not qualify incomplete publication <_>' -ForEach @('archive-failure','no-storage','webapp-incomplete') {
-    $r = Invoke-OfflineAssessment -Mode $_
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    $receipt = Get-OfflineReceipt $r
-    { Read-AutomationJobEvidence -Output ($r.Output -join "`n") -JobContent $runbookText -ExpectedContent $runbookText -JobId $receipt.RequestedJobId -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1)) } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
-  }
-  It 'fails publication <_> without a receipt' -ForEach @('latest-failure','webapp-failure') {
-    $r = Invoke-OfflineAssessment -Mode $_
-    $r.ExitCode | Should -Be 1
-    $r.Error | Should -Match '^assessment\.'
-    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
-  }
-  It 'keeps runtime-only before authentication, mail configuration, and assessment' {
-    $r = Invoke-OfflineAssessment -Mode mail -RuntimeOnly -NoCorrelation -RequireNoMail
-    $r.ExitCode | Should -Be 0 -Because $r.Error
-    $r.Auth | Should -Be 0
-    $r.Invokes | Should -Be 0
-    $r.Uploads.Count | Should -Be 0
-    ($r.Output -join "`n") | Should -Match 'Maester.RuntimeValidation'
-    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
+
+  It 'exits nonzero when publishing the latest report fails' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'upload'
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '1'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted')) | Should -BeTrue
+    @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS'
   }
 }

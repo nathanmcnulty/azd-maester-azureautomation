@@ -68,6 +68,11 @@ BeforeAll {
           if ($command -like '*Microsoft.Storage/storageAccounts/stmaestero7scshewul3pm?*') { return ($global:maesterOfflineScenario.Storage | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/schedules?*') { return ($global:maesterOfflineScenario.Schedules | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/runbooks?*') { return ($global:maesterOfflineScenario.Runbooks | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -match '/jobSchedules/([^/?]+)\?') {
+            $jobScheduleId = $Matches[1]
+            $job = $global:maesterOfflineScenario.ScheduleList.value | Where-Object { $_.properties.jobScheduleId -eq $jobScheduleId }
+            return ($job | ConvertTo-Json -Depth 12 -Compress)
+          }
           if ($command -like '*/jobSchedules?*') { return ($global:maesterOfflineScenario.ScheduleList | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*automationAccounts/aa-test?*') { return ($global:maesterOfflineScenario.Account | ConvertTo-Json -Depth 12 -Compress) }
           return ($global:maesterOfflineScenario.AccountList | ConvertTo-Json -Depth 12 -Compress)

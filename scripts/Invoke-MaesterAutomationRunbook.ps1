@@ -22,15 +22,22 @@ param(
   [Parameter(Mandatory = $false)]
   [bool]$RuntimeValidationOnly = $false,
 
-  # Caller correlation only; Azure's job-specific output/content APIs bind the job.
-  [string]$ValidationJobId = '',
-
-  # Qualification must reject configured upstream mail before Invoke-Maester.
+  # The validation caller requests this separately from ordinary jobs.
+  [string]$ValidationJobId,
   [bool]$RequireNoMail = $false
 )
 
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
+
+if ($RequireNoMail -or $PSBoundParameters.ContainsKey('ValidationJobId')) {
+  if (-not $RequireNoMail -or $RuntimeValidationOnly -or
+      $ValidationJobId -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') {
+    throw 'assessment.validationCorrelationInvalid'
+  }
+  $assessmentStartedAt = [datetimeoffset]::UtcNow
+}
+
 
 # Also enforce at runtime: Automation hosts may not honor #Requires.
 if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
@@ -50,6 +57,96 @@ $runtimePackages = @{
   'Microsoft.Graph.Authentication' = @{ Version = '2.41.0'; Sha256 = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD' }
   'ExchangeOnlineManagement' = @{ Version = '3.10.1'; Sha256 = '545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3' }
   'MicrosoftTeams' = @{ Version = '8.0.0'; Sha256 = '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
+}
+
+function Repair-MaesterRecommendationDiscovery {
+  param([Parameter(Mandatory)][string]$TestsPath)
+  $ErrorActionPreference = 'Stop'
+  # The locked suite swallows denied discovery and can also lose flattened Graph results.
+  # Patch only the private copy and verify the complete source before and after.
+  $path = Join-Path $TestsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'
+  $file = Get-Item -LiteralPath $path
+  if ($file -isnot [IO.FileInfo] -or $file.LinkType) { throw 'assessment.recommendationSourceInvalid' }
+  $source = [IO.File]::ReadAllText($path).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $encoding = [Text.UTF8Encoding]::new($false)
+  $originalHash = '5EDD5EEF9CA44CFDB8CA3A7E874B412B2659F5C17E7C3AF08D1799E29F5F294D'
+  $patchedHash = '55223C90250D8BDEC6DA9AC1886092C4935CD7EC670CF19B8CBB9A0CF6BB073A'
+  $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($encoding.GetBytes($source)))
+  if ($hash -cne $originalHash) { throw 'assessment.recommendationSourceUnrecognized' }
+  $beforeDiscovery = @'
+BeforeDiscovery {
+    try {
+        $EntraRecommendationsResponse = Invoke-MtGraphRequest -DisableCache -ApiVersion beta -RelativeUri 'directory/recommendations?$expand=impactedResources' -OutputType Hashtable
+        $EntraRecommendations = @($EntraRecommendationsResponse.value)
+        Write-Verbose "Found $($EntraRecommendations.Count) Entra recommendations"
+    } catch {
+        Write-Verbose 'Authentication needed. Please call Connect-MgGraph.'
+    }
+}
+'@
+  $afterDiscovery = @'
+BeforeDiscovery {
+    $graph = [uri](Get-MgEnvironment -Name (Get-MgContext).Environment -ErrorAction Stop).GraphEndpoint
+    if (-not $graph.IsAbsoluteUri -or $graph.Scheme -cne 'https') {
+        throw 'assessment.recommendationEndpointInvalid'
+    }
+    $path = '/beta/directory/recommendations'
+    $uri = [uri]::new($graph, $path + '?$expand=impactedResources')
+    $seenPages = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $seenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $EntraRecommendations = @(
+        do {
+            if (-not $seenPages.Add($uri.AbsoluteUri)) { throw 'assessment.recommendationPageRepeated' }
+            $page = Invoke-MgGraphRequest -Method GET -Uri $uri -OutputType Hashtable -ErrorAction Stop
+            if ($page -isnot [Collections.IDictionary] -or $page['value'] -isnot [array]) {
+                throw 'assessment.recommendationResponseInvalid'
+            }
+            foreach ($recommendation in $page['value']) {
+                if ($recommendation -isnot [Collections.IDictionary] -or
+                    $recommendation['id'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['id']) -or
+                    -not $seenIds.Add($recommendation['id']) -or
+                    $recommendation['displayName'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['displayName']) -or
+                    $recommendation['status'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['status'])) {
+                    throw 'assessment.recommendationRecordInvalid'
+                }
+                $recommendation
+            }
+            $next = $page['@odata.nextLink']
+            $uri = $null
+            if ($page.Contains('@odata.nextLink') -and
+                ($next -isnot [string] -or -not [uri]::TryCreate($next, [UriKind]::Absolute, [ref]$uri) -or
+                 $uri.Scheme -cne 'https' -or $uri.Authority -ine $graph.Authority -or
+                 $uri.UserInfo -or $uri.Fragment -or $uri.AbsolutePath -cne $path)) {
+                throw 'assessment.recommendationContinuationInvalid'
+            }
+        } while ($uri)
+    )
+}
+'@
+  $source = $source.Replace($beforeDiscovery, $afterDiscovery).Replace(
+    '-ForEach $EntraRecommendations {', '-ForEach $EntraRecommendations -AllowNullOrEmptyForEach {')
+  if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($encoding.GetBytes($source))) -cne $patchedHash) {
+    throw 'assessment.recommendationPatchInvalid'
+  }
+  if ($file.IsReadOnly) { $file.IsReadOnly = $false }
+  [IO.File]::WriteAllText($path, $source, $encoding)
+}
+
+function Copy-MaesterRecommendationSuite {
+  param([Parameter(Mandatory)][string]$SourcePath, [Parameter(Mandatory)][string]$StageRoot)
+
+  $source = Get-Item -LiteralPath $SourcePath -ErrorAction Stop
+  if ($source.LinkType -or (Get-ChildItem -LiteralPath $SourcePath -Recurse -Force -ErrorAction Stop |
+      Where-Object LinkType | Select-Object -First 1)) {
+    throw 'assessment.recommendationSuiteContainsLink'
+  }
+  $testPath = Join-Path $StageRoot 'maester-tests'
+  Copy-Item -LiteralPath $SourcePath -Destination $testPath -Recurse -Force -ErrorAction Stop
+  Repair-MaesterRecommendationDiscovery -TestsPath $testPath
+  $testPath
 }
 
 function Import-LockedRuntimeModule {
@@ -226,130 +323,10 @@ if ($RuntimeValidationOnly) {
   return
 }
 
-# BEGIN shared pure assessment health contract (Container PR #51).
-# Deliberately separate framework health from policy compliance. These are two
-# unconditional core tests in the locked Maester 2.2.0 suite, not a coverage claim.
-$script:CoreCases = [ordered]@{
-  'MT.1068' = 'Maester/Entra/Test-MtTenantCreationRestricted.Tests.ps1'
-  'MT.1069' = 'Maester/Entra/Test-MtSecurityGroupCreationRestricted.Tests.ps1'
+if ($RequireNoMail) {
+  $assessmentModules = [ordered]@{}
+  foreach ($module in $defaultModuleReceipts) { $assessmentModules[$module.Name] = $module.Version }
 }
-
-function Get-EvidenceCount {
-  param($Value)
-  if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string] -or
-      $Value -isnot [ValueType] -or $Value -lt 0 -or $Value -gt [int]::MaxValue -or
-      [decimal]$Value -ne [math]::Truncate([decimal]$Value)) { throw 'assessment.invalidCount' }
-  [int]$Value
-}
-
-function Get-MaesterAssessmentEvidence {
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][object[]]$Output,
-    [Parameter(Mandatory)][string]$JunitPath,
-    [Parameter(Mandatory)][string]$TestsPath,
-    [Parameter(Mandatory)][string]$ReportPath
-  )
-  $ErrorActionPreference = 'Stop'
-  # Ignore incidental success-stream strings, but never select one of multiple
-  # result objects. No HTML/JavaScript is evaluated to recover missing evidence.
-  $results = @($Output | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
-  if ($results.Count -ne 1) { throw 'assessment.resultMissingOrAmbiguous' }
-  $result = $results[0]
-  if ($result.EndOfJson -isnot [string] -or $result.EndOfJson -cne 'EndOfJson' -or
-      ($result.CurrentVersion -isnot [string] -and $result.CurrentVersion -isnot [version]) -or
-      [string]$result.CurrentVersion -cne '2.2.0') { throw 'assessment.resultInvalid' }
-  $tests = @($result.Tests)
-  foreach ($test in $tests) {
-    if ($null -eq $test -or $test.Result -isnot [string]) { throw 'assessment.resultInvalid' }
-  }
-  $counts = [ordered]@{}
-  foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
-    $name = $state + 'Count'
-    $counts[$name] = Get-EvidenceCount $result.$name
-    if ($counts[$name] -ne @($tests | Where-Object Result -CEQ $state).Count) { throw 'assessment.countMismatch' }
-  }
-  $counts.TotalCount = Get-EvidenceCount $result.TotalCount
-  $sum = 0L
-  foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') { $sum += $counts[$state + 'Count'] }
-  if ($sum -ne $counts.TotalCount -or $tests.Count -ne $counts.TotalCount -or $sum -eq 0) { throw 'assessment.countMismatch' }
-  if ($counts.ErrorCount -ne 0) { throw 'assessment.maesterErrors' }
-  # Maester reclassifies only selected exception types. An IOException or a
-  # mixed assertion/runtime error can still be labelled Failed (or Investigate).
-  # Check every record, never only the first, using Pester's stable marker IDs.
-  foreach ($test in $tests) {
-    if (-not $test.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
-    $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
-    $allowed = switch ($test.Result) {
-      'Failed' { @('PesterAssertionFailed') }
-      'Skipped' { @('PesterTestSkipped') }
-      'Investigate' { @('PesterAssertionFailed','PesterTestSkipped','PesterTestInconclusive') }
-      default { @() }
-    }
-    if ($test.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
-    foreach ($record in $records) {
-      if ($record.FullyQualifiedErrorId -isnot [string] -or $record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
-    }
-  }
-  $core = [ordered]@{}
-  foreach ($id in $script:CoreCases.Keys) {
-    $matches = @($tests | Where-Object Id -CEQ $id)
-    $expectedPath = [IO.Path]::GetFullPath((Join-Path $TestsPath $script:CoreCases[$id]))
-    if ($matches.Count -ne 1 -or $matches[0].Result -cnotin @('Passed','Failed') -or
-        [string]::IsNullOrWhiteSpace($matches[0].ScriptBlockFile) -or
-        [IO.Path]::GetFullPath($matches[0].ScriptBlockFile) -cne $expectedPath) { throw 'assessment.coreNotExecuted' }
-    $core[$id] = $matches[0].Result
-  }
-  $reader = $null
-  try {
-    $settings = [Xml.XmlReaderSettings]::new()
-    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-    $settings.XmlResolver = $null
-    $settings.MaxCharactersInDocument = 16777216
-    $reader = [Xml.XmlReader]::Create($JunitPath, $settings)
-    $document = [Xml.XmlDocument]::new()
-    $document.XmlResolver = $null
-    $document.Load($reader)
-    $root = $document.DocumentElement
-    if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw 'assessment.junitInvalid' }
-    $junit = [ordered]@{}
-    foreach ($name in 'tests','errors','failures','disabled') {
-      $n = 0
-      if (-not $root.HasAttribute($name) -or $root.GetAttribute($name) -cnotmatch '^(0|[1-9][0-9]*)\z' -or
-          -not [int]::TryParse($root.GetAttribute($name), [ref]$n)) { throw 'assessment.junitInvalid' }
-      $junit[$name] = $n
-    }
-  }
-  catch { throw 'assessment.junitInvalid' }
-  finally { if ($null -ne $reader) { $reader.Dispose() } }
-  # Pester 6.2.0 root errors = FailedContainersCount + FailedBlocksCount.
-  # Maester can reclassify Pester failures/skips as Investigate, so do not equate
-  # every Pester failure with a policy finding or reject expected exclusions.
-  if ($junit.errors -ne 0) { throw 'assessment.junitErrors' }
-  if ($junit.tests -ne $counts.TotalCount -or
-      $junit.failures -lt $counts.FailedCount -or $junit.failures -gt ($counts.FailedCount + $counts.InvestigateCount) -or
-      $junit.disabled -lt ($counts.SkippedCount + $counts.NotRunCount) -or
-      $junit.disabled -gt ($counts.SkippedCount + $counts.NotRunCount + $counts.InvestigateCount) -or
-      (($junit.failures - $counts.FailedCount) + ($junit.disabled - $counts.SkippedCount - $counts.NotRunCount)) -gt $counts.InvestigateCount -or
-      ($junit.failures + $junit.disabled) -gt $junit.tests) { throw 'assessment.junitCountMismatch' }
-  if ([string]::IsNullOrWhiteSpace($result.OutputFiles.OutputHtmlFile) -or [IO.Path]::GetFullPath($result.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($ReportPath)) { throw 'assessment.reportMismatch' }
-  if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf) -or (Get-Item -LiteralPath $ReportPath).Length -le 0) { throw 'assessment.reportMissing' }
-  [ordered]@{
-    Outcome = 'Completed'; Counts = $counts; CoreCases = $core
-    JunitErrors = $junit.errors; JunitTests = $junit.tests
-    ReportSha256 = (Get-FileHash -LiteralPath $ReportPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    JunitSha256 = (Get-FileHash -LiteralPath $JunitPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  }
-}
-
-# END shared pure assessment health contract.
-
-if ($ValidationJobId -and $ValidationJobId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') {
-  throw 'assessment.validationCorrelationInvalid'
-}
-$assessmentStartedAt = [datetimeoffset]::UtcNow
-$assessmentModules = [ordered]@{}
-foreach ($module in $defaultModuleReceipts) { $assessmentModules[$module.Name] = $module.Version }
 
 Connect-AzAccount -Identity | Out-Null
 Connect-MgGraph -Identity -NoWelcome | Out-Null
@@ -389,8 +366,13 @@ catch {
 $moera = $null
 if ($includeExchange) {
   Write-Output 'IncludeExchange enabled. Attempting Exchange Online connection using managed identity.'
-  $module = Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
-  $assessmentModules[$module.Name] = $module.Version.ToString()
+  if ($RequireNoMail) {
+    $module = Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+    $assessmentModules[$module.Name] = $module.Version.ToString()
+  }
+  else {
+    Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  }
   try {
 
     # Resolve tenant initial domain (MOERA) for Organization parameter
@@ -468,8 +450,13 @@ if ($includeExchange) {
 }
 
 if ($includeTeams) {
-  $module = Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
-  $assessmentModules[$module.Name] = $module.Version.ToString()
+  if ($RequireNoMail) {
+    $module = Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+    $assessmentModules[$module.Name] = $module.Version.ToString()
+  }
+  else {
+    Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  }
   Write-Output 'IncludeTeams enabled. Attempting Microsoft Teams connection using managed identity.'
 
   # Retry Teams connection with backoff to handle Entra directory role replication delays.
@@ -590,52 +577,58 @@ if (-not $testsPath) {
   throw "Could not locate Maester test files under module path '$moduleRoot'."
 }
 
-Write-Output 'Using verified Maester tests.'
+Write-Output "Using Maester test path: $testsPath"
 
-Write-Output "Running Invoke-Maester assessment."
-$outputHtmlPath = Join-Path $tempRoot 'assessment.html'
+Write-Output "Running Invoke-Maester from test path '$testsPath'"
+
 $junitPath = Join-Path $tempRoot 'pester-junit.xml'
+$outputHtmlPath = Join-Path $tempRoot 'assessment.html'
 if ((Test-Path -LiteralPath $junitPath) -or (Test-Path -LiteralPath $outputHtmlPath)) {
   throw 'assessment.outputAlreadyExists'
 }
-
 $pesterConfig = [PesterConfiguration]@{
-  Run = @{
-    # Drift is not an enabled host feature; exclude it before discovery.
-    ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1'))
-  }
-  TestResult = @{ Enabled = $true; OutputFormat = 'JUnitXml'; OutputPath = $junitPath; OutputEncoding = 'UTF8' }
-  Output = @{ Verbosity = 'None' }
   TestRegistry = @{
     Enabled = $false
+  }
+  TestResult = @{
+    Enabled = $true
+    OutputFormat = 'JUnitXml'
+    OutputPath = $junitPath
+    OutputEncoding = 'UTF8'
   }
 }
 
 $maesterInvokeParameters = @{
-  Path                = $testsPath
   OutputFolder        = $tempRoot
   OutputFolderFileName = 'assessment'
-  PassThru            = $true
   NonInteractive      = $true
   DisableTelemetry    = $true
-  SkipVersionCheck    = $true
+  PassThru            = $true
   PesterConfiguration = $pesterConfig
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   $maesterInvokeParameters['MailRecipient'] = $MailRecipient
   $maesterInvokeParameters['MailUserId'] = $MailRecipient
-  Write-Output 'Upstream inline email is configured; delivery is unverified.'
+  Write-Output "Email notifications enabled for recipient: $MailRecipient"
 }
 
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
+$assessmentInvocationErrors = @()
+$recommendationStage = $null
 try {
+  $recommendationStage = [IO.Directory]::CreateTempSubdirectory('maester-recommendations-').FullName
+  $testsPath = Copy-MaesterRecommendationSuite -SourcePath $testsPath -StageRoot $recommendationStage
+  $maesterInvokeParameters['Path'] = $testsPath
+  # Drift is not an enabled host feature; exclude it before discovery.
+  $pesterConfig.Run.ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1'))
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
-  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1 3>$null 4>$null 5>$null 6>$null)
+  # Capture emitted errors. ErrorVariable also captures handled Pester assertions.
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorVariable assessmentInvocationErrors 2>&1)
 }
 catch {
-  throw 'assessment.invokeFailed'
+  throw "Invoke-Maester failed: $($_.Exception.Message)"
 }
 finally {
   $ErrorActionPreference = 'Stop'
@@ -645,19 +638,166 @@ finally {
     $previousDriftRoot
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
+
+  if ($null -ne $recommendationStage) {
+    Remove-Item -LiteralPath $recommendationStage -Recurse -Force -ErrorAction Stop
+  }
+
+  # Match the request site in the verified private suite. The engine gate covers other discovery errors.
+  $entraSuiteDirectory = [IO.Path]::GetFullPath((Join-Path $testsPath 'Maester/Entra'))
+  $regexOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
+  $entraCallSite = $regexOptions + [regex]::Escape(", ${entraSuiteDirectory}$([IO.Path]::DirectorySeparatorChar)")
+  $requestSite = $entraCallSite + 'Test-EntraRecommendations\.Tests\.ps1: line 13\r?$'
+  if (@($assessmentInvocationErrors | Where-Object {
+    $_ -is [Management.Automation.ErrorRecord] -and $_.ScriptStackTrace -cmatch $requestSite
+  }).Count -gt 0) {
+    throw 'assessment.recommendationDiscoveryRequestFailed'
+  }
+  # Some entitlement controls catch denied reads and still emit ordinary-looking details.
+  # Use the locked test call site and typed HTTP status, preserving actual not-found findings.
+  $entitlementCallSite = $entraCallSite + 'Test-MtEntitlementManagement(?:DeletedGroups|InactivePolicies|OrphanedResources|ValidApprovers|ValidResourceRoles)\.Tests\.ps1: line 3\r?$'
+  foreach ($requestError in $assessmentInvocationErrors) {
+    if ($requestError -isnot [Management.Automation.ErrorRecord] -or $requestError.ScriptStackTrace -cnotmatch $entitlementCallSite) {
+      continue
+    }
+    $exception = $requestError.Exception
+    if ($exception -isnot [Net.Http.HttpRequestException]) { continue }
+    $status = $exception.StatusCode
+    if ($null -eq $status -and $exception.GetType().FullName -ceq 'Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException') {
+      $status = $exception.Response?.StatusCode
+    }
+    if ($status -in [Net.HttpStatusCode]::Unauthorized, [Net.HttpStatusCode]::Forbidden) {
+      throw 'assessment.entitlementAuthorizationFailed'
+    }
+  }
 }
 if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
   throw 'assessment.invocationErrors'
 }
-$assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $junitPath -TestsPath $testsPath -ReportPath $outputHtmlPath
-if (@(Get-ChildItem -LiteralPath $tempRoot -Recurse -Filter '*.html' -File).Count -ne 1) {
+
+# Maester can leave an HTML report even when its test run is incomplete.
+$assessments = @($maesterOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
+if ($assessments.Count -ne 1) { throw 'assessment.resultMissingOrAmbiguous' }
+$assessment = $assessments[0]
+if ($assessment.EndOfJson -cne 'EndOfJson' -or [string]$assessment.CurrentVersion -cne '2.2.0') { throw 'assessment.resultInvalid' }
+$tests = @($assessment.Tests)
+if ($tests.Count -ne $assessment.TotalCount -or ($assessment.PassedCount + $assessment.FailedCount) -le 0) {
+  throw 'assessment.countMismatch'
+}
+$classified = 0
+foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+  $count = @($tests | Where-Object Result -CEQ $state).Count
+  if ($assessment.($state + 'Count') -ne $count) { throw 'assessment.countMismatch' }
+  $classified += $count
+}
+if ($classified -ne $tests.Count) { throw 'assessment.resultInvalid' }
+if ($assessment.ErrorCount -gt 0) { throw 'assessment.maesterErrors' }
+foreach ($test in $tests) {
+  if (-not $test.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
+  $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+  $allowed = switch ($test.Result) {
+    'Failed' { @('PesterAssertionFailed') }
+    'Skipped' { @('PesterTestSkipped') }
+    'Investigate' { @('PesterAssertionFailed','PesterTestSkipped','PesterTestInconclusive') }
+    default { @() }
+  }
+  if ($test.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
+  if ($test.Result -ceq 'Failed') {
+    # These locked checks write policy details after evaluating the setting.
+    # A failed Pester assertion alone cannot establish that the read completed.
+    $testId = $test.PSObject.Properties['Id']?.Value
+    if ($testId -is [string] -and $testId -cmatch '\AMT\.(?:1024(?:\.[A-Za-z0-9_.-]+)?|1070|110[6-9]|1110)\z') {
+      $detail = $test.PSObject.Properties['ResultDetail']?.Value
+      if ($detail -isnot [Collections.IDictionary] -or $detail.TestResult -isnot [string] -or
+          [string]::IsNullOrWhiteSpace($detail.TestResult) -or
+          -not [string]::IsNullOrEmpty($detail.TestSkipped) -or
+          -not [string]::IsNullOrEmpty($detail.SkippedReason)) {
+        throw 'assessment.unverifiedPolicyFinding'
+      }
+    }
+  }
+  foreach ($record in $records) {
+    if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
+  }
+}
+
+# Pester records discovery and container errors outside the rows returned by Maester.
+$reader = $null
+try {
+  $settings = [Xml.XmlReaderSettings]::new()
+  $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $settings.XmlResolver = $null
+  $settings.MaxCharactersInDocument = 16777216
+  $reader = [Xml.XmlReader]::Create($junitPath, $settings)
+  $document = [Xml.XmlDocument]::new()
+  $document.XmlResolver = $null
+  $document.Load($reader)
+  $root = $document.DocumentElement
+  if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw 'assessment.junitInvalid' }
+  $junit = @{}
+  foreach ($name in 'tests','errors','failures','disabled') {
+    $number = 0
+    $value = $root.GetAttribute($name)
+    if ($value -cnotmatch '^(0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
+      throw 'assessment.junitInvalid'
+    }
+    $junit[$name] = $number
+  }
+}
+catch { throw 'assessment.junitInvalid' }
+finally { if ($null -ne $reader) { $reader.Dispose() } }
+if ($junit.errors -ne 0) { throw 'assessment.junitErrors' }
+
+# Maester can reclassify a Pester failure or skip as Investigate.
+$investigateFailures = $junit.failures - $assessment.FailedCount
+$investigateDisabled = $junit.disabled - $assessment.SkippedCount - $assessment.NotRunCount
+if ($junit.tests -ne $assessment.TotalCount -or $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
+    ($investigateFailures + $investigateDisabled) -gt $assessment.InvestigateCount -or
+    ($junit.failures + $junit.disabled) -gt $junit.tests) {
+  throw 'assessment.junitCountMismatch'
+}
+$generatedHtml = @(Get-ChildItem -LiteralPath $tempRoot -Recurse -Filter '*.html' -File)
+if ([string]::IsNullOrWhiteSpace($assessment.OutputFiles.OutputHtmlFile) -or
+    [IO.Path]::GetFullPath($assessment.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($outputHtmlPath) -or
+    $generatedHtml.Count -ne 1 -or $generatedHtml[0].FullName -cne $outputHtmlPath -or $generatedHtml[0].Length -le 0) {
   throw 'assessment.reportOutputInvalid'
 }
-Write-Output 'Maester assessment health verified; policy findings may remain.'
-$publication = [ordered]@{
-  Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'
-  Mail = $(if ([string]::IsNullOrWhiteSpace($MailRecipient)) { 'Disabled' } else { 'UpstreamUnverified' })
+
+if ($RequireNoMail) {
+  # The ordinary health gate above has checked every row and raw Pester JUnit.
+  # Qualification additionally proves that the two locked core cases executed.
+  $core = [ordered]@{}
+  $corePaths = [ordered]@{
+    'MT.1068' = 'Maester/Entra/Test-MtTenantCreationRestricted.Tests.ps1'
+    'MT.1069' = 'Maester/Entra/Test-MtSecurityGroupCreationRestricted.Tests.ps1'
+  }
+  $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  foreach ($id in $corePaths.Keys) {
+    $matches = @($tests | Where-Object { $_.Id -is [string] -and [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) })
+    $expectedPath = [IO.Path]::GetFullPath((Join-Path $testsPath $corePaths[$id]))
+    if ($matches.Count -ne 1 -or $matches[0].Result -cnotin @('Passed', 'Failed') -or
+        $matches[0].ScriptBlockFile -isnot [string] -or [string]::IsNullOrWhiteSpace($matches[0].ScriptBlockFile) -or
+        -not [string]::Equals([IO.Path]::GetFullPath($matches[0].ScriptBlockFile), $expectedPath, $pathComparison)) {
+      throw 'assessment.coreNotExecuted'
+    }
+    $core[$id] = $matches[0].Result
+  }
+  $counts = [ordered]@{ TotalCount = $tests.Count }
+  foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+    $counts[$state + 'Count'] = @($tests | Where-Object Result -CEQ $state).Count
+  }
+  $assessmentEvidence = [ordered]@{
+    Outcome = 'Completed'; Counts = $counts; CoreCases = $core
+    JunitErrors = $junit.errors; JunitTests = $junit.tests
+    ReportSha256 = (Get-FileHash -LiteralPath $outputHtmlPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    JunitSha256 = (Get-FileHash -LiteralPath $junitPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
 }
+
+Write-Output 'Invoke-Maester execution completed.'
+Write-Output "Using generated HTML report: $outputHtmlPath"
+Write-Output "Maester run completed. Report generated successfully."
 
 # ──────────────────────────────────────────────
 # Upload results to storage
@@ -672,21 +812,21 @@ if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
   try {
     Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
     Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
-    $publication.Archive = 'Published'
-    Write-Output 'Uploaded archived report.'
+    Write-Output "Uploaded archived report (gzip): $datedArchiveBlob"
+    if ($RequireNoMail) { $publication.Archive = 'Published' }
   }
   catch {
-    $publication.Archive = 'Failed'
-    Write-Warning 'assessment.archiveUploadFailed'
+    Write-Warning "Archive upload failed: $($_.Exception.Message)"
+    if ($RequireNoMail) { $publication.Archive = 'Failed' }
   }
 
   try {
     Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourcePath $outputHtmlPath -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
-    $publication.Latest = 'Published'
-    Write-Output 'Uploaded latest report pointer: latest.html'
+    Write-Output "Uploaded latest report pointer: latest.html"
+    if ($RequireNoMail) { $publication.Latest = 'Published' }
   }
   catch {
-    throw 'assessment.latestUploadFailed'
+    throw "Latest report upload failed: $($_.Exception.Message)"
   }
 }
 
@@ -695,28 +835,26 @@ if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
 # ──────────────────────────────────────────────
 
 if (-not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
-  try { Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath | Out-Null }
-  catch { throw 'assessment.webAppUploadFailed' }
-  $publication.WebApp = 'Published'
+  Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath
+  if ($RequireNoMail) { $publication.WebApp = 'Published' }
 }
 elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
-  $publication.WebApp = 'IncompleteConfiguration'
-  Write-Warning 'assessment.webAppConfigurationIncomplete'
+  if ($RequireNoMail) { $publication.WebApp = 'IncompleteConfiguration' }
+  Write-Warning "WebAppName is set to '$WebAppName' but WebAppResourceGroupName is missing. Skipping Web App content publish."
 }
 
 Write-Output "Runbook finished at $(Get-Date -Format 'u')"
 
-# A bounded allowlist only: never emit test records, diagnostics, tenant data or tokens.
-# RequestedJobId is caller correlation, not a claim about host-private metadata.
-$receipt = [ordered]@{
-  SchemaVersion = 1; Kind = 'MaesterAutomationAssessment'; RequestedJobId = $ValidationJobId
-  StartedAt = $assessmentStartedAt.ToString('o'); CompletedAt = [datetimeoffset]::UtcNow.ToString('o')
-  Runtime = [ordered]@{
-    PowerShell = $PSVersionTable.PSVersion.ToString(); DotNet = [Environment]::Version.ToString()
-    Edition = $PSVersionTable.PSEdition
-    Modules = $assessmentModules
+if ($RequireNoMail) {
+  # Azure's job-scoped output and content APIs bind this caller correlation.
+  $receipt = [ordered]@{
+    SchemaVersion = 1; Kind = 'MaesterAutomationAssessment'; RequestedJobId = $ValidationJobId
+    StartedAt = $assessmentStartedAt.ToString('o'); CompletedAt = [datetimeoffset]::UtcNow.ToString('o')
+    Runtime = [ordered]@{
+      PowerShell = $PSVersionTable.PSVersion.ToString(); DotNet = [Environment]::Version.ToString()
+      Edition = $PSVersionTable.PSEdition; Modules = $assessmentModules
+    }
+    Assessment = $assessmentEvidence; Publication = $publication
   }
-  Assessment = $assessmentEvidence
-  Publication = $publication
+  Write-Output ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress))
 }
-Write-Output ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress))

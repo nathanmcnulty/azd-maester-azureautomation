@@ -91,7 +91,6 @@ function Assert-AutomationAssessmentReceipt {
     [Parameter(Mandatory)][Collections.IDictionary]$Packages,
     [Parameter(Mandatory)][datetimeoffset]$NotBefore,
     [datetimeoffset]$Now = [datetimeoffset]::UtcNow,
-    [switch]$RequireNoMail,
     [switch]$ExpectWebApp,
     [switch]$ExpectExchangeImport,
     [switch]$ExpectTeamsImport
@@ -136,7 +135,7 @@ function Assert-AutomationAssessmentReceipt {
     if (-not [string]::Equals($r.Publication.Archive, 'Published', [StringComparison]::Ordinal) -or
         -not [string]::Equals($r.Publication.Latest, 'Published', [StringComparison]::Ordinal) -or
         [array]::IndexOf(@('Published','Disabled'), $r.Publication.WebApp) -lt 0 -or ($ExpectWebApp -and -not [string]::Equals($r.Publication.WebApp, 'Published', [StringComparison]::Ordinal)) -or
-        [array]::IndexOf(@('Disabled','UpstreamUnverified'), $r.Publication.Mail) -lt 0 -or ($RequireNoMail -and -not [string]::Equals($r.Publication.Mail, 'Disabled', [StringComparison]::Ordinal))) { throw 'publication' }
+        -not [string]::Equals($r.Publication.Mail, 'Disabled', [StringComparison]::Ordinal)) { throw 'publication' }
     $r
   }
   catch { throw 'validation.receiptInvalidOrMismatched' }
@@ -150,8 +149,6 @@ function Read-AutomationJobEvidence {
     [Parameter(Mandatory)][string]$ExpectedContent,
     [Parameter(Mandatory)][string]$JobId,
     [Parameter(Mandatory)][datetimeoffset]$NotBefore,
-    [switch]$RuntimeValidationOnly,
-    [switch]$RequireNoMail,
     [switch]$ExpectWebApp,
     [switch]$ExpectExchangeImport,
     [switch]$ExpectTeamsImport
@@ -161,33 +158,14 @@ function Read-AutomationJobEvidence {
     if ($Output -isnot [string] -or $Output.Length -gt 1048576 -or $JobContent -isnot [string] -or
         $JobContent.Length -gt 1048576 -or [string]::IsNullOrEmpty($JobContent)) { throw 'shape' }
     $source = Get-AutomationEvidenceSource $ExpectedContent
-    if ((Get-AutomationEvidenceSource $JobContent) -cne $source) { throw 'source' }
+    if (-not [string]::Equals((Get-AutomationEvidenceSource $JobContent), $source, [StringComparison]::Ordinal)) { throw 'source' }
     $packages = Get-AutomationEvidencePackages $ExpectedContent
-    if ($RuntimeValidationOnly) {
-      $lines = @($Output -split '\r?\n' | Where-Object { $_.StartsWith('{', [StringComparison]::Ordinal) })
-      if ($lines.Count -ne 1 -or $Output.Contains('MAESTER_ASSESSMENT_RECEIPT_V1:')) { throw 'runtime receipt missing or ambiguous' }
-      $r = ConvertFrom-MaesterReceiptJson $lines[0]
-      Assert-EvidenceObject $r @('Kind','SchemaVersion','PowerShellVersion','DotNetVersion','Modules')
-      Assert-EvidenceStrings $r @('Kind','PowerShellVersion','DotNetVersion')
-      if (-not [string]::Equals($r.Kind, 'Maester.RuntimeValidation', [StringComparison]::Ordinal) -or (Get-EvidenceCount $r.SchemaVersion) -ne 1) { throw 'runtime kind' }
-      Assert-AutomationEvidenceRuntime $r.PowerShellVersion $r.DotNetVersion
-      if ($r.Modules -isnot [array] -or $r.Modules.Count -ne 7) { throw 'runtime modules' }
-      $modules = @{}
-      foreach ($module in $r.Modules) {
-        Assert-EvidenceObject $module @('Name','Version','Path','ModuleBase')
-        Assert-EvidenceStrings $module @('Name','Version','Path','ModuleBase')
-        if ($modules.ContainsKey($module.Name) -or [array]::IndexOf(@('NuGet','PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester'), $module.Name) -lt 0 -or
-            -not [string]::Equals($module.Version, $packages[$module.Name], [StringComparison]::Ordinal)) { throw 'runtime module mismatch' }
-        $modules[$module.Name] = $module.Version
-      }
-      return [ordered]@{ Scope = 'RuntimeImportsOnly'; MailDeliveryVerified = $false; WorkloadCoverageVerified = $false; RunbookSha256 = $source; Runtime = @{ PowerShell = $r.PowerShellVersion; DotNet = $r.DotNetVersion; Modules = $modules } }
-    }
     $prefix = 'MAESTER_ASSESSMENT_RECEIPT_V1:'
     if ([regex]::Matches($Output, [regex]::Escape($prefix)).Count -ne 1) { throw 'missing or duplicate receipt' }
     $lines = @($Output -split '\r?\n' | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
     if ($lines.Count -ne 1) { throw 'receipt framing' }
-    $r = Assert-AutomationAssessmentReceipt -Json $lines[0].Substring($prefix.Length) -JobId $JobId -Packages $packages -NotBefore $NotBefore -RequireNoMail:$RequireNoMail -ExpectWebApp:$ExpectWebApp -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
-    [ordered]@{ Scope = $(if ($RequireNoMail) { 'NoMailAssessmentHealthAndPublication' } else { 'AssessmentHealthAndPublication' }); MailDeliveryVerified = $false; WorkloadCoverageVerified = $false; RunbookSha256 = $source; Receipt = $r }
+    $r = Assert-AutomationAssessmentReceipt -Json $lines[0].Substring($prefix.Length) -JobId $JobId -Packages $packages -NotBefore $NotBefore -ExpectWebApp:$ExpectWebApp -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
+    [ordered]@{ Scope = 'NoMailAssessmentHealthAndPublication'; MailDeliveryVerified = $false; WorkloadCoverageVerified = $false; RunbookSha256 = $source; Receipt = $r }
   }
   catch { throw 'validation.jobEvidenceInvalidOrMismatched' }
 }

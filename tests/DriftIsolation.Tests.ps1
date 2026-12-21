@@ -2,7 +2,7 @@
 BeforeAll {
     $script:runner = Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
     $start = $script:runner.IndexOf('Write-Output "Running Invoke-Maester')
-    $end = $script:runner.IndexOf('$assessmentEvidence = Get-MaesterAssessmentEvidence', $start)
+    $end = $script:runner.IndexOf("Write-Output 'Invoke-Maester execution completed.'", $start)
     if ($start -lt 0 -or $end -lt $start) { throw 'Production invocation block was not found.' }
     $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($start, $end - $start))
     $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
@@ -16,11 +16,14 @@ BeforeAll {
         }
         [Environment]::SetEnvironmentVariable($Name, $valueToRestore, 'Process')
     }
+    function Copy-MaesterRecommendationSuite { param($SourcePath, $StageRoot); $SourcePath }
     function Invoke-Maester {
-        [CmdletBinding()]
-        param($Path,$OutputFolder,$OutputFolderFileName,$NonInteractive,$PassThru,$DisableTelemetry,$SkipVersionCheck,$PesterConfiguration)
+        param($Path, $OutputFolder, $OutputFolderFileName, [switch]$NonInteractive, [switch]$DisableTelemetry, [switch]$PassThru, $PesterConfiguration)
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
         if ($script:throwDuringRun) { throw 'controlled Maester failure' }
+        $reportPath = Join-Path $OutputFolder "$OutputFolderFileName.html"
+        Set-Content -LiteralPath $reportPath '<html>complete assessment</html>'
+        Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value '<testsuites tests="1" errors="0" failures="0" disabled="0" />'
         [pscustomobject]@{
             EndOfJson = 'EndOfJson'
             CurrentVersion = [version]'2.2.0'
@@ -31,6 +34,7 @@ BeforeAll {
             InvestigateCount = 0
             SkippedCount = 0
             NotRunCount = 0
+            OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
             Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
         }
     }
@@ -41,19 +45,21 @@ Describe 'Default-disabled drift isolation' {
         Restore-ProcessEnvironmentVariable -Name 'DRIFT_TEST_MARKER' -Value $script:originalMarker
     }
     It 'isolates and restores an inherited root when failure is <fails>' -ForEach @(@{fails=$false}, @{fails=$true}) {
-        $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'; $tempRoot = $TestDrive
+        $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'
+        $tempRoot = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
         $script:throwDuringRun = $fails
         [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'unapproved-inherited-folder', 'Process')
-        if ($fails) { { & $script:invokeBlock } | Should -Throw '*assessment.invokeFailed*' }
+        if ($fails) { { & $script:invokeBlock } | Should -Throw '*controlled Maester failure*' }
         else { & $script:invokeBlock | Out-Null }
         $script:observedDriftRoot | Should -BeNullOrEmpty
         [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process') | Should -BeExactly 'unapproved-inherited-folder'
     }
     It 'preserves an unset root after the run when failure is <fails>' -ForEach @(@{fails=$false}, @{fails=$true}) {
-        $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'; $tempRoot = $TestDrive; $script:throwDuringRun = $false
+        $maesterInvokeParameters = @{}; $testsPath = 'fixture-tests'; $script:throwDuringRun = $false
+        $tempRoot = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
         [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
         $script:throwDuringRun = $fails
-        if ($fails) { { & $script:invokeBlock } | Should -Throw '*assessment.invokeFailed*' }
+        if ($fails) { { & $script:invokeBlock } | Should -Throw '*controlled Maester failure*' }
         else { & $script:invokeBlock | Out-Null }
         $script:observedDriftRoot | Should -BeNullOrEmpty
         [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process') | Should -Be $null
@@ -74,12 +80,17 @@ Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
         $configStart = $script:runner.IndexOf('$pesterConfig = [PesterConfiguration]@{')
         $configEnd = $script:runner.IndexOf('$maesterInvokeParameters =', $configStart)
         if ($configStart -lt 0 -or $configEnd -lt $configStart) { throw 'Production Pester configuration was not found.' }
-        $configuration = $script:runner.Substring($configStart, $configEnd - $configStart)
+        $ast = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
+        $excludeDrift = $ast.Find({
+            param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$pesterConfig.Run.ExcludePath'
+        }, $true)
+        $configuration = $script:runner.Substring($configStart, $configEnd - $configStart) + $excludeDrift.Extent.Text
         $harness = @'
 param([string]$TestsPath)
 $ErrorActionPreference = 'Stop'
 Import-Module Pester -RequiredVersion 6.2.0 -Force
-$junitPath = Join-Path $TestsPath 'pester-junit.xml'
+$junitPath = Join-Path (Split-Path $TestsPath -Parent) 'discovery-results.xml'
 '@ + "`n" + $configuration + @'
 
 $pesterConfig.Run.Path = $TestsPath

@@ -11,15 +11,14 @@ Describe 'Strict Automation job receipt and source binding' {
     $job = @{ JobId = $receipt.RequestedJobId; NotBefore = $expected.NotBefore; JobContent = $runbookContent; ExpectedContent = $runbookContent }
   }
   It 'accepts genuine findings from a stable host with explicit no-mail scope' {
-    $r = Read-AutomationJobEvidence -Output ('ordinary output' + "`nMAESTER_ASSESSMENT_RECEIPT_V1:" + ($receipt | ConvertTo-Json -Depth 8 -Compress)) @job -RequireNoMail
+    $r = Read-AutomationJobEvidence -Output ('ordinary output' + "`nMAESTER_ASSESSMENT_RECEIPT_V1:" + ($receipt | ConvertTo-Json -Depth 8 -Compress)) @job
     $r.Scope | Should -BeExactly 'NoMailAssessmentHealthAndPublication'
     $r.Receipt.Assessment.Counts.FailedCount | Should -Be 1
     $r.RunbookSha256 | Should -BeExactly (Get-AutomationEvidenceSource $runbookContent)
   }
-  It 'preserves inline mail only as unverified outside qualification' {
+  It 'rejects an upstream mail receipt in the no-mail evidence lane' {
     $receipt.Publication.Mail = 'UpstreamUnverified'
-    (Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected).Publication.Mail | Should -BeExactly 'UpstreamUnverified'
-    { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected -RequireNoMail } | Should -Throw '*receiptInvalidOrMismatched*'
+    { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected } | Should -Throw '*receiptInvalidOrMismatched*'
   }
   It 'rejects receipt fault <_>' -ForEach @('old-job','stale','future','schema-string','schema-boolean','count-boolean','count-string','negative','fraction','zero','errors','junit','core','hash','archive','latest','mail','webapp','modules','module-count-key','module-extra','core-count-key','extra-field','unknown-kind','edition','historical-preview','wrong-preview','preview-suffix','preview-newline','preview-case','higher-preview','preview-net11','net9') {
     switch ($_) {
@@ -115,28 +114,5 @@ Describe 'Strict Automation job receipt and source binding' {
   It 'permits only BOM and CRLF source normalization' {
     $job.JobContent = [string][char]0xFEFF + $runbookContent.Replace("`n", "`r`n")
     Read-AutomationJobEvidence -Output ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress)) @job | Should -Not -BeNullOrEmpty
-  }
-  It 'keeps actual runtime-only imports in a distinct sanitized scope' {
-    $r = Read-AutomationJobEvidence -Output (New-TestRuntimeReceipt | ConvertTo-Json -Depth 5 -Compress) @job -RuntimeValidationOnly
-    $r.Scope | Should -BeExactly 'RuntimeImportsOnly'
-    ($r | ConvertTo-Json -Depth 6) | Should -Not -Match '/tmp/private|Assessment|Publication'
-    $r.Runtime.Modules.Count | Should -Be 7
-  }
-  It 'rejects runtime receipt fault <_>' -ForEach @('missing','duplicate','wrong-kind','wrong-version','duplicate-module','missing-module','array-name','extra-field','extra-assessment') {
-    $case = $_
-    $runtime = New-TestRuntimeReceipt
-    switch ($_) {
-      'wrong-kind' { $runtime.Kind = 'MaesterAutomationAssessment' }
-      'wrong-version' { $runtime.Modules[0].Version = '1.0.0' }
-      'duplicate-module' { $runtime.Modules[1] = $runtime.Modules[0] }
-      'missing-module' { $runtime.Modules = $runtime.Modules[0..5] }
-      'array-name' { $runtime.Modules[0].Name = @($runtime.Modules[0].Name) }
-      'extra-field' { $runtime.Private = 'diagnostics' }
-    }
-    $output = $runtime | ConvertTo-Json -Depth 6 -Compress
-    if ($case -eq 'missing') { $output = 'Completed' }
-    if ($case -eq 'duplicate') { $output += "`n$output" }
-    if ($case -eq 'extra-assessment') { $output += "`nMAESTER_ASSESSMENT_RECEIPT_V1:{}" }
-    { Read-AutomationJobEvidence -Output $output @job -RuntimeValidationOnly } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
   }
 }

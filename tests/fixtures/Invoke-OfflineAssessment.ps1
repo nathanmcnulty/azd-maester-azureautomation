@@ -81,8 +81,9 @@ function Invoke-Maester {
   $assessmentProbe.Invokes++
   $assessmentProbe.TelemetryDisabled = $DisableTelemetry.IsPresent
   $assessmentProbe.Mail = [string]$MailRecipient
+  $assessmentProbe.MailUser = [string]$MailUserId
   $assessmentProbe.Drift = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-  if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or -not $SkipVersionCheck -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }
+  if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'JUnitXml' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'OFFLINE_JUNIT_CONTRACT' }
   if ($Mode -eq 'throw') { throw 'PRIVATE_INVOCATION_DIAGNOSTIC' }
   if ($Mode -eq 'policy') {
@@ -125,7 +126,8 @@ function Invoke-Maester {
 }
 try {
   $parameters = @{ RequireNoMail = [bool]$RequireNoMail }
-  if (-not $NoCorrelation) { $parameters.ValidationJobId = '11111111-1111-4111-8111-111111111111' }
+  if ($Mode -eq 'explicit-mail') { $parameters.MailRecipient = 'private-recipient@example.invalid' }
+  if ($RequireNoMail -and -not $NoCorrelation) { $parameters.ValidationJobId = '11111111-1111-4111-8111-111111111111' }
   if ($RuntimeOnly) { $parameters.RuntimeValidationOnly = $true }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'unapproved-inherited-drift', 'Process')
   & $RunbookPath @parameters | ForEach-Object { $assessmentProbe.Output.Add($_) }

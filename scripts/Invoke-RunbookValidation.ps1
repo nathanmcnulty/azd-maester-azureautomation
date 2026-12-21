@@ -19,7 +19,6 @@ param(
 
   [switch]$RuntimeValidationOnly,
 
-  # Qualification is explicit. The runbook rejects configured mail before invocation.
   [switch]$RequireNoMail,
   [switch]$ExpectWebApp,
   [switch]$ExpectExchangeImport,
@@ -31,12 +30,18 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ($RuntimeValidationOnly -and ($RequireNoMail -or $ExpectWebApp -or $ExpectExchangeImport -or $ExpectTeamsImport)) {
-  throw 'RuntimeValidationOnly cannot include assessment, publication, or optional-import expectations.'
+if ($RuntimeValidationOnly -and $RequireNoMail) {
+  throw 'RuntimeValidationOnly cannot include assessment qualification.'
+}
+if (-not $RequireNoMail -and ($ExpectWebApp -or $ExpectExchangeImport -or $ExpectTeamsImport)) {
+  throw 'Assessment qualification with publication or optional-import expectations requires RequireNoMail.'
+}
+if ($RequireNoMail) {
+  Import-Module (Join-Path $PSScriptRoot 'Maester.AutomationEvidence.psm1') -Force
 }
 
+
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
-Import-Module (Join-Path $PSScriptRoot 'Maester.AutomationEvidence.psm1') -Force
 
 if (-not $TenantId -and $env:AZURE_TENANT_ID) { $TenantId = $env:AZURE_TENANT_ID }
 if ([string]::IsNullOrWhiteSpace($TenantId)) {
@@ -53,11 +58,10 @@ $apiVersion = '2023-11-01'
 $jobId = [guid]::NewGuid().ToString()
 $basePath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/$AutomationAccountName"
 
-$expectedContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
 $jobParameters = @{}
-if (-not $RuntimeValidationOnly) {
+if ($RequireNoMail) {
   $jobParameters.ValidationJobId = ($jobId | ConvertTo-Json -Compress)
-  if ($RequireNoMail) { $jobParameters.RequireNoMail = ($true | ConvertTo-Json -Compress) }
+  $jobParameters.RequireNoMail = 'true'
 }
 if ($RuntimeValidationOnly) {
   # ARM job parameter values are strings containing JSON-serialized values.
@@ -74,29 +78,30 @@ $jobBody = @{
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
-# Check the executable that is currently published before sending job parameters.
-# The job-specific snapshot below independently verifies what Azure ran.
-$runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
-try {
-  $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
-  $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+if ($RuntimeValidationOnly -or $RequireNoMail) {
+  # Only the reviewed maintained runbook is known to honor qualification switches.
+  $expectedContent = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
+  try {
+    $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+    $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  }
+  catch { throw 'validation.publishedContentUnavailable: cannot verify published source before qualified submission.' }
+  if ($publishedRunbook -is [array] -or $publishedRunbook -isnot [pscustomobject] -or
+      $publishedRunbook.id -isnot [string] -or -not [string]::Equals($publishedRunbook.id, "$basePath/runbooks/$RunbookName", [StringComparison]::OrdinalIgnoreCase) -or
+      $publishedRunbook.type -isnot [string] -or -not [string]::Equals($publishedRunbook.type, 'Microsoft.Automation/automationAccounts/runbooks', [StringComparison]::OrdinalIgnoreCase) -or
+      $publishedRunbook.properties.state -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.state, 'Published', [StringComparison]::Ordinal) -or
+      $publishedRunbook.properties.runbookType -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.runbookType, 'PowerShell', [StringComparison]::Ordinal)) {
+    throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook.'
+  }
+  if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -or
+      -not [string]::Equals($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedContent, [StringComparison]::Ordinal)) {
+    throw 'validation.publishedContentMismatch: published source differs from the maintained runbook.'
+  }
 }
-catch { throw 'validation.publishedContentUnavailable: cannot verify the exact published runbook before starting a job.' }
-if ($publishedRunbook -isnot [pscustomobject] -or
-    -not [string]::Equals($publishedRunbook.id, "$basePath/runbooks/$RunbookName", [StringComparison]::OrdinalIgnoreCase) -or
-    -not [string]::Equals($publishedRunbook.type, 'Microsoft.Automation/automationAccounts/runbooks', [StringComparison]::OrdinalIgnoreCase) -or
-    $publishedRunbook.properties.state -cne 'Published' -or $publishedRunbook.properties.runbookType -cne 'PowerShell') {
-  throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook before starting a job.'
-}
-if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -or
-    [string]::IsNullOrWhiteSpace($publishedContent) -or
-    (Get-AutomationEvidenceSource -Content $publishedContent) -cne (Get-AutomationEvidenceSource -Content $expectedContent)) {
-  throw 'validation.publishedContentMismatch: publish and verify the reviewed runbook before starting a validation job.'
-}
-$publishedContent = $null
 
-$null = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 $startedAt = [datetimeoffset]::UtcNow
+$null = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders -Body $jobBody -ContentType 'application/json' | Out-Null
 Write-Host "Started runbook job: $jobId"
 
@@ -109,25 +114,86 @@ do {
   Write-Host "Job status: $status"
 } while ($status -in @('New', 'Activating', 'Running', 'Queued') -and (Get-Date) -lt $deadline)
 
-if ($status -ne 'Completed') {
-  # Do not replay service exceptions or private assessment stream diagnostics.
-  throw "Runbook job did not complete successfully. Final status: $status"
+if ($RequireNoMail) {
+  if ($status -isnot [string] -or -not [string]::Equals($status, 'Completed', [StringComparison]::Ordinal)) {
+    throw 'validation.jobNotCompleted: the assessment job did not report Completed.'
+  }
+  try {
+    $output = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+    $jobContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  }
+  catch { throw 'validation.jobEvidenceUnavailable: cannot read output and source bound to the assessment job.' }
+  $evidence = Read-AutomationJobEvidence -Output $output -JobContent $jobContent -ExpectedContent $expectedContent `
+    -JobId $jobId -NotBefore $startedAt -ExpectWebApp:$ExpectWebApp `
+    -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
+  Write-Host "Runbook evidence verified. Scope: $($evidence.Scope)."
+}
+else {
+  $streams = @()
+  $streamsUrl = "https://management.azure.com$basePath/jobs/${jobId}/streams?api-version=$apiVersion"
+  do {
+    $streamsPayload = Invoke-RestMethod -Method GET -Uri $streamsUrl -Headers $armHeaders
+    $hasValueProperty = $false
+    $hasNextLinkProperty = $false
+    if ($streamsPayload -and $streamsPayload.PSObject) {
+      $hasValueProperty = $streamsPayload.PSObject.Properties.Match('value').Count -gt 0
+      $hasNextLinkProperty = $streamsPayload.PSObject.Properties.Match('nextLink').Count -gt 0
+    }
+
+    if ($streamsPayload -is [System.Array]) {
+      $streams += $streamsPayload
+      $nextLink = $null
+    }
+    elseif ($hasValueProperty -and $streamsPayload.value) {
+      $streams += $streamsPayload.value
+      $nextLink = if ($hasNextLinkProperty) { $streamsPayload.nextLink } else { $null }
+    }
+    else {
+      $nextLink = $null
+    }
+    if ($nextLink) {
+      $streamsUrl = if ($nextLink -like 'https://*') {
+        $nextLink
+      }
+      else {
+        "https://management.azure.com$nextLink"
+      }
+    }
+  } while ($nextLink)
+
+  foreach ($stream in $streams) {
+    $streamType = $stream.properties.streamType
+    $streamId = if ($stream.properties.jobStreamId) { $stream.properties.jobStreamId } else { ($stream.id -split '/')[-1] }
+    $detail = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/streams/${streamId}?api-version=$apiVersion" -Headers $armHeaders
+    Write-Host "[$streamType] $($detail.properties.summary)"
+  }
+
+  if ($status -ne 'Completed') {
+    $job = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders
+    $exception = $job.properties.exception
+    if ($exception) {
+      throw "Runbook job did not complete successfully. Final status: $status. Exception: $exception"
+    }
+    throw "Runbook job did not complete successfully. Final status: $status"
+  }
 }
 
-# These documented read endpoints are bound to the created job, not whichever
-# runbook version is published now. No added role or data-plane grant is needed.
-try {
-  $output = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders
-  $jobContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders
+if ($RuntimeValidationOnly) {
+  # Read the source bound to this job, independent of subsequent publication.
+  try {
+    $jobContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  }
+  catch { throw 'validation.jobContentUnavailable: cannot verify the source bound to the runtime-only job.' }
+  if ($jobContent -isnot [string] -or $jobContent.Length -gt 1048576 -or
+      -not [string]::Equals($jobContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedContent, [StringComparison]::Ordinal)) {
+    throw 'validation.jobContentMismatch: runtime-only job source differs from the reviewed runbook.'
+  }
 }
-catch { throw 'validation.jobEvidenceUnavailable: existing Automation job output/content read access is required; no permissions were changed.' }
-$evidence = Read-AutomationJobEvidence -Output $output -JobContent $jobContent -ExpectedContent $expectedContent -JobId $jobId -NotBefore $startedAt -RuntimeValidationOnly:$RuntimeValidationOnly -RequireNoMail:$RequireNoMail -ExpectWebApp:$ExpectWebApp -ExpectExchangeImport:$ExpectExchangeImport -ExpectTeamsImport:$ExpectTeamsImport
-Write-Host "Runbook evidence verified. Scope: $($evidence.Scope)."
+
+Write-Host 'Runbook validation completed successfully.'
 
 $result = [pscustomobject]@{
   ValidationPassed      = $true
-  ValidationScope       = $evidence.Scope
-  Evidence              = $evidence
   JobId                 = $jobId
   FinalStatus           = $status
   SubscriptionId        = $SubscriptionId
@@ -135,6 +201,11 @@ $result = [pscustomobject]@{
   AutomationAccountName = $AutomationAccountName
   RunbookName           = $RunbookName
   CompletedAt           = (Get-Date).ToString('o')
+}
+
+if ($RequireNoMail) {
+  $result | Add-Member -NotePropertyName ValidationScope -NotePropertyValue $evidence.Scope
+  $result | Add-Member -NotePropertyName Evidence -NotePropertyValue $evidence
 }
 
 if ($PassThru) {

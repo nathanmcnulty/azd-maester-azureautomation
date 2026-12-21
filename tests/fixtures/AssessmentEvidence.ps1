@@ -22,11 +22,3 @@ function New-TestAutomationReceipt {
     Publication = @{ Archive = 'Published'; Latest = 'Published'; WebApp = 'Disabled'; Mail = 'Disabled' }
   }
 }
-function New-TestRuntimeReceipt {
-  $r = New-TestAutomationReceipt
-  [ordered]@{
-    Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1
-    PowerShellVersion = $r.Runtime.PowerShell; DotNetVersion = $r.Runtime.DotNet
-    Modules = @(foreach ($name in $r.Runtime.Modules.Keys) { @{ Name = $name; Version = $r.Runtime.Modules[$name]; Path = "/tmp/private/$name/module.psm1"; ModuleBase = "/tmp/private/$name" } })
-  }
-}
