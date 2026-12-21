@@ -25,7 +25,7 @@ $lock = $ast.Find({
     param($node)
     $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$runtimePackages'
   }, $true).Right.Expression.SafeGetValue()
-if ($lock.ContainsKey('Pester')) { throw 'The maintained Maester 3.0.0 runbook lock must not include Pester.' }
+if ($lock.Pester.Version -cne '6.2.0') { throw 'The candidate must pin Pester 6.2.0.' }
 if ($lock.Maester.Version -cne '3.0.0' -or
     $lock.Maester.Sha256 -ine '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10') {
   throw 'The maintained runbook does not pin the verified Maester 3.0.0 Gallery digest.'
@@ -110,12 +110,12 @@ $isolatedModulePath = "$moduleRoot$([IO.Path]::PathSeparator)$PSHOME/Modules"
 try {
   New-Item -ItemType Directory -Path $moduleRoot -Force | Out-Null
   $env:PSModulePath = $isolatedModulePath
-  foreach ($name in 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') {
+  foreach ($name in 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') {
     Import-LockedRuntimeModule -Name $name -PackageLock $lock -DestinationRoot $moduleRoot -PackageDirectory $PackageDirectory
   }
   # Az.Accounts can restore other search paths on import. Reset before discovery.
   $env:PSModulePath = $isolatedModulePath
-  if (Get-Module Pester -ListAvailable) { throw 'Qualification requires Pester to be absent.' }
+  if ((Get-Module Pester).Version -ne [version]'6.2.0') { throw 'The locked Pester version was not loaded.' }
 
   $empty = New-Item -ItemType Directory -Path (Join-Path $root empty)
   $builtIn = Invoke-NativeAssessment -Parameters @{ Path = $empty.FullName; DryRun = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root builtin)
@@ -226,39 +226,11 @@ function Test-Qualification$outcome {
     throw 'Expected three synthetic rows and the sole JUnit failure to match QUAL.Failed.'
   }
 
-  @'
-Describe 'Offline legacy fixture' {
-    It 'QUAL.1001: Legacy must never execute' { throw 'Pester was unexpectedly run.' }
-}
-'@ | Set-Content -LiteralPath (Join-Path $custom.FullName 'Legacy.Tests.ps1')
-  $invalid = Invoke-NativeAssessment -Parameters @{ Path = $custom.Parent.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root invalid)
-  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
-  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
-  $native = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Error' -Outcome 'Error'
-  if ($invalid.Result.TotalCount -ne 4 -or $invalid.Result.ErrorCount -ne 2) {
-    throw 'Expected native results and separate errors for the native exception and unavailable Pester.'
-  }
-  $legacy = @($invalid.Result.Tests | Where-Object ReasonCode -EQ 'PesterNotAvailable')
-  $nativeXml = @($invalid.JUnit.SelectNodes('//testcase[skipped]') | Where-Object {
-      $_.GetAttribute('classname') -ceq $native.Block -and $_.GetAttribute('name') -ceq "$($native.Block).$($native.Name)"
-    })
-  if ($native.ReasonDetail -notlike '*Synthetic native error*' -or
-      $legacy.Count -ne 1 -or $legacy[0].Result -cne 'Error' -or $nativeXml.Count -ne 1) {
-    throw 'Expected the native exception and missing Pester as separate errors, with the native exception skipped in JUnit.'
-  }
-  $rejection = try {
-    Assert-MaesterNativeAssessmentResult -RawOutput $invalid.RawOutput -OutputHtmlPath $invalid.HtmlPath -OutputJsonPath $invalid.JsonPath -OutputJunitPath $invalid.JunitPath
-  } catch { $_.Exception.Message }
-  if ($rejection -notlike '*PesterNotAvailable*') { throw "Production gate did not reject PesterNotAvailable: $rejection" }
-
-  # Also verify native error alone (without legacy file) is rejected by production validator.
-  Remove-Item -LiteralPath (Join-Path $custom.FullName 'Legacy.Tests.ps1') -Force
   $nativeOnly = Invoke-NativeAssessment -Parameters @{ Path = $custom.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true; TestId = 'QUAL.Passed', 'QUAL.Error' } -ReportDirectory (Join-Path $root nativeonly)
   $nativeRejection = try {
     Assert-MaesterNativeAssessmentResult -RawOutput $nativeOnly.RawOutput -OutputHtmlPath $nativeOnly.HtmlPath -OutputJsonPath $nativeOnly.JsonPath -OutputJunitPath $nativeOnly.JunitPath
   } catch { $_.Exception.Message }
   if ($nativeRejection -ne 'Maester recorded 1 test execution errors.') { throw "Production gate did not reject native execution error: $nativeRejection" }
-  if (Get-Module Pester) { throw 'Pester loaded during native qualification.' }
 
   [pscustomobject]@{
     PowerShell       = $PSVersionTable.PSVersion.ToString()
@@ -267,14 +239,14 @@ Describe 'Offline legacy fixture' {
     BuiltInRows      = $builtIn.Result.TotalCount
     BuiltInPlanned   = $readyCount
     ExplicitPack     = 'ZTA'
-    Passed           = $invalid.Result.PassedCount
-    Failed           = $invalid.Result.FailedCount
-    Errors           = $invalid.Result.ErrorCount
+    Passed           = $nativeOnly.Result.PassedCount
+    Failed           = $nativeOnly.Result.FailedCount
+    Errors           = $nativeOnly.Result.ErrorCount
     NativeErrorJUnit = 'Skipped'
   }
 }
 finally {
-  Remove-Module Maester, Microsoft.Graph.Authentication, Az.Accounts -Force -ErrorAction SilentlyContinue
+  Remove-Module Maester, Pester, Microsoft.Graph.Authentication, Az.Accounts -Force -ErrorAction SilentlyContinue
   $env:PSModulePath = $previousModulePath
   if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

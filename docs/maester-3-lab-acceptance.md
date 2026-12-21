@@ -16,8 +16,8 @@ Execute this plan only in an explicitly authorized, disposable environment under
    For a scheduled 2.2.0 deployment, use the [parallel runbook rollout](upgrade-preservation.md#parallel-runbook-rollout-when-the-original-guid-is-an-external-contract) to qualify changed source. Verify schedule parameters, Automation variables, the original published source, and the retained `PowerShell-76-Maester` runtime before cutover.
 3. Run `azd provision --preview` (or compile `infra/main.bicep`) and verify:
    - Runtime environment `PowerShell-76-Maester-300` targets PowerShell `7.6`.
-   - Exactly 6 core packages are declared (`Az.Accounts 5.5.3`, `Maester 3.0.0` with SHA-256 `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10`, `NuGet 1.3.3`, `PackageManagement 1.4.8.1`, `PowerShellGet 2.2.5`, `Microsoft.Graph.Authentication 2.41.0`), plus optional Exchange/Teams only if enabled.
-   - **No `Pester` package resource** is declared.
+   - Exactly 7 core packages are declared (`Az.Accounts 5.5.3`, `Maester 3.0.0` with SHA-256 `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10`, `NuGet 1.3.3`, `PackageManagement 1.4.8.1`, `PowerShellGet 2.2.5`, `Microsoft.Graph.Authentication 2.41.0`), plus optional Exchange/Teams only if enabled.
+   - **Pester 6.2.0** is declared as a core package for the original NUnit3 assessment evidence.
    - No `jobSchedule` resource is declared in ARM.
 
 ## 2. Runbook, package, and identity readback + reviewed Graph consent
@@ -38,7 +38,7 @@ Execute this plan only in an explicitly authorized, disposable environment under
    ```
    Confirm only the approved `missing` delta was posted, live full-inventory drift check passed, and `GRAPH_CREATED_APPROLE_ASSIGNMENT_IDS` was durably recorded on each POST separately from `GRAPH_PREEXISTING_APPROLE_ASSIGNMENT_IDS`.
 3. Perform exact ARM and Graph readback:
-   - **Packages**: `GET .../runtimeEnvironments/PowerShell-76-Maester-300/packages?api-version=2024-10-23` -> verify `Succeeded` provisioning state, exact versions, and absence of `Pester`.
+   - **Packages**: `GET .../runtimeEnvironments/PowerShell-76-Maester-300/packages?api-version=2024-10-23` -> verify `Succeeded` provisioning state and the exact package versions including Pester 6.2.0.
    - **Runbook**: `GET .../runbooks/maester-runbook?api-version=2024-10-23` and `.../content?api-version=2024-10-23` -> verify `state == 'Published'`, `runtimeEnvironment == 'PowerShell-76-Maester-300'`, and BOM/CRLF-normalized SHA-256 matches local `scripts/Invoke-MaesterAutomationRunbook.ps1`.
    - **Identity & Graph grants**: `GET .../automationAccounts/aa-maester300lab?api-version=2023-11-01` -> verify SystemAssigned `principalId`; `GET https://graph.microsoft.com/v1.0/servicePrincipals/<principalId>/appRoleAssignments` -> verify exact approved read-only roles and zero unapproved write/mail roles.
    - **Schedule & association**: Read back `maester-weekly-sunday` and the owned `jobSchedule` GUID; snapshot their full properties before running jobs.
@@ -64,7 +64,7 @@ Replace `<candidate>` in both commands with the distinct runbook name when quali
      -PassThru
    ```
    - Verify pre-job published-source SHA-256 check AND post-job job-specific `/jobs/{jobId}/runbookContent` SHA-256 check both pass, raw `/jobs/{jobId}/output` parses cleanly, job finishes `Completed`, and `Evidence.Scope == 'RuntimeImportsOnly'`.
-   - Record observed `PowerShellVersion` (stable `7.6.x` or `7.6.0-preview.5`), `DotNetVersion` (`10.x`), `PesterLoaded == false`, and all 6 verified module paths under the isolated temp root.
+   - Record observed `PowerShellVersion` (stable `7.6.x` or `7.6.0-preview.5`), `DotNetVersion` (`10.x`), `PesterLoaded == true`, and all 7 verified module paths under the isolated temp root.
 2. **Job 2 — Real managed-identity native assessment (full core workload + enabled integrations)**:
    ```powershell
    ./scripts/Invoke-RunbookValidation.ps1 `
@@ -83,7 +83,7 @@ Replace `<candidate>` in both commands with the distinct runbook name when quali
    - `-VerifyStorageReadback` executes a **distinct authenticated storage readback acceptance check** (`Test-AutomationStorageReadback`) and returns `StorageReadback` (`Kind == 'Maester.StorageReadbackEvidence'`, `StorageReadbackVerified == true`) separately from job-output receipt validation.
    - Verify job finishes `Completed`, job-specific `/jobs/{jobId}/runbookContent` matches local source, and `Evidence.Receipt` passes strict validation:
      - `RequestedJobId` equals Job 2's GUID
-     - `Runtime.PesterLoaded == false` and `Runtime.Packages.Maester == '3.0.0'`
+     - `Runtime.PesterLoaded == true` and `Runtime.Packages.Maester == '3.0.0'`
      - `Assessment.CatalogVersion == '3.0.0'`, `ReportSchemaVersion == '2.1'`
      - `Counts.ErrorCount == 0` and `(PassedCount + FailedCount + InvestigateCount) > 0`
      - `Assessment.Workloads.Entra.CompletedCount > 0` (catalog-backed `Graph` / Entra rows only — non-Entra rows such as `AD-CFG-01` do not satisfy the Entra gate) and `Connected == true`, `CompletedCount > 0` for each enabled integration, plus recorded `SkipReasons`

@@ -13,6 +13,11 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw 'Runbook has PowerShell parse errors.' }
     $validatorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-MaesterNativeAssessmentResult' }, $true)
+    $engineFunctions = $ast.FindAll({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -in @('Read-MaesterAssessmentXml', 'Get-MaesterXmlCounts', 'Assert-MaesterPesterEngineEvidence')
+    }, $true) | ForEach-Object { $_.Extent.Text }
     $selectorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterDefaultEntraTestIds' }, $true)
     $contractAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterMinimalEntraContract' }, $true)
     . ([scriptblock]::Create($selectorAst.Extent.Text))
@@ -35,6 +40,7 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
     $harness = @'
 param([string[]]$Tag)
 $ErrorActionPreference = 'Stop'
+Import-Module Pester -RequiredVersion 6.2.0
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
@@ -51,9 +57,9 @@ $teamsConnected = $false
 $MailRecipient = 'user@contoso.com'
 $startedAt = [datetimeoffset]::UtcNow.ToString('o')
 $ValidationJobId = '22222222-2222-4222-8222-222222222222'
-'@ + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + $lockAst.Extent.Text + "`n" + @'
+'@ + "`n" + ($engineFunctions -join "`n") + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + $lockAst.Extent.Text + "`n" + @'
 $importedPackageVersions = @{}
-foreach ($name in 'NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') {
+foreach ($name in 'NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') {
   $importedPackageVersions[$name] = $runtimePackages[$name].Version
 }
 $ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles }
@@ -111,7 +117,9 @@ function New-BoundJunitXml {
 
 function Invoke-Maester {
   [CmdletBinding()]
-  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient)
+  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient, $PesterConfiguration)
+  Set-Content -LiteralPath (Join-Path $tempRoot 'invoked') -Value 'true'
+  if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'NUnit3' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'Missing expected raw Pester configuration.' }
   if ($MailRecipient) { throw 'Invocation-time MailRecipient must not be passed to Maester 3.0.0.' }
   if ($env:RUNNER_TEST_MODE -eq 'result' -and ($TestId -or $Tag)) { throw 'Full must reach native discovery without implicit selectors' }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
@@ -193,6 +201,21 @@ function Invoke-Maester {
       )
     }
   }
+  if ($tests.Count -gt 0 -and $env:RUNNER_TEST_MODE -notin @('missing-pester', 'spoofed-null-format', 'no-engine')) {
+    $tests[0].Format = 'Pester'
+    if ($env:RUNNER_TEST_MODE -eq 'mixed-engine') {
+      $xml = '<test-run total="1" passed="1" failed="0" skipped="0" inconclusive="0"><test-suite><failure/><test-case/></test-suite></test-run>'
+    }
+    elseif ($env:RUNNER_TEST_MODE -eq 'engine-count-drift') {
+      $xml = '<test-run total="2" passed="2" failed="0" skipped="0" inconclusive="0"><test-suite><test-case/><test-case/></test-suite></test-run>'
+    }
+    else {
+      $passed = [int]($tests[0].Result -ceq 'Passed')
+      $failed = [int]($tests[0].Result -ceq 'Failed')
+      $xml = "<test-run total=`"1`" passed=`"$passed`" failed=`"$failed`" skipped=`"0`" inconclusive=`"0`"><test-suite><test-case/></test-suite></test-run>"
+    }
+    Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value -Value $xml
+  }
   $report = New-TestReport -Tests $tests -StringZeroCounts:($env:RUNNER_TEST_MODE -eq 'string-zero-counts')
   $echoedTags = @()
   if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) {
@@ -221,7 +244,7 @@ function Invoke-Maester {
     }
     Set-Content -LiteralPath $OutputHtmlFile -Value $html
     Set-Content -LiteralPath $OutputJsonFile -Value ($report | ConvertTo-Json -Depth 10)
-    Set-Content -LiteralPath $Config.Output.TestResult.Path -Value $junit
+    Set-Content -LiteralPath (Join-Path $tempRoot 'maester-report.xml') -Value $junit
   }
   return $report
 }
@@ -481,6 +504,32 @@ function Set-BlobContent {
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Match "Enabled workload 'Entra' completed zero assessment rows"
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-source-sha256') | Should -BeFalse
+  }
+
+  It 'blocks <Mode> before archive, latest, or a success receipt' -ForEach @(
+    @{ Mode = 'no-engine'; ErrorId = 'assessment.engineEvidenceInvalid' }
+    @{ Mode = 'mixed-engine'; ErrorId = 'assessment.pesterEngineFailure' }
+    @{ Mode = 'engine-count-drift'; ErrorId = 'assessment.pesterEngineCountMismatch' }
+    @{ Mode = 'stale-engine'; ErrorId = 'Maester invocation output path already exists.' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html'
+    Set-Content -LiteralPath $latest -Value 'last good report'
+    $priorSha = (Get-FileHash -LiteralPath $latest).Hash
+    if ($Mode -eq 'stale-engine') {
+      Set-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'pester-engine.xml') -Value '<test-run/>'
+    }
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    ($output -join "`n") | Should -Match ([regex]::Escape($ErrorId))
+    ($output -join "`n") | Should -Not -Match 'RUNNER_SUCCESS|MAESTER_ASSESSMENT_RECEIPT_V1:'
+    (Get-FileHash -LiteralPath $latest).Hash | Should -BeExactly $priorSha
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'archive-source-sha256') | Should -BeFalse
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'invoked') | Should -Be ($Mode -ne 'stale-engine')
   }
 
   It 'preserves genuine policy findings and publishes the exact validated byte snapshot without invocation-time mail' {

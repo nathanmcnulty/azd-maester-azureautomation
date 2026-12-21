@@ -4,6 +4,7 @@ Describe 'Automation runtime package reproducibility' {
     $expected = @{
       'Az.Accounts' = '5.5.3'
       'Maester' = '3.0.0'
+      'Pester' = '6.2.0'
       'NuGet' = '1.3.3'
       'PackageManagement' = '1.4.8.1'
       'PowerShellGet' = '2.2.5'
@@ -14,13 +15,13 @@ Describe 'Automation runtime package reproducibility' {
     foreach ($name in $expected.Keys) {
       ($bicepLines -match "/$([regex]::Escape($expected[$name]))'").Count | Should -BeGreaterThan 0
     }
-    ($bicepLines -match 'runtimePackagePester|package/Pester/').Count | Should -Be 0
+    ($bicepLines -match 'package/Pester/6[.]2[.]0').Count | Should -Be 1
   }
 
   It 'requires a SHA-256 content hash for each runtime package resource' {
     $text = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../infra/main.bicep') -Raw
     $resources = [regex]::Matches($text, '(?s)resource runtimePackage\w+ .*?= (?:if \([^)]*\) )?\{.*?contentLink:\s*\{(?<link>.*?)\}\s*\}')
-    $resources.Count | Should -Be 8
+    $resources.Count | Should -Be 9
     foreach ($resource in $resources) {
       $link = $resource.Groups['link'].Value
       $link | Should -Match "uri:\s*'https://www\.powershellgallery\.com/api/v2/package/[A-Za-z0-9.]+/\d+(?:\.\d+){1,3}'"

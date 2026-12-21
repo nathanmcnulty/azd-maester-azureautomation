@@ -1,19 +1,21 @@
 # Maester 3.0.0 candidate qualification for Azure Automation
 
-This candidate promotes Azure Automation from Maester **2.2.0** + Pester **6.2.0** to native Maester **3.0.0** on PowerShell 7.6 / .NET 10, while preserving existing rerun/upgrade contracts and paired rollback to effective 2.2.0. See the [runtime package lock](runtime-package-pins.md) and the [disposable `sub-patriot-lab` acceptance plan](maester-3-lab-acceptance.md).
+This opt-in draft qualifies Maester **3.0.0** with Pester **6.2.0** on PowerShell 7.6 / .NET 10. Promotion stays held. Main continues to use Maester **2.2.0** with Pester **6.2.0**. See the [runtime package lock](runtime-package-pins.md) and the [disposable `sub-patriot-lab` acceptance plan](maester-3-lab-acceptance.md).
 
 ## Exact package and host contract
 
 - **Maester 3.0.0** Gallery `.nupkg` SHA-256: `56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10` ([PowerShell Gallery](https://www.powershellgallery.com/packages/Maester/3.0.0), [upstream release](https://github.com/maester365/maester/releases/tag/3.0.0)).
-- **Pester removed**: `infra/main.bicep` and `scripts/Invoke-MaesterAutomationRunbook.ps1` remove `Pester` from the 7.6 runtime environment and package lock (8 locked packages total: 6 core + 2 optional Exchange/Teams).
+- **Pester 6.2.0**: The candidate locks it in the runtime package and runbook byte verifier (7 core packages plus optional Exchange and Teams).
 - **7.6 / .NET 10 host gate**: The runbook enforces PowerShell Core `7.6+` stable on `.NET 10+`, or the exact observed Azure Automation preview host `7.6.0-preview.5` on `.NET 10`, failing closed with observed host versions on any other runtime.
 
 ## Changed behavior vs. 2.2.0
 
-1. **Native discovery and invocation**: Maester 3.0.0 discovers its embedded built-in tests directly. The runbook no longer searches for `*.Tests.ps1`, passes a module `tests` path, or constructs `[PesterConfiguration]`. An Entra-only run without explicit selectors uses 12 reviewed authorization-policy and Conditional Access checks supported by the Minimal Graph application roles on the pinned catalog. Maester records other checks as outside the selection. Selected checks can report a policy finding or an explained skip, but execution errors, unassessed selected checks, unexpected completed checks, and zero completed Entra checks still fail before publication. `-AssessmentSelection Full` requests the broader built-in selection. Explicit `-TestId` and `-Tag` and the default path for deployments with Exchange, Teams, or Azure enabled retain native selection. Preview, long-running, and optional packs (such as `ZTA`) stay outside implicit discovery.
+1. **Native discovery and invocation**: Maester 3.0.0 discovers its embedded built-in tests directly. The runbook no longer searches for `*.Tests.ps1`, or passes a module `tests` path. The runbook requests an original NUnit3 witness through `PesterConfiguration`. An Entra-only run without explicit selectors uses 12 reviewed authorization-policy and Conditional Access checks supported by the Minimal Graph application roles on the pinned catalog. Maester records other checks as outside the selection. Selected checks can report a policy finding or an explained skip, but execution errors, unassessed selected checks, unexpected completed checks, and zero completed Entra checks still fail before publication. `-AssessmentSelection Full` requests the broader built-in selection. Explicit `-TestId` and `-Tag` and the default path for deployments with Exchange, Teams, or Azure enabled retain native selection. Preview, long-running, and optional packs (such as `ZTA`) stay outside implicit discovery.
 2. **Typed evidence and strict failure gates before publication**:
    - The runbook captures `Invoke-Maester` output with `-ErrorAction Continue 2>&1` and rejects any emitted `ErrorRecord` on the error stream.
-   - `Assert-MaesterNativeAssessmentResult` requires a single `CatalogVersion = '3.0.0'`, `SchemaVersion = '2.1'` result, fresh nonempty HTML/JSON/JUnit artifacts at exact paths, exact count and row-by-row (`Id|Result`) agreement between typed output and JSON, zero `PesterNotAvailable` rows, zero `ErrorCount` (catching native exceptions even though JUnit marks them `skipped`), nonempty completed assessments (`PassedCount + FailedCount + InvestigateCount > 0`), and `Pester` not loaded.
+   - `Assert-MaesterNativeAssessmentResult` requires a single `CatalogVersion = '3.0.0'`, `SchemaVersion = '2.1'` result, fresh nonempty HTML/JSON/JUnit artifacts at exact paths, exact count and row-by-row (`Id|Result`) agreement between typed output and JSON, zero `PesterNotAvailable` rows, zero `ErrorCount` (catching native exceptions even though JUnit marks them `skipped`), nonempty completed assessments (`PassedCount + FailedCount + InvestigateCount > 0`).
+   - The original Pester NUnit3 file must come from the current private invocation directory. The gate rejects missing, empty, malformed, pre-existing, count-mismatched and suite-failure evidence. The locked Maester inline merged JUnit export suppresses Pester's own writer, so the runbook generates merged JUnit separately using the locked Maester formatter. It reconciles the Pester evidence against the structured Pester rows before publication.
+   - Maester 3.0 can finish a native-only selection without invoking Pester. This candidate fails such a run before publication. The reviewed default is native-only and needs a separately qualified native completeness contract before promotion.
    - Genuine policy findings (`FailedCount > 0` with `ErrorCount == 0`) remain valid reportable outcomes and publish normally.
 3. **Exact report publication and private diagnostics**:
    - Publication consumes the exact validated HTML path (`maester-report.html`) rather than scanning `$tempRoot` with a wildcard.
@@ -45,21 +47,18 @@ A POST error, an omitted response ID, or a failed response receipt write can lea
 
 ## Offline real-package qualification harness
 
-Run from an isolated local PowerShell 7.6 / .NET 10 process using a directory containing `Maester.3.0.0.nupkg`, `Az.Accounts.5.5.3.nupkg`, and `Microsoft.Graph.Authentication.2.41.0.nupkg`:
+Run from an isolated local PowerShell 7.6 / .NET 10 process using a directory containing `Maester.3.0.0.nupkg`, `Az.Accounts.5.5.3.nupkg`, `Microsoft.Graph.Authentication.2.41.0.nupkg`, and `Pester.6.2.0.nupkg`:
 
 ```powershell
 pwsh -NoProfile -File ./tests/fixtures/Invoke-Maester3Qualification.ps1 -PackageDirectory /path/to/packages
 ```
 
-A historical rehearsal of baseline `e30c9f362be94ef90aaf31a152c92310dbad838b`
-reported a failure at the assertion that the native exception and unavailable
-Pester are distinct errors and the native exception has a skipped JUnit
-testcase. That result was reproduced at the time from a fresh
-`git archive e30c9f362be94ef90aaf31a152c92310dbad838b scripts tests` with the
-pinned package directory. The failure was not reproduced in the retained
-current verified-package rehearsals. The #56 promotion harness and the
-[separate #55 main-baseline harness](maester-3-main-offline-qualification.md)
-both passed with the verified Maester, Az.Accounts, and Graph Authentication
-packages in independent offline processes.
+Run the genuine assessment and publication boundary against synthetic tests using the same packages:
 
-Offline tests and the local harness qualify package verification, discovery, native/missing-Pester failure gates, typed receipts, Graph consent planning, and paired rollback mechanics. Live Azure Automation host import, managed-identity Graph execution, Blob/Kudu delivery, and live rollback remain gated on the disposable `sub-patriot-lab` acceptance run.
+```powershell
+pwsh -NoProfile -File ./tests/fixtures/Invoke-Maester300RunbookWitness.ps1 -PackageDirectory /path/to/packages
+```
+
+The witness fixture runs the draft's actual assessment block and uses local storage and transport doubles. It checks an ordinary policy failure, a native-only run with the prior exit code seeded to zero, pre-existing XML from the prior run, discovery failure alongside a policy failure, and a separate subsequent policy run. The [main-baseline harness](maester-3-main-offline-qualification.md) records the earlier Pesterless characterization.
+
+Live Azure Automation host import, managed-identity Graph execution, Blob/Kudu delivery, and live rollback remain gated on the disposable lab acceptance run.

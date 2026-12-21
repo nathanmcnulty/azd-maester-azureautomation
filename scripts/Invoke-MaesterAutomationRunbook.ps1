@@ -64,6 +64,7 @@ if (-not [string]::IsNullOrWhiteSpace($ValidationJobId)) {
 # contentHash. Verify the bytes again in the runbook before importing modules.
 $runtimePackages = @{
   'Az.Accounts' = @{ Version = '5.5.3'; Sha256 = '5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615' }
+  'Pester' = @{ Version = '6.2.0'; Sha256 = 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
   'Maester' = @{ Version = '3.0.0'; Sha256 = '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
   'NuGet' = @{ Version = '1.3.3'; Sha256 = 'FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033' }
   'PackageManagement' = @{ Version = '1.4.8.1'; Sha256 = '7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E' }
@@ -152,12 +153,72 @@ function Get-MaesterDefaultEntraTestIds {
   $contract.TestIds
 }
 
+function Read-MaesterAssessmentXml {
+  param([Parameter(Mandatory)][string]$Path)
+  $reader = $null
+  $stream = $null
+  try {
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 16777216
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Length -le 0) { throw 'Invalid XML file.' }
+    $stream = [IO.File]::OpenRead($Path)
+    $reader = [Xml.XmlReader]::Create($stream, $settings)
+    $document = [Xml.XmlDocument]::new()
+    $document.XmlResolver = $null
+    $document.Load($reader)
+    return $document.DocumentElement
+  }
+  catch { throw 'assessment.engineEvidenceInvalid' }
+  finally {
+    if ($null -ne $reader) { $reader.Dispose() }
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
+
+function Get-MaesterXmlCounts {
+  param([Parameter(Mandatory)][Xml.XmlElement]$Root, [string[]]$Attributes)
+  $counts = [ordered]@{}
+  foreach ($name in $Attributes) {
+    $number = 0
+    if (-not $Root.HasAttribute($name) -or $Root.GetAttribute($name) -cnotmatch '^(0|[1-9][0-9]*)\z' -or
+        -not [int]::TryParse($Root.GetAttribute($name), [ref]$number)) { throw 'assessment.engineEvidenceInvalid' }
+    $counts[$name] = $number
+  }
+  return $counts
+}
+
+function Assert-MaesterPesterEngineEvidence {
+  param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+  $root = Read-MaesterAssessmentXml -Path $Path
+  if ($null -eq $root -or $root.get_Name() -cne 'test-run') { throw 'assessment.engineEvidenceInvalid' }
+
+  # Pester 6.2 records failed discovery on a container and setup/teardown
+  # errors on a suite. A regular assertion fails a test case instead.
+  if ($root.SelectSingleNode('.//test-suite/failure | .//error')) { throw 'assessment.pesterEngineFailure' }
+  $counts = Get-MaesterXmlCounts -Root $root -Attributes 'total','passed','failed','skipped','inconclusive'
+  $expected = [ordered]@{ Passed = 0; Failed = 0; Skipped = 0; NotRun = 0; Investigate = 0 }
+  foreach ($row in $Rows) {
+    if ($row.PSObject.Properties['Format'] -and $row.Format -ceq 'Pester') { $expected[$row.Result]++ }
+  }
+  $executed = $expected.Passed + $expected.Failed + $expected.Skipped + $expected.Investigate
+  if ($counts.total -eq 0 -or $counts.total -ne $executed -or $root.SelectNodes('.//test-case').Count -ne $counts.total -or
+      $counts.passed -lt $expected.Passed -or $counts.failed -lt $expected.Failed -or
+      ($counts.skipped + $counts.inconclusive) -lt $expected.Skipped -or
+      ($counts.passed + $counts.failed + $counts.skipped + $counts.inconclusive) -ne $counts.total) {
+    throw 'assessment.pesterEngineCountMismatch'
+  }
+}
+
 function Assert-MaesterNativeAssessmentResult {
   param(
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RawOutput,
     [Parameter(Mandatory)][string]$OutputHtmlPath,
     [Parameter(Mandatory)][string]$OutputJsonPath,
     [Parameter(Mandatory)][string]$OutputJunitPath,
+    [string]$PesterEngineEvidencePath,
     [string[]]$RequestedTestIds = @(),
     [string[]]$RequestedTags = @(),
     [string[]]$DefaultEntraTestIds = @(),
@@ -364,6 +425,14 @@ function Assert-MaesterNativeAssessmentResult {
     throw 'Expected one Maester 3.0.0 result with report schema 2.1.'
   }
 
+  # Locked Maester suppresses the Pester writer when asked to export merged JUnit
+  # inline. Export the combined rows after the call using its verified formatter.
+  if ($PesterEngineEvidencePath -and $maesterMod) {
+    & $maesterMod {
+      param($Result, $Path)
+      Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+    } $results[0] $OutputJunitPath
+  }
   foreach ($artifactPath in @($OutputHtmlPath, $OutputJsonPath, $OutputJunitPath)) {
     if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
       throw "Maester did not generate a nonempty artifact at '$artifactPath'."
@@ -392,7 +461,7 @@ function Assert-MaesterNativeAssessmentResult {
 
   $pesterMissingRows = @($parsedResult.Rows.Values | Where-Object { $null -ne $_.ReasonCode -and $ordinal.Equals($_.ReasonCode, 'PesterNotAvailable') })
   if ($pesterMissingRows.Count -gt 0) {
-    throw "Maester recorded $($pesterMissingRows.Count) PesterNotAvailable errors (Pester is not installed in the native 3.0.0 runtime)."
+    throw "Maester recorded $($pesterMissingRows.Count) PesterNotAvailable errors."
   }
   if ([int]$parsedResult.Counts.ErrorCount -gt 0) {
     throw "Maester recorded $($parsedResult.Counts.ErrorCount) test execution errors."
@@ -423,9 +492,6 @@ function Assert-MaesterNativeAssessmentResult {
   $completedTotal = [int]$parsedResult.Counts.PassedCount + [int]$parsedResult.Counts.FailedCount + [int]$parsedResult.Counts.InvestigateCount
   if ($completedTotal -eq 0) {
     throw 'Maester completed no assessment tests.'
-  }
-  if (Get-Module -Name Pester) {
-    throw 'Pester loaded during native Maester 3.0.0 execution.'
   }
 
   # Read the HTML artifact into a single immutable byte snapshot so validation, hashing,
@@ -739,6 +805,10 @@ function Assert-MaesterNativeAssessmentResult {
     }
   }
 
+  if ($PesterEngineEvidencePath) {
+    Assert-MaesterPesterEngineEvidence -Path $PesterEngineEvidencePath -Rows $parsedResult.Rows.Values
+  }
+
   if ($null -ne $VerifiedReportBytes) {
     $VerifiedReportBytes.Value = $htmlBytes
   }
@@ -887,7 +957,7 @@ $previousModulePath = $env:PSModulePath
 $env:PSModulePath = "$verifiedModuleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
 
 try {
-  $coreModules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')
+  $coreModules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
   $importedPackageVersions = [ordered]@{}
   $importedModuleRecords = [Collections.Generic.List[object]]::new()
 
@@ -910,10 +980,6 @@ try {
       Path       = $mod.Path
       ModuleBase = $mod.ModuleBase
     })
-  }
-
-  if (Get-Module -Name Pester) {
-    throw 'Pester must not be loaded during native Maester 3.0.0 execution.'
   }
 
   if ($RuntimeValidationOnly) {
@@ -1130,8 +1196,7 @@ try {
     }
   }
 
-  $tempRoot = Join-Path -Path ([IO.Path]::GetTempPath()) -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
-  New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
+  $tempRoot = [IO.Directory]::CreateTempSubdirectory('maester-').FullName
 
   $maesterModule = Get-Module -Name Maester |
     Where-Object { $_.Version -eq [version]'3.0.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
@@ -1143,6 +1208,16 @@ try {
   $outputHtmlPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.html'
   $outputJsonPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.json'
   $outputJunitPath = Join-Path -Path $tempRoot -ChildPath 'maester-report.xml'
+  $pesterEnginePath = Join-Path -Path $tempRoot -ChildPath 'pester-engine.xml'
+  foreach ($path in @($outputHtmlPath, $outputJsonPath, $outputJunitPath, $pesterEnginePath)) {
+    if (Test-Path -LiteralPath $path) { throw 'Maester invocation output path already exists.' }
+  }
+
+  # Maester's merged JUnit omits Pester discovery and suite failures.
+  $pesterConfiguration = Pester\New-PesterConfiguration
+  $pesterConfiguration.TestResult.Enabled = $true
+  $pesterConfiguration.TestResult.OutputFormat = 'NUnit3'
+  $pesterConfiguration.TestResult.OutputPath = $pesterEnginePath
 
   Write-Output 'Running native Invoke-Maester 3.0.0'
 
@@ -1154,7 +1229,8 @@ try {
     SkipVersionCheck  = $true
     OutputHtmlFile    = $outputHtmlPath
     OutputJsonFile    = $outputJsonPath
-    Config            = @{ Output = @{ TestResult = @{ Path = $outputJunitPath; Format = 'JUnitXml' } } }
+    PesterConfiguration = $pesterConfiguration
+    Config            = @{}
   }
 
   $defaultEntraIds = @(Get-MaesterDefaultEntraTestIds -AssessmentSelection $AssessmentSelection -TestId $TestId -Tag $Tag `
@@ -1179,7 +1255,6 @@ try {
   catch {
     throw "Invoke-Maester failed: $($_.Exception.Message)"
   }
-  Write-Output 'Invoke-Maester execution completed.'
 
   $enabledWorkloads = [Collections.Generic.List[string]]::new()
   $enabledWorkloads.Add('Entra')
@@ -1199,6 +1274,7 @@ try {
     -OutputHtmlPath $outputHtmlPath `
     -OutputJsonPath $outputJsonPath `
     -OutputJunitPath $outputJunitPath `
+    -PesterEngineEvidencePath $pesterEnginePath `
     -RequestedTestIds @($TestId) -RequestedTags $Tag `
     -DefaultEntraTestIds $defaultEntraIds `
     -EnabledWorkloads $enabledWorkloads.ToArray() `
@@ -1274,7 +1350,7 @@ try {
       PowerShell   = $PSVersionTable.PSVersion.ToString()
       DotNet       = [Environment]::Version.ToString()
       Edition      = [string]$PSVersionTable.PSEdition
-      PesterLoaded = $false
+      PesterLoaded = [bool](Get-Module -Name Pester)
       Packages     = $importedPackageVersions
     }
     Assessment     = [ordered]@{

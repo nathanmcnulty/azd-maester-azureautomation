@@ -18,7 +18,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
         [hashtable]$ExtraPackages = @{}
       )
       $pkgs = [ordered]@{}
-      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) {
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
         $pkgs[$name] = $script:packages[$name]
       }
       foreach ($k in $ExtraPackages.Keys) { $pkgs[$k] = $ExtraPackages[$k] }
@@ -43,7 +43,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
           PowerShell   = '7.6.6'
           DotNet       = '10.0.0'
           Edition      = 'Core'
-          PesterLoaded = $false
+          PesterLoaded = $true
           Packages     = $pkgs
         }
         Assessment     = [ordered]@{
@@ -98,29 +98,29 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
   }
 
   Context 'Package lock, typed assessment evidence, workload coverage, and complete storage delivery' {
-    It 'extracts the 8 locked packages with Maester 3.0.0 and no Pester' {
-      $script:packages.Count | Should -Be 8
+    It 'extracts the 9 locked packages with Maester 3.0.0 and Pester 6.2.0' {
+      $script:packages.Count | Should -Be 9
       $script:packages['Maester'] | Should -BeExactly '3.0.0'
-      $script:packages.ContainsKey('Pester') | Should -BeFalse
+      $script:packages['Pester'] | Should -BeExactly '6.2.0'
     }
 
-    It 'accepts a valid Maester 3.0.0 RuntimeValidationOnly receipt and rejects PesterLoaded=true' {
-      $modules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') | ForEach-Object {
+    It 'accepts a valid Maester 3.0.0 RuntimeValidationOnly receipt and rejects PesterLoaded=false' {
+      $modules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') | ForEach-Object {
         @{ Name = $_; Version = $script:packages[$_]; Path = "/tmp/$_/$($script:packages[$_])/$_.psd1"; ModuleBase = "/tmp/$_/$($script:packages[$_])" }
       }
       $validJson = (@{
         Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.0-preview.5'
-        DotNetVersion = '10.0.9'; Edition = 'Core'; PesterLoaded = $false; Modules = $modules
+        DotNetVersion = '10.0.9'; Edition = 'Core'; PesterLoaded = $true; Modules = $modules
       } | ConvertTo-Json -Depth 10 -Compress)
 
       $evidence = Read-AutomationJobEvidence -Output $validJson -JobContent $script:runbookContent `
         -ExpectedContent $script:runbookContent -JobId '11111111-1111-4111-8111-111111111111' `
         -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1)) -RuntimeValidationOnly
       $evidence.Scope | Should -BeExactly 'RuntimeImportsOnly'
-      $evidence.Runtime.PesterLoaded | Should -BeFalse
+      $evidence.Runtime.PesterLoaded | Should -BeTrue
       $evidence.Runtime.Modules['Maester'] | Should -BeExactly '3.0.0'
 
-      $badJson = $validJson.Replace('"PesterLoaded":false', '"PesterLoaded":true')
+      $badJson = $validJson.Replace('"PesterLoaded":true', '"PesterLoaded":false')
       { Read-AutomationJobEvidence -Output $badJson -JobContent $script:runbookContent `
           -ExpectedContent $script:runbookContent -JobId '11111111-1111-4111-8111-111111111111' `
           -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1)) -RuntimeValidationOnly } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
@@ -249,12 +249,12 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
 
   Context 'Loopback HTTP validation entry point: raw text/plain JSON output and job-specific runbookContent' {
     It 'parses RuntimeValidationOnly single-object JSON served as text/plain and detects concurrent runbookContent drift' {
-      $modules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') | ForEach-Object {
+      $modules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') | ForEach-Object {
         @{ Name = $_; Version = $script:packages[$_]; Path = "/tmp/$_/$($script:packages[$_])/$_.psd1"; ModuleBase = "/tmp/$_/$($script:packages[$_])" }
       }
       $runtimeJson = (@{
         Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.6'
-        DotNetVersion = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Modules = $modules
+        DotNetVersion = '10.0.12'; Edition = 'Core'; PesterLoaded = $true; Modules = $modules
       } | ConvertTo-Json -Depth 10 -Compress)
 
       $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -636,14 +636,14 @@ $validated | ConvertTo-Json -Depth 12 -Compress
       $jobId = '44444444-4444-4444-8444-444444444444'
       $now = [datetimeoffset]::UtcNow
       $pkgs = [ordered]@{}
-      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
       $receipt = [ordered]@{
         SchemaVersion  = 2
         Kind           = 'Maester.AssessmentReceipt'
         RequestedJobId = $jobId
         StartedAt      = $now.AddSeconds(-10).ToString('o')
         CompletedAt    = $now.ToString('o')
-        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Packages = $pkgs }
+        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $true; Packages = $pkgs }
         Assessment     = [ordered]@{
           Outcome             = 'Completed'
           CatalogVersion      = $validated.CatalogVersion
@@ -677,14 +677,14 @@ $validated | ConvertTo-Json -Depth 12 -Compress
       $jobId = '55555555-5555-4555-8555-555555555555'
       $now = [datetimeoffset]::UtcNow
       $pkgs = [ordered]@{}
-      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
+      foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) { $pkgs[$name] = $script:packages[$name] }
       $receipt = [ordered]@{
         SchemaVersion  = 2
         Kind           = 'Maester.AssessmentReceipt'
         RequestedJobId = $jobId
         StartedAt      = $now.AddSeconds(-10).ToString('o')
         CompletedAt    = $now.ToString('o')
-        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $false; Packages = $pkgs }
+        Runtime        = [ordered]@{ PowerShell = '7.6.6'; DotNet = '10.0.12'; Edition = 'Core'; PesterLoaded = $true; Packages = $pkgs }
         Assessment     = [ordered]@{
           Outcome             = 'Completed'
           CatalogVersion      = $validated.CatalogVersion

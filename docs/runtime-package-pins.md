@@ -27,6 +27,7 @@ under the [lab acceptance plan](maester-3-lab-acceptance.md).
 | Package | Exact version | SHA-256 of `.nupkg` |
 | --- | --- | --- |
 | Az.Accounts | 5.5.3 | `5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615` |
+| Pester | 6.2.0 | `E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239` |
 | Maester | 3.0.0 | `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10` |
 | NuGet | 1.3.3 | `FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033` |
 | PackageManagement | 1.4.8.1 | `7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E` |
@@ -35,7 +36,7 @@ under the [lab acceptance plan](maester-3-lab-acceptance.md).
 | ExchangeOnlineManagement | 3.10.1 | `545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3` |
 | MicrosoftTeams | 8.0.0 | `6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882` |
 
-`Pester` is intentionally excluded for native Maester 3.0.0. For paired rollback to effective Maester 2.2.0, retain `PowerShell-76-Maester` with `Maester 2.2.0` (`8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C`) and `Pester 6.2.0` (`E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239`).
+The Maester 3.0.0 candidate pins Pester to supply the original NUnit3 assessment evidence. For paired rollback to effective Maester 2.2.0, retain `PowerShell-76-Maester` with `Maester 2.2.0` (`8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C`) and `Pester 6.2.0` (`E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239`).
 
 The Exchange and Teams package resources are conditional on their respective
 feature flags. A future update requires confirming compatibility, downloading

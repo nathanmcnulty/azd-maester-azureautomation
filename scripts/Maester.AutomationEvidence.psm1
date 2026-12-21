@@ -6,6 +6,7 @@ $script:CorePackageNames = @(
   'PowerShellGet',
   'Az.Accounts',
   'Microsoft.Graph.Authentication',
+  'Pester',
   'Maester'
 )
 $script:OptionalPackageNames = @('ExchangeOnlineManagement', 'MicrosoftTeams')
@@ -210,7 +211,7 @@ function Assert-AutomationAssessmentReceipt {
 
     Assert-EvidenceObject $r.Runtime @('PowerShell', 'DotNet', 'Edition', 'PesterLoaded', 'Packages')
     Assert-EvidenceStrings $r.Runtime @('PowerShell', 'DotNet', 'Edition')
-    if ($r.Runtime.PesterLoaded -isnot [bool] -or $r.Runtime.PesterLoaded -ne $false) { throw 'pester' }
+    if ($r.Runtime.PesterLoaded -isnot [bool] -or $r.Runtime.PesterLoaded -ne $true) { throw 'pester' }
     Assert-AutomationEvidenceRuntime -PowerShell $r.Runtime.PowerShell -DotNet $r.Runtime.DotNet -Edition $r.Runtime.Edition
 
     if ($r.Runtime.Packages -isnot [Collections.IDictionary]) { throw 'packages' }
@@ -369,7 +370,7 @@ function Read-AutomationJobEvidence {
       Assert-EvidenceObject $r @('Kind', 'SchemaVersion', 'PowerShellVersion', 'DotNetVersion', 'Edition', 'PesterLoaded', 'Modules')
       Assert-EvidenceStrings $r @('Kind', 'PowerShellVersion', 'DotNetVersion', 'Edition')
       if ($r.Kind -cne 'Maester.RuntimeValidation' -or (Get-EvidenceCount $r.SchemaVersion) -ne 1 -or
-          $r.PesterLoaded -isnot [bool] -or $r.PesterLoaded -ne $false) {
+          $r.PesterLoaded -isnot [bool] -or $r.PesterLoaded -ne $true) {
         throw 'runtime kind'
       }
       Assert-AutomationEvidenceRuntime -PowerShell $r.PowerShellVersion -DotNet $r.DotNetVersion -Edition $r.Edition
@@ -397,7 +398,7 @@ function Read-AutomationJobEvidence {
           PowerShell   = $r.PowerShellVersion
           DotNet       = $r.DotNetVersion
           Edition      = $r.Edition
-          PesterLoaded = $false
+          PesterLoaded = $true
           Modules      = $modules
         }
       }

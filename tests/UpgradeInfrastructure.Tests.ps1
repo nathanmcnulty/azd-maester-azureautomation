@@ -763,10 +763,10 @@ Describe 'Compiled ARM preservation branches' {
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/schedules').Count | Should -Be $ScheduleCount
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments').Count | Should -Be 1
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 8
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 9
     @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks').Count | Should -Be $RunbookCount
     if ($Preserve -eq 'true') {
-      $active.Count | Should -Be 9
+      $active.Count | Should -Be 10
       @($active | Where-Object type -NotIn @(
         'Microsoft.Automation/automationAccounts/runtimeEnvironments', 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'
       )).Count | Should -Be 0
@@ -841,8 +841,8 @@ Describe 'Compiled ARM preservation branches' {
     $parameters = Get-UpgradeArmParameters
     $parameters.includeExchangeOption = 'false'; $parameters.includeTeamsOption = 'false'
     $active = @(Get-ActiveUpgradeResources -Parameters $parameters)
-    $active.Count | Should -Be 7
-    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 6
+    $active.Count | Should -Be 8
+    @($active | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages').Count | Should -Be 7
     @($active | Where-Object { $_.name -match "'ExchangeOnlineManagement'|'MicrosoftTeams'" }).Count | Should -Be 0
   }
 
@@ -878,7 +878,7 @@ Describe 'Compiled ARM preservation branches' {
       ($package.dependsOn -join '|') | Should -Match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments',"
     }
     $runbook = @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/runbooks')[0]
-    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 8
+    @($runbook.dependsOn | Where-Object { $_ -match "resourceId\('Microsoft.Automation/automationAccounts/runtimeEnvironments/packages'," }).Count | Should -Be 9
     @($script:upgradeTemplate.resources | Where-Object type -EQ 'Microsoft.Automation/automationAccounts/jobSchedules').Count | Should -Be 0
   }
 }

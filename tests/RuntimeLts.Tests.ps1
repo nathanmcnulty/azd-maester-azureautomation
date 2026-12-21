@@ -10,7 +10,7 @@ Describe 'Automation PowerShell 7.6 / .NET 10 baseline' {
         $bicep | Should -Match "resource runtime76 '[^']+/runtimeEnvironments@[^']+' = \{[\s\S]*?runtime: \{\s*language: 'PowerShell'\s*version: '7\.6'"
         $bicep | Should -Match 'runtimeEnvironment: runtime76\.name'
         $bicep | Should -Not -Match 'runtime74|PowerShell-74-Maester|version: ''7\.4'''
-        ([regex]::Matches($bicep, 'parent: runtime76')).Count | Should -Be 8
+        ([regex]::Matches($bicep, 'parent: runtime76')).Count | Should -Be 9
     }
 
     It 'advertises the supported baseline without rewriting historical package observations' {

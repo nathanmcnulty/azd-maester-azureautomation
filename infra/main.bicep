@@ -325,6 +325,17 @@ resource runtimePackageMaester 'Microsoft.Automation/automationAccounts/runtimeE
   }
 }
 
+resource runtimePackagePester 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages@2024-10-23' = {
+  name: 'Pester'
+  parent: runtime76
+  properties: {
+    contentLink: {
+      uri: 'https://www.powershellgallery.com/api/v2/package/Pester/6.2.0'
+      contentHash: { algorithm: 'sha256', value: 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
+    }
+  }
+}
+
 resource runtimePackageNuGet 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages@2024-10-23' = {
   name: 'NuGet'
   parent: runtime76
@@ -411,6 +422,7 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
   dependsOn: [
     runtimePackageAzAccounts
     runtimePackageMaester
+    runtimePackagePester
     runtimePackageNuGet
     runtimePackagePackageManagement
     runtimePackagePowerShellGet
