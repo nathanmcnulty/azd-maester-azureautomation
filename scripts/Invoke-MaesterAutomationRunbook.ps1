@@ -1,4 +1,5 @@
-﻿param(
+#Requires -Version 7.6
+param(
   [Parameter(Mandatory = $false)]
   [string]$StorageAccountName,
 
@@ -18,8 +19,18 @@
   [string]$DashboardContainer = 'latest',
 
   [Parameter(Mandatory = $false)]
-  [string]$ApprovedDriftValidationId
+  [string]$ApprovedDriftValidationId,
+
+  # Boolean is supported by Automation job parameters; opt in explicitly.
+  [Parameter(Mandatory = $false)]
+  [bool]$RuntimeValidationOnly = $false
 )
+
+# Also enforce at runtime: Automation hosts may not honor #Requires.
+if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
+    [Environment]::Version.Major -lt 10) {
+  throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+}
 
 # Azure Automation can share a process between runbook jobs. Keep the ordinary
 # and approved paths under the same gate while they use process-wide settings.
@@ -86,7 +97,8 @@ function Import-LockedRuntimeModule {
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][hashtable]$PackageLock,
     [Parameter(Mandatory)][string]$DestinationRoot,
-    [string]$PackageDirectory
+    [string]$PackageDirectory,
+    [switch]$PassThru
   )
 
   if (-not $PackageLock.ContainsKey($Name)) { throw "Runtime package '$Name' is not locked." }
@@ -170,11 +182,13 @@ function Import-LockedRuntimeModule {
   }
   if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$true}) }
   elseif (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+  if ($PassThru) { $imported }
 }
 
 # The drift renderer fills only this definition marker in its separate runbook.
 $approvedDriftDefinition = $null
 if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $approvedDriftDefinition) {
+  if ($RuntimeValidationOnly) { throw 'drift.runtimeValidationConflict' }
   if ($null -eq $approvedDriftDefinition -or
       $ApprovedDriftValidationId -cne $approvedDriftDefinition.ValidationId) {
     throw 'drift.explicitApprovedRequestRequired'
@@ -330,8 +344,27 @@ function Publish-WebAppContent {
 
 Write-Output "Starting Maester automation runbook at $(Get-Date -Format 'u')"
 
-foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
-  Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+$defaultModuleReceipts = @(foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
+  $module = Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+  [pscustomobject]@{
+    Name = $module.Name
+    Version = $module.Version.ToString()
+    Path = $module.Path
+    ModuleBase = $module.ModuleBase
+  }
+})
+
+if ($RuntimeValidationOnly) {
+  # JSON remains inspectable in Automation output streams. This attests only the
+  # seven verified default imports, never optional workloads or managed identity.
+  [pscustomobject]@{
+    Kind = 'Maester.RuntimeValidation'
+    SchemaVersion = 1
+    PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+    DotNetVersion = [Environment]::Version.ToString()
+    Modules = $defaultModuleReceipts
+  } | ConvertTo-Json -Depth 5 -Compress
+  return
 }
 
 Connect-AzAccount -Identity | Out-Null
@@ -572,7 +605,10 @@ Write-Output "Using Maester test path: $testsPath"
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
 $pesterConfig = [PesterConfiguration]@{
-  Run = @{ ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) }
+  Run = @{
+    # Drift is not an enabled host feature; exclude it before discovery.
+    ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1'))
+  }
   TestRegistry = @{
     Enabled = $false
   }
@@ -591,9 +627,9 @@ if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   Write-Output "Email notifications enabled for recipient: $MailRecipient"
 }
 
-$originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
+$previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 try {
-  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [Management.Automation.Language.NullString]::Value, 'Process')
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
   Invoke-Maester @maesterInvokeParameters
 }
@@ -601,9 +637,13 @@ catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
 }
 finally {
-  $restoreDriftRoot = if ($null -eq $originalDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $originalDriftRoot }
-  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
   $ErrorActionPreference = 'Stop'
+  $restoreDriftRoot = if ($null -eq $previousDriftRoot) {
+    [System.Management.Automation.Language.NullString]::Value
+  } else {
+    $previousDriftRoot
+  }
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
 }
 Write-Output 'Invoke-Maester execution completed.'
 
