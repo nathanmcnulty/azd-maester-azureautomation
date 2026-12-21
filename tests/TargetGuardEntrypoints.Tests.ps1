@@ -51,6 +51,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       Values = @{ AZURE_ENV_NAME = 'guard'; AZURE_SUBSCRIPTION_ID = $script:guardSub; AZURE_TENANT_ID = $script:guardTenant; AZURE_RESOURCE_GROUP = 'rg-guard'; AZURE_LOCATION = 'westus2' }
       Cli = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[string]]::new()
       Headers = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); Connects = [Collections.Generic.List[object]]::new()
+      DisableTargetAfterArmToken = $false
       JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
     }
     function global:az {
@@ -71,6 +72,9 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
           return ($response | ConvertTo-Json -Compress)
         }
         if ($f.TokenFailure) { $global:LASTEXITCODE = 1; return }
+        if ($f.DisableTargetAfterArmToken -and $args -contains 'https://management.azure.com/') {
+          $f.Metadata.state = 'Disabled'
+        }
         return ($f.Token | ConvertTo-Json -Compress)
       }
       if ($args[0] -eq 'group' -and $args[1] -eq 'exists') { return 'false' }
@@ -200,6 +204,21 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $tokenCalls[0] | Should -Match "--subscription $script:guardSub"
     ($f.Cli -join '|') | Should -Not -Match 'account set|account list|account show|login'
     $f.CachedDefault.id | Should -BeExactly $script:guardOther
+  }
+
+  It 'refuses to submit a job when the selected subscription becomes disabled after ARM token acquisition' {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.DisableTargetAfterArmToken = $true
+
+    { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw '*Enabled*'
+
+    $f.Cli.Count | Should -Be 4
+    $f.Cli[2] | Should -Match "^account get-access-token .*--subscription $script:guardSub"
+    $f.Cli[3] | Should -Match "^rest .*management.azure.com/subscriptions/${script:guardSub}\?"
+    $f.Writes.Count | Should -Be 0
+    $f.Reads.Count | Should -Be 0
+    $f.JobBodies.Count | Should -Be 0
   }
 
   It 'serializes the actual job parameter contract for <Mode>' -ForEach @(@{ Mode = 'default' }, @{ Mode = 'enabled' }, @{ Mode = 'explicit false' }) {
