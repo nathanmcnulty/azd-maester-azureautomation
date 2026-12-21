@@ -130,7 +130,7 @@ function Assert-MaesterDriftSuite {
     $fullPath
 }
 
-function Read-DriftJunitErrors {
+function Read-DriftJunitCounts {
     param([Parameter(Mandatory)][string]$Path)
     if (-not [IO.File]::Exists($Path) -or (Get-Item -LiteralPath $Path -Force).Length -eq 0) { throw (New-DriftSafeError 'drift.junitMissing') }
     $settings = [Xml.XmlReaderSettings]::new()
@@ -145,10 +145,17 @@ function Read-DriftJunitErrors {
         $document.Load($reader)
         $root = $document.DocumentElement
         # JUnit has a "name" attribute: bypass PowerShell's XML property adapter.
-        if ($null -eq $root -or $root.get_Name() -cne 'testsuites' -or -not $root.HasAttribute('errors')) { throw (New-DriftSafeError 'drift.junitInvalid') }
-        $errors = 0L
-        if (-not [long]::TryParse($root.GetAttribute('errors'), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$errors) -or $errors -lt 0) { throw (New-DriftSafeError 'drift.junitInvalid') }
-        $errors
+        if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw (New-DriftSafeError 'drift.junitInvalid') }
+        $counts = @{}
+        foreach ($name in 'tests','errors','failures','disabled') {
+            $number = 0
+            $value = $root.GetAttribute($name)
+            if ($value -cnotmatch '\A(?:0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
+                throw (New-DriftSafeError 'drift.junitInvalid')
+            }
+            $counts[$name] = $number
+        }
+        $counts
     }
     catch [InvalidOperationException] { throw }
     catch { throw (New-DriftSafeError 'drift.junitInvalid') }
@@ -162,9 +169,39 @@ function Assert-MaesterDriftResults {
         [Parameter(Mandatory)][string]$SuitePath,
         [Parameter(Mandatory)][string]$JunitPath
     )
-    $junitErrors = Read-DriftJunitErrors -Path $JunitPath
-    if ($junitErrors -ne 0) { throw (New-DriftSafeError 'drift.junitErrors') }
+    $junit = Read-DriftJunitCounts -Path $JunitPath
+    if ($junit.errors -ne 0) { throw (New-DriftSafeError 'drift.junitErrors') }
     $tests = @($MaesterResult.Tests)
+    if ([string]$MaesterResult.CurrentVersion -cne '2.2.0' -or
+        $MaesterResult.EndOfJson -cne 'EndOfJson' -or
+        $MaesterResult.TotalCount -ne $tests.Count -or $MaesterResult.ErrorCount -ne 0) {
+        throw (New-DriftSafeError 'drift.resultAccounting')
+    }
+    $counts = @{ Passed = 0; Failed = 0; Skipped = 0; NotRun = 0; Investigate = 0 }
+    foreach ($test in $tests) {
+        if ($null -eq $test -or $test.Result -isnot [string] -or
+            $test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate') -or
+            -not $test.PSObject.Properties['ErrorRecord']) { throw (New-DriftSafeError 'drift.resultAccounting') }
+        $counts[$test.Result]++
+        $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+        $allowed = switch -CaseSensitive ($test.Result) {
+            'Failed' { 'PesterAssertionFailed' }
+            'Skipped' { 'PesterTestSkipped' }
+            'Investigate' { 'PesterAssertionFailed'; 'PesterTestSkipped'; 'PesterTestInconclusive' }
+        }
+        if (($test.Result -ceq 'Failed' -and -not $records.Count) -or
+            @($records | Where-Object { $_.FullyQualifiedErrorId -cnotin $allowed }).Count) {
+            throw (New-DriftSafeError 'drift.assessmentExecutionFailed')
+        }
+    }
+    foreach ($state in $counts.Keys) {
+        if ($MaesterResult.($state + 'Count') -ne $counts[$state]) { throw (New-DriftSafeError 'drift.resultAccounting') }
+    }
+    $investigateFailures = $junit.failures - $counts.Failed
+    $investigateDisabled = $junit.disabled - $counts.Skipped - $counts.NotRun
+    if ($junit.tests -ne $tests.Count -or $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
+        ($investigateFailures + $investigateDisabled) -gt $counts.Investigate -or
+        ([long]$junit.failures + $junit.disabled) -gt $junit.tests) { throw (New-DriftSafeError 'drift.junitCountMismatch') }
     $expectedCount = 4 * [int]$Receipt.CaseCount
     $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($caseId in @($Receipt.CaseIds)) {
@@ -229,8 +266,14 @@ function Invoke-MaesterApprovedDrift {
         $config.TestResult.OutputPath = $junitPath
         $config.TestResult.OutputEncoding = 'UTF8'
         $config.TestResult.TestSuiteName = 'MaesterApprovedDrift'
-        $result = Invoke-Maester @MaesterInvokeParameters
-        $result = Assert-MaesterDriftResults -MaesterResult $result -Receipt $Receipt -SuitePath $suite -JunitPath $junitPath
+        if (Test-Path -LiteralPath $junitPath) { throw (New-DriftSafeError 'drift.outputAlreadyExists') }
+        $output = @(Invoke-Maester @MaesterInvokeParameters -ErrorAction Continue 2>&1)
+        if ($output.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
+            throw (New-DriftSafeError 'drift.assessmentExecutionFailed')
+        }
+        $assessments = @($output | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
+        if ($assessments.Count -ne 1) { throw (New-DriftSafeError 'drift.resultAccounting') }
+        $result = Assert-MaesterDriftResults -MaesterResult $assessments[0] -Receipt $Receipt -SuitePath $suite -JunitPath $junitPath
         foreach ($reportName in @('approved-drift.html', 'approved-drift.json', 'approved-drift.md', 'approved-drift-summary.md')) {
             $reportPath = Join-Path $OutputParent $reportName
             if (-not [IO.File]::Exists($reportPath) -or (Get-Item -LiteralPath $reportPath -Force).Length -eq 0) {
