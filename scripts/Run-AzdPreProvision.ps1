@@ -169,7 +169,7 @@ if ($verifiedResources.Existing) {
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($detailJson)) {
     throw 'Could not inspect the exact Automation jobSchedule.'
   }
-  $association = $detailJson | ConvertFrom-Json -ErrorAction Stop
+  $association = ConvertFrom-Json -InputObject ($detailJson -join "`n") -NoEnumerate -ErrorAction Stop
   Assert-MaesterOwnershipReceiptTarget -ExpectedAccountId $expectedAccountId -ExpectedPrincipalId $account.identity.principalId `
     -ExpectedJobScheduleId $ownership.OwnedJobScheduleId -Account $account -JobSchedule $association
   if (-not (Test-MaesterJobScheduleProjection -ListedProperties $verifiedResources.JobSchedule.properties `
