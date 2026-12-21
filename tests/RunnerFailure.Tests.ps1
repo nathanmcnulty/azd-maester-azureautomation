@@ -125,6 +125,10 @@ function Invoke-WebRequest {
   $path = Join-Path $claimRoot "$($Matches.Job).claim"
   if ($Method -ceq 'Head') {
     if (-not (Test-Path -LiteralPath $path)) { return @{ StatusCode = 404; Headers = @{} } }
+    switch ($env:RUNNER_TEST_CLAIM_FAILURE) {
+      'duplicate-marker' { return @{ StatusCode = 200; Headers = @{ 'x-ms-meta-maesterclaim' = @('v1', 'v2') } } }
+      'string-head-status' { return @{ StatusCode = '200'; Headers = @{ 'x-ms-meta-maesterclaim' = 'v1' } } }
+    }
     return @{ StatusCode = 200; Headers = @{ 'x-ms-meta-maesterclaim' = 'v1' } }
   }
   if ($Method -cne 'Put' -or $Headers['If-None-Match'] -cne '*' -or $Headers['x-ms-meta-maesterclaim'] -cne 'v1') {
@@ -134,6 +138,11 @@ function Invoke-WebRequest {
   try { $created = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write) }
   catch [IO.IOException] {
     if (-not (Test-Path -LiteralPath $path)) { throw }
+    switch ($env:RUNNER_TEST_CLAIM_FAILURE) {
+      'blob-already-exists' { return @{ StatusCode = 409; Headers = @{ 'x-ms-error-code' = @('BlobAlreadyExists') } } }
+      'wrong-code-for-status' { return @{ StatusCode = 409; Headers = @{ 'x-ms-error-code' = 'ConditionNotMet' } } }
+      'ambiguous-code' { return @{ StatusCode = 409; Headers = @{ 'x-ms-error-code' = @('BlobAlreadyExists', 'LeaseIdMissing') } } }
+    }
     return @{ StatusCode = 412; Headers = @{ 'x-ms-error-code' = 'ConditionNotMet' } }
   }
   try {
@@ -141,7 +150,11 @@ function Invoke-WebRequest {
     $created.Write($bytes, 0, $bytes.Length)
   }
   finally { $created.Dispose() }
-  if ($env:RUNNER_TEST_CLAIM_FAILURE -ceq 'unknown') { throw 'mocked claim response lost' }
+  switch ($env:RUNNER_TEST_CLAIM_FAILURE) {
+    'unknown' { throw 'mocked claim response lost' }
+    'string-create-status' { return @{ StatusCode = '201'; Headers = @{} } }
+    'create-with-error' { return @{ StatusCode = 201; Headers = @{ 'x-ms-error-code' = 'LeaseIdMissing' } } }
+  }
   return @{ StatusCode = 201; Headers = @{} }
 }
 function Compress-GzipFile { param($InputPath, $OutputPath) }
@@ -314,11 +327,19 @@ function Set-BlobContent {
     }
   }
 
-  It 'deduplicates a lost mail response across fresh processes for the same Automation job ID' {
-    $env:RUNNER_TEST_CLAIM_ROOT = Join-Path $TestDrive 'shared-claims'
-    $first = Join-Path $TestDrive 'first-send'
-    $replay = Join-Path $TestDrive 'same-job-replay'
-    $different = Join-Path $TestDrive 'different-schedule-job'
+  It 'checks <Mode> when a fresh process replays the same Automation job ID' -ForEach @(
+    @{ Mode = 'verified-precondition'; Suppressed = $true }
+    @{ Mode = 'blob-already-exists'; Suppressed = $true }
+    @{ Mode = 'wrong-code-for-status'; Suppressed = $false }
+    @{ Mode = 'ambiguous-code'; Suppressed = $false }
+    @{ Mode = 'duplicate-marker'; Suppressed = $false }
+    @{ Mode = 'string-head-status'; Suppressed = $false }
+  ) {
+    $caseRoot = Join-Path $TestDrive "replay-$Mode"
+    $env:RUNNER_TEST_CLAIM_ROOT = Join-Path $caseRoot 'shared-claims'
+    $first = Join-Path $caseRoot 'first-send'
+    $replay = Join-Path $caseRoot 'same-job-replay'
+    $different = Join-Path $caseRoot 'different-schedule-job'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_CLAIM_ROOT,$first,$replay,$different | Out-Null
     $env:RUNNER_TEST_MODE = 'result'
     $env:RUNNER_TEST_STORAGE = 'testaccount'
@@ -335,11 +356,19 @@ function Set-BlobContent {
 
       $env:RUNNER_TEST_TEMP_ROOT = $replay
       $env:RUNNER_TEST_MAIL_TRANSPORT = ''
+      $env:RUNNER_TEST_CLAIM_FAILURE = $Mode
       $output = & pwsh -NoProfile -File $harnessPath 2>&1
-      $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
-      ($output -join "`n") | Should -Match 'claim already exists. Delivery remains unverified'
+      if ($Suppressed) {
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+        ($output -join "`n") | Should -Match 'claim already exists. Delivery remains unverified'
+      }
+      else {
+        $LASTEXITCODE | Should -Be 1
+        ($output -join "`n") | Should -Match 'assessment.mailClaimUnverified'
+      }
       Test-Path -LiteralPath (Join-Path $replay 'mail-attempts') | Should -BeFalse
 
+      $env:RUNNER_TEST_CLAIM_FAILURE = $null
       $env:RUNNER_TEST_MAIL_JOB_ID = '22ae9e46-ef1d-4493-a2b7-b871476e43ed'
       $env:RUNNER_TEST_TEMP_ROOT = $different
       $output = & pwsh -NoProfile -File $harnessPath 2>&1
@@ -351,6 +380,7 @@ function Set-BlobContent {
       $env:RUNNER_TEST_MAIL_PARAMETER = $null
       $env:RUNNER_TEST_MAIL_TRANSPORT = $null
       $env:RUNNER_TEST_MAIL_JOB_ID = $null
+      $env:RUNNER_TEST_CLAIM_FAILURE = $null
       $env:RUNNER_TEST_CLAIM_ROOT = $null
     }
   }
@@ -358,6 +388,8 @@ function Set-BlobContent {
   It 'does not send when the mail claim is <Mode>' -ForEach @(
     @{ Mode = 'denied'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 0 },
     @{ Mode = 'unknown'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
+    @{ Mode = 'string-create-status'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
+    @{ Mode = 'create-with-error'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
     @{ Mode = 'without-job-id'; JobId = ''; Storage = 'testaccount'; Expected = 'assessment.mailJobIdUnavailable'; ClaimCount = 0 },
     @{ Mode = 'without-storage'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = ''; Expected = 'assessment.mailClaimStorageUnavailable'; ClaimCount = 0 }
   ) {

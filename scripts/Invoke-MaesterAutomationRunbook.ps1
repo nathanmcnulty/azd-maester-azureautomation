@@ -146,12 +146,19 @@ function New-MaesterMailClaim {
     $createHeaders['x-ms-blob-type'] = 'BlockBlob'
     $createHeaders['x-ms-meta-maesterclaim'] = 'v1'
     $created = Invoke-WebRequest -Method Put -Uri $claimPath -Headers $createHeaders -ContentType 'application/json' -Body '{"schemaVersion":1,"state":"reserved"}' -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
-    if ($created.StatusCode -eq 201) { return $true }
-    $errorCode = @($created.Headers['x-ms-error-code'])[0]
-    if (($created.StatusCode -eq 412 -and $errorCode -ceq 'ConditionNotMet') -or
-        ($created.StatusCode -eq 409 -and $errorCode -ceq 'BlobAlreadyExists')) {
+    $errorHeader = $created.Headers['x-ms-error-code']
+    if ($created.StatusCode -is [int] -and $created.StatusCode -eq 201 -and $null -eq $errorHeader) {
+      return $true
+    }
+    $errorCodes = @($errorHeader)
+    if ($created.StatusCode -is [int] -and $errorCodes.Count -eq 1 -and $errorCodes[0] -is [string] -and
+        (($created.StatusCode -eq 412 -and $errorCodes[0] -ceq 'ConditionNotMet') -or
+         ($created.StatusCode -eq 409 -and $errorCodes[0] -ceq 'BlobAlreadyExists'))) {
       $existing = Invoke-WebRequest -Method Head -Uri $claimPath -Headers $headers -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
-      if ($existing.StatusCode -eq 200 -and @($existing.Headers['x-ms-meta-maesterclaim'])[0] -ceq 'v1') {
+      $markers = @($existing.Headers['x-ms-meta-maesterclaim'])
+      if ($existing.StatusCode -is [int] -and $existing.StatusCode -eq 200 -and
+          $null -eq $existing.Headers['x-ms-error-code'] -and
+          $markers.Count -eq 1 -and $markers[0] -is [string] -and $markers[0] -ceq 'v1') {
         return $false
       }
     }
