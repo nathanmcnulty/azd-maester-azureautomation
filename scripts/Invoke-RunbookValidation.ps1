@@ -1,3 +1,4 @@
+#Requires -Version 7.6
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
@@ -16,6 +17,8 @@ param(
 
   [int]$TimeoutMinutes = 20,
 
+  [switch]$RuntimeValidationOnly,
+
   [switch]$PassThru
 )
 
@@ -24,21 +27,34 @@ $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 
+if (-not $TenantId -and $env:AZURE_TENANT_ID) { $TenantId = $env:AZURE_TENANT_ID }
+if ([string]::IsNullOrWhiteSpace($TenantId)) {
+  throw 'TenantId is required. Pass -TenantId or set AZURE_TENANT_ID to the expected tenant.'
+}
+
 $azAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
-if (-not $TenantId) { $TenantId = $azAccount.tenantId }
-$armToken = az account get-access-token --subscription $SubscriptionId --resource https://management.azure.com/ --query accessToken -o tsv
+$TenantId = $azAccount.tenantId
+$armToken = Get-AzCliAccessToken -SubscriptionId $SubscriptionId -TenantId $TenantId -Resource 'https://management.azure.com/'
+if ([string]::IsNullOrWhiteSpace($armToken)) { throw 'ARM token acquisition failed for the validated target.' }
 $armHeaders = @{ Authorization = "Bearer $armToken" }
 
 $apiVersion = '2023-11-01'
 $jobId = [guid]::NewGuid().ToString()
 $basePath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/$AutomationAccountName"
 
+$jobParameters = @{}
+if ($RuntimeValidationOnly) {
+  # ARM job parameter values are strings containing JSON-serialized values.
+  # The service deserializes this to the runbook's Boolean, not string truthiness.
+  $jobParameters.RuntimeValidationOnly = ($true | ConvertTo-Json -Compress)
+}
+
 $jobBody = @{
   properties = @{
     runbook = @{
       name = $RunbookName
     }
-    parameters = @{}
+    parameters = $jobParameters
   }
 } | ConvertTo-Json -Depth 10 -Compress
 

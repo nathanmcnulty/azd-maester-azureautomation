@@ -29,6 +29,8 @@ BeforeAll {
       $global:maesterOfflineCalls = [Collections.Generic.List[string]]::new()
       $global:maesterOfflineWrites = @{}
       function Import-Module { param([string]$Name, [switch]$Force) }
+      # Target guard behavior is exercised with real helpers in TargetGuardEntrypoints.Tests.ps1.
+      function Get-AzCliSubscriptionContext { param($SubscriptionId, $TenantId) [pscustomobject]@{ id = $SubscriptionId; tenantId = $TenantId; state = 'Enabled' } }
       function Invoke-MaesterPreProvision { param($SolutionName, $SubscriptionId, $TenantId, $Location) }
       function azd {
         $global:maesterOfflineCalls.Add("azd $($args -join ' ')")
@@ -348,7 +350,8 @@ Describe 'Runtime-only script authorization boundary' {
 
   It 'accepts identical content with only BOM or CRLF differences before enabling runtime-only mode' {
     $localContent = Get-Content (Join-Path (Split-Path $script:hookPath) 'Invoke-MaesterAutomationRunbook.ps1') -Raw
-    $script:contentScenario.PublishedContent = [string][char]0xFEFF + $localContent.Replace("`n", "`r`n")
+    $normalizedLocalContent = $localContent.Replace("`r`n", "`n")
+    $script:contentScenario.PublishedContent = [string][char]0xFEFF + $normalizedLocalContent.Replace("`n", "`r`n")
     Invoke-OfflinePreProvision -Scenario $script:contentScenario
     ($global:maesterOfflineCalls -join '|') | Should -Match 'AUTOMATION_UPGRADE_PRESERVE_ACCESS true'
   }

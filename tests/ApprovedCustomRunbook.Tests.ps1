@@ -51,6 +51,13 @@ Describe 'Approved custom Automation runbook' -Skip:(-not $IsLinux) {
     finally { $env:ApprovedCustomManifestSha256 = $old }
   }
 
+  It 'rejects combining the imports-only probe with a custom package' {
+    Mock Invoke-WebRequest { throw 'Offline transport was called.' }
+    { & $rendered.Path -RuntimeValidationOnly $true -ApprovedCustomManifestSha256 $package.ManifestSha256 } |
+      Should -Throw '*custom.runtimeValidationConflict*'
+    Should -Invoke Invoke-WebRequest -Exactly 0
+  }
+
   It 'rejects changed embedded bytes before reaching a module download' {
     $sourceText = Get-Content -LiteralPath $rendered.Path -Raw
     $original = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $package.Path 'package.zip')))

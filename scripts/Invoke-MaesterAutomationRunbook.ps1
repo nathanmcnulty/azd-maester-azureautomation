@@ -1,4 +1,5 @@
-﻿param(
+#Requires -Version 7.6
+param(
   [Parameter(Mandatory = $false)]
   [string]$StorageAccountName,
 
@@ -17,17 +18,30 @@
   [Parameter(Mandatory = $false)]
   [string]$DashboardContainer = 'latest',
 
-  [string]$ApprovedCustomManifestSha256
+  [string]$ApprovedCustomManifestSha256,
+
+  # Boolean is supported by Automation job parameters; opt in explicitly.
+  [Parameter(Mandatory = $false)]
+  [bool]$RuntimeValidationOnly = $false
 )
 
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
+
+# Also enforce at runtime: Automation hosts may not honor #Requires.
+if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
+    [Environment]::Version.Major -lt 10) {
+  throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+}
 
 # The offline renderer replaces this one assignment in a private copy of the runbook.
 $approvedCustomDefinition = $null
 $approvedCustomRequested = $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256')
 if ($approvedCustomRequested -ne [bool]$approvedCustomDefinition) {
   throw 'custom.explicitApprovalRequired'
+}
+if ($RuntimeValidationOnly -and $approvedCustomRequested) {
+  throw 'custom.runtimeValidationConflict'
 }
 $approvedCustomPackage = $null
 $approvedPrivateOutput = $null
@@ -36,8 +50,7 @@ $verifiedModuleRoot = $null
 $previousModulePath = $env:PSModulePath
 try {
 if ($approvedCustomRequested) {
-  if ($PSVersionTable.PSVersion -lt [version]'7.6' -or
-      $ApprovedCustomManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or
+  if ($ApprovedCustomManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or
       $ApprovedCustomManifestSha256 -cne $approvedCustomDefinition.ManifestSha256) {
     throw 'custom.approvalOrRuntimeMismatch'
   }
@@ -76,7 +89,8 @@ function Import-LockedRuntimeModule {
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][hashtable]$PackageLock,
     [Parameter(Mandatory)][string]$DestinationRoot,
-    [string]$PackageDirectory
+    [string]$PackageDirectory,
+    [switch]$PassThru
   )
 
   if (-not $PackageLock.ContainsKey($Name)) { throw "Runtime package '$Name' is not locked." }
@@ -110,6 +124,7 @@ function Import-LockedRuntimeModule {
     throw
   }
   if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+  if ($PassThru) { $imported }
 }
 
 $verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
@@ -240,8 +255,27 @@ function Publish-WebAppContent {
 
 Write-Output "Starting Maester automation runbook at $(Get-Date -Format 'u')"
 
-foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
-  Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+$defaultModuleReceipts = @(foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
+  $module = Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+  [pscustomobject]@{
+    Name = $module.Name
+    Version = $module.Version.ToString()
+    Path = $module.Path
+    ModuleBase = $module.ModuleBase
+  }
+})
+
+if ($RuntimeValidationOnly) {
+  # JSON remains inspectable in Automation output streams. This attests only the
+  # seven verified default imports, never optional workloads or managed identity.
+  [pscustomobject]@{
+    Kind = 'Maester.RuntimeValidation'
+    SchemaVersion = 1
+    PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+    DotNetVersion = [Environment]::Version.ToString()
+    Modules = $defaultModuleReceipts
+  } | ConvertTo-Json -Depth 5 -Compress
+  return
 }
 
 if ($approvedCustomRequested) {
@@ -529,6 +563,10 @@ New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
 $pesterConfig = [PesterConfiguration]@{
+  Run = @{
+    # Drift is not an enabled host feature; exclude it before discovery.
+    ExcludePath = @((Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1'))
+  }
   TestRegistry = @{
     Enabled = $false
   }
@@ -547,7 +585,9 @@ if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   Write-Output "Email notifications enabled for recipient: $MailRecipient"
 }
 
+$previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 try {
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
   Invoke-Maester @maesterInvokeParameters
 }
@@ -556,6 +596,12 @@ catch {
 }
 finally {
   $ErrorActionPreference = 'Stop'
+  $restoreDriftRoot = if ($null -eq $previousDriftRoot) {
+    [System.Management.Automation.Language.NullString]::Value
+  } else {
+    $previousDriftRoot
+  }
+  [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
 }
 Write-Output 'Invoke-Maester execution completed.'
 
