@@ -495,11 +495,12 @@ if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
 }
 
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
+$assessmentInvocationErrors = @()
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
   # Capture emitted errors. ErrorVariable also captures handled Pester assertions.
-  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorVariable assessmentInvocationErrors 2>&1)
 }
 catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
@@ -512,6 +513,17 @@ finally {
     $previousDriftRoot
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
+
+  # Locked Maester 2.2.0 catches MT.1024's request error before discovering rows.
+  # Match that request site only, leaving assertions and empty-ForEach errors to their existing gates.
+  $recommendationsSuite = [IO.Path]::GetFullPath((Join-Path $testsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'))
+  $regexOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
+  $requestSite = $regexOptions + [regex]::Escape(", ${recommendationsSuite}: line 3") + '\r?$'
+  if (@($assessmentInvocationErrors | Where-Object {
+    $_ -is [Management.Automation.ErrorRecord] -and $_.ScriptStackTrace -cmatch $requestSite
+  }).Count -gt 0) {
+    throw 'assessment.recommendationDiscoveryRequestFailed'
+  }
 }
 if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
   throw 'assessment.invocationErrors'

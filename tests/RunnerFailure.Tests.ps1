@@ -39,6 +39,19 @@ function Invoke-Maester {
     catch {}
   }
   if ($env:RUNNER_TEST_MODE -eq 'graph-stream-error') { Write-Error 'Graph entitlement management request forbidden (403).' }
+  if ($env:RUNNER_TEST_MODE -in 'recommendation-denied','recommendation-empty','unrelated-discovery-error') {
+    $testDirectory = Join-Path $Path 'Maester/Entra'
+    if ($env:RUNNER_TEST_MODE -eq 'unrelated-discovery-error') {
+      $testDirectory = Join-Path $Path 'Other/Entra'
+    }
+    $null = New-Item -ItemType Directory -Path $testDirectory -Force
+    $recommendationsTest = Join-Path $testDirectory 'Test-EntraRecommendations.Tests.ps1'
+    $line = if ($env:RUNNER_TEST_MODE -eq 'recommendation-empty') { 11 } else { 3 }
+    $failure = if ($line -eq 11) { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
+      else { 'throw [Net.Http.HttpRequestException]::new("Denied synthetic request", $null, [Net.HttpStatusCode]::Unauthorized)' }
+    Set-Content -LiteralPath $recommendationsTest -Value (@('# Fixture') * ($line - 1) + $failure)
+    try { & $recommendationsTest } catch {}
+  }
   $reportPath = Join-Path $tempRoot "$OutputFolderFileName.html"
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     Set-Content -LiteralPath $reportPath -Value '<html>security finding</html>'
@@ -63,7 +76,7 @@ function Invoke-Maester {
     } }
   }
   if ($PassThru) {
-    $engineErrors = [int]($env:RUNNER_TEST_MODE -eq 'mixed-discovery-error')
+    $engineErrors = [int]($env:RUNNER_TEST_MODE -in 'mixed-discovery-error','recommendation-empty')
     $engineCount = if ($env:RUNNER_TEST_MODE -eq 'junit-count-mismatch') { 3 } else { 2 }
     $failures = [int]($outcome -eq 'Failed')
     if ($env:RUNNER_TEST_MODE -ne 'junit-missing') {
@@ -133,6 +146,8 @@ function Set-BlobContent {
 
   It 'fails an incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
     @{ Mode = 'graph-stream-error'; Expected = 'assessment.invocationErrors' },
+    @{ Mode = 'recommendation-denied'; Expected = 'assessment.recommendationDiscoveryRequestFailed' },
+    @{ Mode = 'recommendation-empty'; Expected = 'assessment.junitErrors' },
     @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
     @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' },
     @{ Mode = 'mixed-discovery-error'; Expected = 'assessment.junitErrors' },
@@ -191,9 +206,12 @@ function Set-BlobContent {
     finally { [Environment]::SetEnvironmentVariable('RUNNER_TEST_CONTROL_ID', [Management.Automation.Language.NullString]::Value, 'Process') }
   }
 
-  It 'preserves genuine test findings as a successful runner result' {
-    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'finding'
-    $env:RUNNER_TEST_MODE = 'result'
+  It 'preserves genuine test findings as a successful runner result for <Mode>' -ForEach @(
+    @{ Mode = 'result' }
+    @{ Mode = 'unrelated-discovery-error' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "finding-$Mode"
+    $env:RUNNER_TEST_MODE = $Mode
     $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
