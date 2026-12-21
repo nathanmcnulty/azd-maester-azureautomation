@@ -18,6 +18,11 @@ param(
   [Parameter(Mandatory = $false)]
   [string]$DashboardContainer = 'latest',
 
+  [Parameter(Mandatory = $false)]
+  [string]$ApprovedDriftValidationId,
+
+  [string]$ApprovedCustomManifestSha256,
+
   # Boolean is supported by Automation job parameters; opt in explicitly.
   [Parameter(Mandatory = $false)]
   [bool]$RuntimeValidationOnly = $false,
@@ -27,22 +32,80 @@ param(
   [bool]$RequireNoMail = $false
 )
 
-$ErrorActionPreference = 'Stop'
-$ConfirmPreference = 'None'
-
 if ($RequireNoMail -or $PSBoundParameters.ContainsKey('ValidationJobId')) {
   if (-not $RequireNoMail -or $RuntimeValidationOnly -or
+      $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256') -or
+      $PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or
       $ValidationJobId -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') {
     throw 'assessment.validationCorrelationInvalid'
   }
   $assessmentStartedAt = [datetimeoffset]::UtcNow
 }
 
-
 # Also enforce at runtime: Automation hosts may not honor #Requires.
 if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
     [Environment]::Version.Major -lt 10) {
   throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+}
+
+# Azure Automation can share a process between runbook jobs. Keep the ordinary
+# and approved paths under the same gate while they use process-wide settings.
+$runtimeGate = [Threading.Mutex]::new($false, "AzdMaesterAutomationRunbook-$([Environment]::ProcessId)")
+$runtimeGateHeld = $false
+$runtimeModulePath = $null
+$runtimePathCaptured = $false
+try {
+  try { $runtimeGateHeld = $runtimeGate.WaitOne([timespan]::FromMinutes(5)) }
+  catch [Threading.AbandonedMutexException] {
+    $runtimeGateHeld = $true
+    throw 'drift.runtimeGateAbandoned'
+  }
+  if (-not $runtimeGateHeld) { throw 'drift.runtimeGateBusy' }
+  $runtimeModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  $runtimePathCaptured = $true
+
+$ErrorActionPreference = 'Stop'
+$ConfirmPreference = 'None'
+
+if ($PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256') -and
+    $PSBoundParameters.ContainsKey('ApprovedDriftValidationId')) {
+  throw 'assessment.conflictingApprovedInputs'
+}
+
+# The offline renderer replaces this one assignment in a private copy of the runbook.
+$approvedCustomDefinition = $null
+$approvedCustomRequested = $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256')
+if ($approvedCustomRequested -ne [bool]$approvedCustomDefinition) {
+  throw 'custom.explicitApprovalRequired'
+}
+if ($RuntimeValidationOnly -and $approvedCustomRequested) {
+  throw 'custom.runtimeValidationConflict'
+}
+$approvedCustomPackage = $null
+$approvedPrivateOutput = $null
+$approvedPackageModule = $null
+$verifiedModuleRoot = $null
+$previousModulePath = $env:PSModulePath
+try {
+if ($approvedCustomRequested) {
+  if ($ApprovedCustomManifestSha256 -cnotmatch '^[0-9a-f]{64}\z' -or
+      $ApprovedCustomManifestSha256 -cne $approvedCustomDefinition.ManifestSha256) {
+    throw 'custom.approvalOrRuntimeMismatch'
+  }
+  if ($approvedCustomDefinition.ManifestBase64.Length -gt 174764 -or
+      $approvedCustomDefinition.ArchiveBase64.Length -gt 11184812) { throw 'custom.sizeLimit' }
+  if ($env:MAESTER_FOLDER_DRIFT) { throw 'custom.ambientDriftNotAllowed' }
+  $approvedPackageModule = New-Module -Name 'Maester.ApprovedAutomationCustom' -ScriptBlock $approvedCustomDefinition.Verifier
+  Import-Module -ModuleInfo $approvedPackageModule -Prefix Approved
+  $approvedCustomPackage = Read-ApprovedMaesterCustomPackageBytes `
+    -ManifestBytes ([Convert]::FromBase64String($approvedCustomDefinition.ManifestBase64)) `
+    -ArchiveBytes ([Convert]::FromBase64String($approvedCustomDefinition.ArchiveBase64)) `
+    -ManifestSha256 $ApprovedCustomManifestSha256
+  if ($approvedCustomPackage.Manifest.PermissionGaps.Count) { throw 'custom.unresolvedPermissions' }
+  if ($StorageAccountName -and $StorageAccountName -cne $approvedCustomDefinition.StorageAccountName) {
+    throw 'custom.approvedArchiveMismatch'
+  }
+  $StorageAccountName = $approvedCustomDefinition.StorageAccountName
 }
 
 # Azure Automation currently accepts a package contentLink with an incorrect
@@ -57,6 +120,33 @@ $runtimePackages = @{
   'Microsoft.Graph.Authentication' = @{ Version = '2.41.0'; Sha256 = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD' }
   'ExchangeOnlineManagement' = @{ Version = '3.10.1'; Sha256 = '545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3' }
   'MicrosoftTeams' = @{ Version = '8.0.0'; Sha256 = '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
+}
+
+function Assert-LockedGraphRuntimeFiles {
+  param([string]$ArchivePath, [string]$Root)
+
+  $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    $expectedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $archive.Entries) {
+      if (-not $entry.Name) { continue }
+      if (-not $expectedPaths.Add($entry.FullName)) { throw 'drift.graphRuntimeCacheInventory' }
+    }
+    $paths = @(Get-Item -LiteralPath $Root -Force -ErrorAction Stop)
+    $paths += @(Get-ChildItem -LiteralPath $Root -Recurse -Force -ErrorAction Stop)
+    foreach ($path in $paths) {
+      if ($path.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'drift.graphRuntimeCacheInventory' }
+      if ($path.PSIsContainer) { continue }
+      $relative = [IO.Path]::GetRelativePath($Root, $path.FullName).Replace([IO.Path]::DirectorySeparatorChar, '/')
+      if (-not $expectedPaths.Remove($relative)) { throw 'drift.graphRuntimeCacheInventory' }
+      $stream = $archive.GetEntry($relative).Open()
+      try { $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+      finally { $stream.Dispose() }
+      if ((Get-FileHash -LiteralPath $path.FullName -Algorithm SHA256).Hash -cne $expectedHash) { throw 'drift.graphRuntimeCacheDigest' }
+    }
+    if ($expectedPaths.Count) { throw 'drift.graphRuntimeCacheInventory' }
+  }
+  finally { $archive.Dispose() }
 }
 
 function Repair-MaesterRecommendationDiscovery {
@@ -164,32 +254,133 @@ function Import-LockedRuntimeModule {
   if ($Name -notmatch '^[A-Za-z][A-Za-z0-9.-]*$' -or $version -notmatch '^\d+(\.\d+){1,3}$' -or
       $expectedHash -notmatch '^[A-Fa-f0-9]{64}$') { throw "Invalid runtime package lock for '$Name'." }
 
-  $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
-    else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
-  if (-not $PackageDirectory) {
-    Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
-  }
-  if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
-  if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
-    throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
+  # Graph keeps its assembly resolver for the lifetime of the sandbox.
+  # Keep only the verified SDK code at a stable path across runbook jobs.
+  $sharedKey = $null
+  $existing = $false
+  $importStarted = $false
+  if ($Name -ceq 'Microsoft.Graph.Authentication' -and -not $PackageDirectory) {
+    $sharedKey = "AzdMaesterGraphRuntime:${version}:$expectedHash"
+    $cachedRuntime = [AppDomain]::CurrentDomain.GetData($sharedKey)
+    if ($cachedRuntime) {
+      if (-not $cachedRuntime.Ready) { throw 'drift.graphRuntimeCacheImportFailed' }
+      $DestinationRoot = $cachedRuntime.Root
+      $existing = $true
+    }
+    else {
+      $DestinationRoot = [IO.Directory]::CreateTempSubdirectory('maester-verified-graph-').FullName
+    }
   }
 
   $target = Join-Path (Join-Path $DestinationRoot $Name) $version
-  New-Item -ItemType Directory -Path $target -Force | Out-Null
   try {
-    [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    if ($sharedKey -and -not $existing) {
+      if ($IsWindows) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $DestinationRoot -AclObject $acl -ErrorAction Stop
+      }
+      else {
+        [IO.File]::SetUnixFileMode($DestinationRoot, [IO.UnixFileMode]448)
+      }
+    }
+    $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
+      else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
+    if (-not $PackageDirectory -and -not $existing) {
+      Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
+    }
+    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
+    if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
+      throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
+    }
+    if (-not $existing) {
+      New-Item -ItemType Directory -Path $target -Force | Out-Null
+      [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    }
+    if ($sharedKey) {
+      foreach ($itemPath in @($DestinationRoot, (Split-Path -Parent $target), $packagePath)) {
+        if ((Get-Item -LiteralPath $itemPath -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw 'drift.graphRuntimeCacheInventory'
+        }
+      }
+      Assert-LockedGraphRuntimeFiles -ArchivePath $packagePath -Root $target
+    }
     $manifest = Join-Path $target "$Name.psd1"
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Locked runtime package '$Name/$version' has no manifest." }
+    $importStarted = $true
+    if ($sharedKey -and -not $existing) {
+      [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$false})
+    }
     $imported = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop |
       Where-Object { $_.Name -eq $Name -and $_.ModuleBase -eq $target -and $_.Version -eq [version]$version }
     if (-not $imported) { throw "Locked runtime package '$Name/$version' was not imported from its verified path." }
   }
   catch {
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    if ($sharedKey -and -not $existing -and -not $importStarted) {
+      Remove-Item -LiteralPath $DestinationRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    elseif (-not $sharedKey -and (Test-Path -LiteralPath $target)) {
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
     throw
   }
-  if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+  if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$true}) }
+  elseif (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
   if ($PassThru) { $imported }
+}
+
+# The drift renderer fills only this definition marker in its separate runbook.
+$approvedDriftDefinition = $null
+if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $approvedDriftDefinition) {
+  if ($RuntimeValidationOnly) { throw 'drift.runtimeValidationConflict' }
+  if ($null -eq $approvedDriftDefinition -or
+      $ApprovedDriftValidationId -cne $approvedDriftDefinition.ValidationId) {
+    throw 'drift.explicitApprovedRequestRequired'
+  }
+  $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
+  $jobId = if ($metadata -and $metadata.JobId) { [string]$metadata.JobId.Guid } else { '' }
+  if ($jobId -cne $approvedDriftDefinition.JobId) { throw 'drift.jobTargetMismatch' }
+
+  $previousModulePath = $env:PSModulePath
+  $private = [IO.Directory]::CreateTempSubdirectory('maester-approved-automation-job-').FullName
+  try {
+    if ($IsWindows) {
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($sid)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      Set-Acl -LiteralPath $private -AclObject $acl -ErrorAction Stop
+    }
+    else {
+      [IO.File]::SetUnixFileMode($private, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
+    }
+    $driftModules = Join-Path $private 'runtime'
+    $null = [IO.Directory]::CreateDirectory($driftModules)
+    $env:PSModulePath = "$driftModules$([IO.Path]::PathSeparator)$previousModulePath"
+    foreach ($name in @('Maester.DriftInputs.psm1','Maester.DriftRun.psm1','Maester.AutomationDrift.psm1','Maester.AutomationDriftJob.ps1')) {
+      $encoded = $approvedDriftDefinition.Sources[$name]
+      [IO.File]::WriteAllBytes((Join-Path $private $name), [Convert]::FromBase64String($encoded))
+    }
+    foreach ($name in @('Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')) {
+      Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $driftModules
+    }
+    Import-Module (Join-Path $private 'Maester.DriftRun.psm1') -Scope Local -ErrorAction Stop
+    Import-Module (Join-Path $private 'Maester.AutomationDrift.psm1') -Scope Local -ErrorAction Stop
+    . (Join-Path $private 'Maester.AutomationDriftJob.ps1')
+    Invoke-VerifiedAutomationDriftJob -Definition $approvedDriftDefinition -JobId $jobId -PrivateRoot $private -VerifiedModules $driftModules
+  }
+  finally {
+    $env:PSModulePath = $previousModulePath
+    foreach ($module in @(Get-Module | Where-Object { $_.Path -and $_.Path.StartsWith($private + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal) })) {
+      Remove-Module -ModuleInfo $module -Force -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction Stop
+  }
+  return
 }
 
 $verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
@@ -216,12 +407,29 @@ function ConvertTo-BoolOrDefault {
 }
 
 function Get-PlainToken {
-  param([Parameter(Mandatory = $true)][string]$ResourceUrl)
+  param([Parameter(Mandatory = $true)][string]$ResourceUrl, [string]$ExpectedTenantId)
 
-  $tokenResponse = Get-AzAccessToken -ResourceUrl $ResourceUrl -AsSecureString
+  $tokenParameters = @{ ResourceUrl = $ResourceUrl; AsSecureString = $true; ErrorAction = 'Stop' }
+  if ($ExpectedTenantId) { $tokenParameters.TenantId = $ExpectedTenantId }
+  $tokenResponse = Get-AzAccessToken @tokenParameters
   $ssPtr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($tokenResponse.Token)
   try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ssPtr) }
   finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ssPtr) }
+}
+
+function Assert-ApprovedAutomationReportTarget {
+  param([string]$TenantId, [string]$SubscriptionId, [string]$StorageAccountResourceId)
+  $armToken = Get-PlainToken -ResourceUrl 'https://management.azure.com/' -ExpectedTenantId $TenantId
+  $headers = @{ Authorization = "Bearer $armToken" }
+  $subscriptionUri = "https://management.azure.com/subscriptions/${SubscriptionId}?api-version=2022-12-01"
+  $selected = Invoke-RestMethod -Method Get -Uri $subscriptionUri -Headers $headers
+  if ($selected.subscriptionId -ne $SubscriptionId -or $selected.tenantId -ne $TenantId -or $selected.state -cne 'Enabled') {
+    throw 'custom.subscriptionTargetMismatch'
+  }
+  $archiveUri = "https://management.azure.com${StorageAccountResourceId}?api-version=2023-05-01"
+  $storage = Invoke-RestMethod -Method Get -Uri $archiveUri -Headers $headers
+  if ($storage.id -ne $StorageAccountResourceId -or $storage.properties.allowBlobPublicAccess -isnot [bool] -or
+      $storage.properties.allowBlobPublicAccess) { throw 'custom.approvedArchiveMismatch' }
 }
 
 function Set-BlobContent {
@@ -233,13 +441,15 @@ function Set-BlobContent {
     [Parameter(Mandatory = $true)][string]$StorageToken,
     [Parameter(Mandatory = $true)][string]$ContentType,
     [string]$AccessTier = 'Cool',
-    [string]$ContentEncoding
+    [string]$ContentEncoding,
+    [switch]$CreateOnly
   )
 
   $uri = "https://$AccountName.blob.core.windows.net/$Container/$BlobName"
   $headers = @{
     'Authorization' = "Bearer $StorageToken"
     'x-ms-version' = '2021-12-02'
+    'x-ms-date' = [datetime]::UtcNow.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
     'x-ms-blob-type' = 'BlockBlob'
     'x-ms-access-tier' = $AccessTier
   }
@@ -248,6 +458,7 @@ function Set-BlobContent {
     $headers['x-ms-blob-content-encoding'] = $ContentEncoding
   }
 
+  if ($CreateOnly) { $headers['If-None-Match'] = '*' }
   Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -InFile $SourcePath -ContentType $ContentType | Out-Null
 }
 
@@ -328,8 +539,21 @@ if ($RequireNoMail) {
   foreach ($module in $defaultModuleReceipts) { $assessmentModules[$module.Name] = $module.Version }
 }
 
-Connect-AzAccount -Identity | Out-Null
-Connect-MgGraph -Identity -NoWelcome | Out-Null
+if ($approvedCustomRequested) {
+  Disable-AzContextAutosave -Scope Process | Out-Null
+  Connect-AzAccount -Identity -Tenant $approvedCustomPackage.Manifest.TenantId `
+    -Subscription $approvedCustomPackage.Manifest.SubscriptionId -Scope Process -ErrorAction Stop | Out-Null
+  Connect-MgGraph -Identity -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Null
+  $armContext = Get-AzContext -ErrorAction Stop
+  $graphContext = Get-MgContext -ErrorAction Stop
+  if ($armContext.Account.Type -cne 'ManagedService' -or $graphContext.AuthType -cne 'ManagedIdentity' -or
+      $graphContext.TokenCredentialType -cne 'ManagedIdentity') { throw 'custom.managedIdentityRequired' }
+  Assert-ApprovedMaesterCustomTarget $approvedCustomPackage $graphContext.TenantId $armContext.Tenant.Id $armContext.Subscription.Id
+}
+else {
+  Connect-AzAccount -Identity | Out-Null
+  Connect-MgGraph -Identity -NoWelcome | Out-Null
+}
 
 $tenantId = $null
 try {
@@ -544,9 +768,6 @@ if ($RequireNoMail -and -not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   throw 'assessment.mailMustBeDisabled'
 }
 
-$tempRoot = Join-Path -Path $env:TEMP -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
-New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
-
 $maesterModule = Get-Module -Name Maester |
   Where-Object { $_.Version -eq [version]'2.2.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
   Select-Object -First 1
@@ -579,6 +800,43 @@ if (-not $testsPath) {
 
 Write-Output "Using Maester test path: $testsPath"
 
+if ($approvedCustomRequested) {
+  $expectedTenant = $approvedCustomPackage.Manifest.TenantId
+  $subscriptionId = $approvedCustomPackage.Manifest.SubscriptionId
+  $archiveResourceId = $approvedCustomDefinition.StorageAccountResourceId
+  Assert-ApprovedAutomationReportTarget -TenantId $expectedTenant -SubscriptionId $subscriptionId -StorageAccountResourceId $archiveResourceId
+
+  $approvedPrivateOutput = New-ApprovedMaesterCustomPrivateRoot
+  $config = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
+  $assessment = Invoke-ApprovedMaesterAutomationCustomAssessment -Package $approvedCustomPackage -BuiltInTestsPath $testsPath -InvokeParameters @{
+    OutputFolder = $approvedPrivateOutput
+    PesterConfiguration = $config
+    NonInteractive = $true
+    SkipGraphConnect = $true
+  }
+  $archiveName = "maester-custom-$ApprovedCustomManifestSha256-$([guid]::NewGuid().ToString('N')).html.gz"
+  $gzipPath = Join-Path $approvedPrivateOutput $archiveName
+  Compress-GzipFile -InputPath $assessment.ReportPath -OutputPath $gzipPath
+  $storageToken = Get-PlainToken -ResourceUrl 'https://storage.azure.com/' -ExpectedTenantId $expectedTenant
+  Assert-ApprovedAutomationReportTarget -TenantId $expectedTenant -SubscriptionId $subscriptionId -StorageAccountResourceId $archiveResourceId
+  Set-BlobContent -AccountName $StorageAccountName -Container 'archive' -BlobName $archiveName -SourcePath $gzipPath `
+    -StorageToken $storageToken -ContentType 'application/gzip' -ContentEncoding gzip -CreateOnly
+  [IO.Directory]::Delete($approvedPrivateOutput, $true)
+  $approvedPrivateOutput = $null
+  [ordered]@{
+    status = 'Archived'
+    archiveBlob = $archiveName
+    manifestSha256 = $ApprovedCustomManifestSha256
+    archiveSha256 = $assessment.Evidence.ArchiveSha256
+    sourceRevision = $assessment.Evidence.SourceRevision
+    executed = $assessment.Evidence.ExecutedCount
+    findings = $assessment.FailedCount
+  } | ConvertTo-Json -Compress | Write-Output
+  return
+}
+
+$tempRoot = Join-Path -Path $env:TEMP -ChildPath ("maester-{0}-{1}" -f (Get-Date -Format 'yyyyMMddHHmmss'), [guid]::NewGuid().ToString('N'))
+New-Item -Path $tempRoot -ItemType Directory -Force | Out-Null
 Write-Output "Running Invoke-Maester from test path '$testsPath'"
 
 $junitPath = Join-Path $tempRoot 'pester-junit.xml'
@@ -857,4 +1115,30 @@ if ($RequireNoMail) {
     Assessment = $assessmentEvidence; Publication = $publication
   }
   Write-Output ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress))
+}
+}
+finally {
+  if ($approvedCustomRequested) {
+    $env:PSModulePath = $previousModulePath
+    try {
+      if ($approvedPrivateOutput) { [IO.Directory]::Delete($approvedPrivateOutput, $true) }
+    }
+    finally {
+      if ($approvedPackageModule) { Remove-Module -ModuleInfo $approvedPackageModule -Force }
+    }
+  }
+}
+
+}
+finally {
+  try {
+    if ($runtimePathCaptured) {
+      $restorePath = if ($null -eq $runtimeModulePath) { [Management.Automation.Language.NullString]::Value } else { $runtimeModulePath }
+      [Environment]::SetEnvironmentVariable('PSModulePath', $restorePath, 'Process')
+    }
+  }
+  finally {
+    if ($runtimeGateHeld) { $runtimeGate.ReleaseMutex() }
+    $runtimeGate.Dispose()
+  }
 }
