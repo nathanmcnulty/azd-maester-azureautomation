@@ -80,14 +80,14 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
   }
 
   Context '7.6/.NET 10 host gate' {
-    It 'accepts stable PowerShell 7.6+ Core on .NET 10+ and exact observed 7.6.0-preview.5 on .NET 10' {
+    It 'accepts stable PowerShell 7.6+ Core on .NET 10+' {
       { Assert-AutomationEvidenceRuntime -PowerShell '7.6.0' -DotNet '10.0.0' -Edition 'Core' } | Should -Not -Throw
       { Assert-AutomationEvidenceRuntime -PowerShell '7.6.6' -DotNet '10.0.9' -Edition 'Core' } | Should -Not -Throw
-      { Assert-AutomationEvidenceRuntime -PowerShell '7.6.0-preview.5' -DotNet '10.0.9' -Edition 'Core' } | Should -Not -Throw
     }
 
     It 'rejects unsupported host version <PowerShell> / .NET <DotNet> / <Edition>' -ForEach @(
       @{ PowerShell = '7.4.6'; DotNet = '10.0.0'; Edition = 'Core' }
+      @{ PowerShell = '7.6.0-preview.5'; DotNet = '10.0.9'; Edition = 'Core' }
       @{ PowerShell = '7.6.0-preview.4'; DotNet = '10.0.9'; Edition = 'Core' }
       @{ PowerShell = '7.6.0-rc.1'; DotNet = '10.0.9'; Edition = 'Core' }
       @{ PowerShell = '7.6.0'; DotNet = '9.0.1'; Edition = 'Core' }
@@ -109,7 +109,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
         @{ Name = $_; Version = $script:packages[$_]; Path = "/tmp/$_/$($script:packages[$_])/$_.psd1"; ModuleBase = "/tmp/$_/$($script:packages[$_])" }
       }
       $validJson = (@{
-        Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.0-preview.5'
+        Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.9'
         DotNetVersion = '10.0.9'; Edition = 'Core'; PesterLoaded = $true; Modules = $modules
       } | ConvertTo-Json -Depth 10 -Compress)
 
@@ -318,7 +318,7 @@ Describe 'Maester 3.0.0 typed evidence, host/validation gates, runtime target, a
       $ps1 = [powershell]::Create().AddScript($serverScript).AddArgument($listener).AddArgument($script:runbookContent).AddArgument($script:runbookContent).AddArgument($runtimeJson)
       $handle1 = $ps1.BeginInvoke()
       try {
-        function az { 'fake-token' }
+        function Get-AzCliAccessToken { param($SubscriptionId, $TenantId, $Resource) 'fake-token' }
         function Get-AzCliSubscriptionContext { param($SubscriptionId, $TenantId) [pscustomobject]@{ tenantId = '11111111-1111-4111-8111-111111111111' } }
         Mock Import-Module {}
         Mock Start-Sleep {}

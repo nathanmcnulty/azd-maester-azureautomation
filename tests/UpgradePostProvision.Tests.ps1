@@ -1,4 +1,4 @@
-﻿BeforeAll {
+BeforeAll {
   $script:repoRoot = Split-Path -Parent $PSScriptRoot
   Import-Module (Join-Path $script:repoRoot 'scripts/Maester-GraphConsent.psm1') -Force
   function Import-UpgradeFixture {
@@ -141,6 +141,7 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
   function az { }
   function azd { }
   function Get-AzCliSubscriptionContext { }
+  function Get-AzCliAccessToken { }
   function ConvertTo-BoolOrDefault { param($Value, $Default) if ($Value) { return $Value -eq 'true' }; return $Default }
   function Invoke-GraphRestRequest { }
   function Connect-MgGraphSilent { }
@@ -288,6 +289,7 @@ Describe 'Existing upgrade postdeployment preservation' {
     Import-UpgradeFixture
     Mock Import-Module { }
     Mock Get-AzCliSubscriptionContext { [pscustomobject]@{ tenantId = '44444444-4444-4444-8444-444444444444' } }
+    Mock Get-AzCliAccessToken { 'offline-arm-token' }
     Mock az {
       $global:upgradeFixture.Calls.Add("az $($args -join ' ')")
       if ($args[0] -ne 'account' -or $args[1] -ne 'get-access-token') { throw "Unexpected Azure CLI call: $args" }
@@ -442,7 +444,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.InventoryReads | Should -Be 6
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
@@ -474,7 +476,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.SetupCalls | Should -Be 0
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     $fixture.RunbookInventoryResponses.Count | Should -Be 6
     foreach ($response in $fixture.RunbookInventoryResponses) {
       $response.value[0].properties.PSObject.Properties['runtimeEnvironment'] | Should -BeNullOrEmpty
@@ -527,10 +529,46 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     if ($Unbound) { Assert-UpgradeRuntimePatchOnly; $fixture.RuntimePatchAttempts | Should -Be 1 }
     else { Assert-UpgradeNoWrites }
-    $fixture.ExactJobReads | Should -Be 2
+    $fixture.ExactJobReads | Should -Be 6
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
+  }
+
+  It 'preserves populated exact association parameters omitted by the list endpoint' {
+    $fixture = $global:upgradeFixture
+    Set-UpgradeJobParameters -Job $fixture.Job -Json 'null'
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json '{"RuntimeValidationOnly":"true"}'
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $beforeExact = $fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress
+
+    Invoke-UpgradeSetup
+
+    Assert-UpgradeRuntimePatchOnly
+    $fixture.RuntimePatchAttempts | Should -Be 1
+    ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
+  }
+
+  It 'rejects exact-only parameter drift on read <Read> with <ExpectedPatches> runtime PATCH attempts' -ForEach @(
+    @{ Read = 2; ExpectedPatches = 0; Stage = 'before the runtime PATCH' },
+    @{ Read = 3; ExpectedPatches = 1; Stage = 'during postdeployment' }
+  ) {
+    $fixture = $global:upgradeFixture
+    Set-UpgradeJobParameters -Job $fixture.Job -Json 'null'
+    Set-UpgradeJobParameters -Job $fixture.ReadbackJob -Json '{"RuntimeValidationOnly":"true"}'
+    Set-UpgradeRuntimeVersion -Version '7.6' -Unbound
+    $fixture.ChangedExactRead = $Read
+    $fixture.BeforeExactJobRead = {
+      param($response, $f)
+      if ($f.ExactJobReads -eq $f.ChangedExactRead) { $response.properties.parameters.RuntimeValidationOnly = 'false' }
+    }
+
+    { Invoke-UpgradeSetup } | Should -Throw "*association properties changed $Stage*"
+
+    if ($ExpectedPatches) { Assert-UpgradeRuntimePatchOnly }
+    else { Assert-UpgradeNoWrites }
+    $fixture.RuntimePatchAttempts | Should -Be $ExpectedPatches
+    $fixture.ExactJobReads | Should -Be $Read
   }
 
   It 'accepts only null/empty list serialization changes at <Stage>: <Initial> to <Next>' -ForEach @(
@@ -587,7 +625,7 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     Assert-UpgradeNoWrites
     $fixture.InventoryReads | Should -Be 3
-    $fixture.ExactJobReads | Should -Be 0
+    $fixture.ExactJobReads | Should -Be 2
     ($fixture.Values | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeValues
     ($fixture.JobList | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeList
     ($fixture.ReadbackJob | ConvertTo-Json -Depth 30 -Compress) | Should -BeExactly $beforeExact
@@ -1390,7 +1428,14 @@ Describe 'Existing upgrade postdeployment preservation' {
 
     # 2. Without ApprovedGraphPlanHash: fails BEFORE Storage Blob Data Reader PUT or azd env set
     $global:upgradeFixture.Calls.Clear()
-    { Invoke-UpgradeWrapper } | Should -Throw '*requires approval of plan hash*'
+    $priorConsentSetting = $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN
+    try {
+      $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN = 'false'
+      { Invoke-UpgradeWrapper } | Should -Throw '*requires approval of plan hash*'
+    }
+    finally {
+      $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN = $priorConsentSetting
+    }
     ($global:upgradeFixture.Calls -join '|') | Should -Not -Match '\b(PUT|POST|PATCH|DELETE) |azd env set|Microsoft\.Authorization/roleAssignments'
     $global:upgradeFixture.GraphGrantCalls | Should -Be 0
 

@@ -129,9 +129,10 @@ function New-BoundJunitXml {
 
 function Invoke-Maester {
   [CmdletBinding()]
-  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient, $PesterConfiguration, $Path, [switch]$SkipPack)
+  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient, $PesterConfiguration, $Path, $ExcludeTestId, [switch]$SkipPack)
   Set-Content -LiteralPath (Join-Path $tempRoot 'invoked') -Value 'true'
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'NUnit3' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'Missing expected raw Pester configuration.' }
+  if ($ExcludeTestId.Count -ne 1 -or $ExcludeTestId[0] -cne 'MT.1060') { throw 'Default drift exclusion was not applied.' }
   $native = [bool]$Config.Metadata
   if ($native -and (-not $SkipPack -or @(Get-ChildItem -LiteralPath $Path -Force).Count -ne 0)) { throw 'Expected isolated built-in input.' }
   if ($MailRecipient) { throw 'Invocation-time MailRecipient must not be passed to Maester 3.0.0.' }
@@ -221,6 +222,12 @@ function Invoke-Maester {
   $tests = @($tests | Where-Object { $null -ne $_ })
   if (-not $native -and $tests.Count -gt 0 -and $env:RUNNER_TEST_MODE -notin @('missing-pester', 'spoofed-null-format', 'no-engine')) {
     $tests[0].Format = 'Pester'
+    $records = if ($env:RUNNER_TEST_MODE -eq 'pester-provider-error') {
+      @([pscustomobject]@{ FullyQualifiedErrorId = 'HttpResponseException' })
+    } elseif ($tests[0].Result -ceq 'Failed') {
+      @([pscustomobject]@{ FullyQualifiedErrorId = 'PesterAssertionFailed' })
+    }
+    $tests[0] | Add-Member -NotePropertyName ErrorRecord -NotePropertyValue @($records | Where-Object { $null -ne $_ })
     if ($env:RUNNER_TEST_MODE -eq 'mixed-engine') {
       $xml = '<test-run total="1" passed="1" failed="0" skipped="0" inconclusive="0"><test-suite><failure/><test-case/></test-suite></test-run>'
     }
@@ -270,6 +277,7 @@ function Invoke-Maester {
       Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value -Value '<test-run/>'
     }
   }
+  $report | Add-Member -NotePropertyName OutputFiles -NotePropertyValue ([pscustomobject]@{ OutputHtmlFile = $OutputHtmlFile })
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     $html = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-html' { '<html>exact security finding</html>' }
@@ -290,6 +298,7 @@ function Invoke-Maester {
       default { New-BoundJunitXml -Report $report }
     }
     Set-Content -LiteralPath $OutputHtmlFile -Value $html
+    if ($env:RUNNER_TEST_MODE -eq 'ambiguous-report') { Set-Content -LiteralPath (Join-Path $tempRoot 'unexpected.html') -Value $html }
     Set-Content -LiteralPath $OutputJsonFile -Value ($report | ConvertTo-Json -Depth 10)
     Set-Content -LiteralPath (Join-Path $tempRoot 'maester-report.xml') -Value $junit
   }
@@ -308,7 +317,7 @@ function Set-BlobContent {
   param($AccountName, $Container, $BlobName, $SourcePath, [byte[]]$SourceBytes, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
   if ($BlobName -eq 'latest.html') {
     if ($SourceBytes) {
-      [IO.File]::WriteAllBytes((Join-Path $tempRoot 'latest-published-bytes.html'), $SourceBytes)
+      [IO.File]::WriteAllBytes((Join-Path $tempRoot 'latest-published-bytes.blob'), $SourceBytes)
       Set-Content -LiteralPath (Join-Path $tempRoot 'latest-source-sha256') -Value ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SourceBytes)).ToLowerInvariant())
     }
     elseif ($SourcePath) {
@@ -371,7 +380,7 @@ function Set-BlobContent {
     $receipt.Assessment.Outcome | Should -BeExactly 'Completed'
     $receipt.Publication.Archive | Should -BeExactly 'Published'
     $receipt.Publication.Latest | Should -BeExactly 'Published'
-    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html'
+    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.blob'
     (Get-FileHash -LiteralPath $latest).Hash.ToLowerInvariant() | Should -BeExactly $receipt.Assessment.ReportSha256
   }
 
@@ -566,6 +575,8 @@ function Set-BlobContent {
   It 'blocks <Mode> before archive, latest, or a success receipt' -ForEach @(
     @{ Mode = 'no-engine'; ErrorId = 'assessment.engineEvidenceInvalid' }
     @{ Mode = 'mixed-engine'; ErrorId = 'assessment.pesterEngineFailure' }
+    @{ Mode = 'pester-provider-error'; ErrorId = 'assessment.unclassifiedFailure' }
+    @{ Mode = 'ambiguous-report'; ErrorId = 'assessment.reportOutputInvalid' }
     @{ Mode = 'mixed-dynamic-native'; ErrorId = 'assessment.nativeInventoryUnsupported' }
     @{ Mode = 'engine-count-drift'; ErrorId = 'assessment.pesterEngineCountMismatch' }
     @{ Mode = 'stale-engine'; ErrorId = 'Maester invocation output path already exists.' }
@@ -575,7 +586,7 @@ function Set-BlobContent {
     $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
-    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html'
+    $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.blob'
     Set-Content -LiteralPath $latest -Value 'last good report'
     $priorSha = (Get-FileHash -LiteralPath $latest).Hash
     if ($Mode -eq 'stale-engine') {
@@ -605,7 +616,7 @@ function Set-BlobContent {
     $latestSha | Should -BeExactly $archiveSha
     $expectedSha = (Get-FileHash -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'maester-report.html') -Algorithm SHA256).Hash.ToLowerInvariant()
     $latestSha | Should -BeExactly $expectedSha
-    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.html') -Raw | Should -Match 'maester-report-data'
+    Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-published-bytes.blob') -Raw | Should -Match 'maester-report-data'
   }
 
   It 'exits nonzero when publishing the latest report fails' {

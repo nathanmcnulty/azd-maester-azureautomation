@@ -9,7 +9,6 @@ Execute this plan only in an explicitly authorized, disposable environment under
    ```powershell
    azd env set AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-300
    azd env set AUTOMATION_VALIDATE_RUNBOOK_ON_PROVISION false
-   azd env set MAESTER_REQUIRE_GRAPH_CONSENT_PLAN true
    azd env set INCLUDE_MAIL_SEND false
    azd env set PERMISSION_PROFILE Minimal
    ```
@@ -64,7 +63,7 @@ Replace `<candidate>` in both commands with the distinct runbook name when quali
      -PassThru
    ```
    - Verify pre-job published-source SHA-256 check AND post-job job-specific `/jobs/{jobId}/runbookContent` SHA-256 check both pass, raw `/jobs/{jobId}/output` parses cleanly, job finishes `Completed`, and `Evidence.Scope == 'RuntimeImportsOnly'`.
-   - Record observed `PowerShellVersion` (stable `7.6.x` or `7.6.0-preview.5`), `DotNetVersion` (`10.x`), `PesterLoaded == true`, and all 7 verified module paths under the isolated temp root.
+   - Record observed `PowerShellVersion` (stable `7.6.x` or later), `DotNetVersion` (`10.x`), `PesterLoaded == true`, and all 7 verified module paths under the isolated temp root.
 2. **Job 2 — Real managed-identity native assessment (full core workload + enabled integrations)**:
    ```powershell
    ./scripts/Invoke-RunbookValidation.ps1 `

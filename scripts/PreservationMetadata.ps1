@@ -1,23 +1,19 @@
+#Requires -Version 7.6
 function Resolve-MaesterRuntimeEnvironmentName {
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory)][System.Collections.IDictionary]$EnvironmentValues
-  )
-
+  param([Parameter(Mandatory)][System.Collections.IDictionary]$EnvironmentValues)
   $key = 'AUTOMATION_RUNTIME_ENVIRONMENT_NAME'
   $selected = if ($EnvironmentValues.Contains($key)) { $EnvironmentValues[$key] } else { $null }
   $process = [Environment]::GetEnvironmentVariable($key)
-  if ($null -ne $selected -and $selected -isnot [string]) {
-    throw "$key must be a string."
-  }
-  if ($null -ne $process -and -not $EnvironmentValues.Contains($key)) {
-    throw "$key must be set in the selected azd environment; process-only targets are not accepted."
-  }
+  if ($null -ne $selected -and $selected -isnot [string]) { throw "$key must be a string." }
+  if ($null -ne $process -and -not $EnvironmentValues.Contains($key)) { throw "$key must be set in the selected azd environment; process-only targets are not accepted." }
   if ($EnvironmentValues.Contains($key) -and $null -ne $process -and [string]$selected -cne $process) {
     throw "The process $key differs from the selected azd environment."
   }
   $value = [string]$selected
   if ($value -ceq '') { return 'PowerShell-76-Maester-300' }
+  if ($value -ieq 'PowerShell-76-Maester') {
+    throw 'compatibility.v3.retainedRuntimeProtected: PowerShell-76-Maester is reserved for the retained Maester 2.2.0 runtime.'
+  }
   if ($value -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*\z') {
     throw "$key must start with a letter and contain only letters, digits, underscores or hyphens."
   }
@@ -264,15 +260,13 @@ function Assert-Maester300UpgradeCompatibility {
     foreach ($pkg in @($TargetRuntimePackages)) {
       if ($null -eq $pkg -or -not $pkg.PSObject.Properties['name']) { continue }
       $pkgName = [string]$pkg.name
-      if ($pkgName -ieq 'Pester') {
-        throw "compatibility.v3.retainedRuntimeProtected: Target runtime environment '$RuntimeEnvironmentName' contains Pester (legacy 2.2.0 runtime). Use a distinct AUTOMATION_RUNTIME_ENVIRONMENT_NAME such as 'PowerShell-76-Maester-300' to retain the 2.2.0 runtime for rollback."
-      }
-      if ($pkgName -ieq 'Maester') {
+      if ($pkgName -iin @('Maester', 'Pester')) {
         $pkgVersion = if ($pkg.PSObject.Properties['properties'] -and $pkg.properties -and $pkg.properties.PSObject.Properties['version']) {
           [string]$pkg.properties.version
         } else { '' }
-        if ($pkgVersion -cne '3.0.0') {
-          throw "compatibility.v3.retainedRuntimeProtected: Target runtime environment '$RuntimeEnvironmentName' contains Maester '$pkgVersion' instead of 3.0.0. Use a distinct AUTOMATION_RUNTIME_ENVIRONMENT_NAME such as 'PowerShell-76-Maester-300' to retain the existing runtime for rollback."
+        $expectedVersion = if ($pkgName -ieq 'Maester') { '3.0.0' } else { '6.2.0' }
+        if ($pkgVersion -cne $expectedVersion) {
+          throw "compatibility.v3.retainedRuntimeProtected: Target runtime environment '$RuntimeEnvironmentName' contains $pkgName '$pkgVersion' instead of '$expectedVersion'. Select a distinct reviewed runtime to retain existing packages for rollback."
         }
       }
     }

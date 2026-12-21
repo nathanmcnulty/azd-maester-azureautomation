@@ -89,10 +89,11 @@ try {
   function Invoke-Maester {
     [CmdletBinding()]
     param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck,
-      $OutputHtmlFile, $OutputJsonFile, $Config, $PesterConfiguration, $TestId, $Tag, $Path, [switch]$SkipPack)
+      $OutputHtmlFile, $OutputJsonFile, $Config, $PesterConfiguration, $TestId, $Tag, $Path, $ExcludeTestId, [switch]$SkipPack)
     $script:invocations++
     $parameters = @{} + $PSBoundParameters
     $null = $parameters.Remove('ErrorAction')
+    if ($ExcludeTestId.Count -ne 1 -or $ExcludeTestId[0] -cne 'MT.1060') { throw 'Default drift exclusion was not applied.' }
     $parameters.SkipGraphConnect = $true
     $parameters.SkipPack = $true
     $PesterConfiguration.Output.CIFormat = 'None'

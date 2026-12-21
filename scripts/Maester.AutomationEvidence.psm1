@@ -79,8 +79,7 @@ function Assert-AutomationEvidenceRuntime {
   $version = [System.Management.Automation.SemanticVersion]$PowerShell
   $netVersion = [version]$DotNet
   $stable = [string]::IsNullOrEmpty($version.PreReleaseLabel) -and $version -ge [version]'7.6'
-  $observed = $PowerShell -ceq '7.6.0-preview.5' -and $netVersion.Major -eq 10
-  if ((-not $stable -and -not $observed) -or $netVersion.Major -lt 10) {
+  if (-not $stable -or $netVersion.Major -lt 10) {
     throw 'validation.runtimeInvalid'
   }
 }
@@ -123,6 +122,8 @@ function Get-MaesterEvidenceMinimalContract {
 
 function Assert-ReceiptSelection {
   param($Selection, $Assessment, $CompletedIds, [string[]]$ExpectedIds, [string[]]$ExpectedTags, [string]$ExpectedMode, $MinimalContract)
+  if ($null -eq $ExpectedIds) { $ExpectedIds = @() }
+  if ($null -eq $ExpectedTags) { $ExpectedTags = @() }
   Assert-EvidenceObject $Selection @('Mode', 'RequestedTestIds', 'RequestedTags', 'SelectedTestIds', 'SkippedTestIds')
   if ($Selection.Mode -cnotin @('MinimalEntra', 'ExplicitSelectors', 'BuiltIn')) { throw 'selectionMode' }
   if ($ExpectedMode -and $Selection.Mode -cne $ExpectedMode) { throw 'selectionModeMismatch' }

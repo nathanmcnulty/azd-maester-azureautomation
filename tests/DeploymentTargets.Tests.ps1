@@ -134,6 +134,46 @@ Describe 'Named azd environment access' {
     }
     finally { $env:AZURE_ENV_NAME = $original }
   }
+
+  It 'rejects <label> from the <read> azd target read' -ForEach @(
+    @{ read = 'default'; label = 'an empty environment array'; field = 'AZURE_ENV_NAME'; value = @() }
+    @{ read = 'default'; label = 'a matching singleton environment array'; field = 'AZURE_ENV_NAME'; value = @('maester-test') }
+    @{ read = 'default'; label = 'a boolean environment'; field = 'AZURE_ENV_NAME'; value = $true }
+    @{ read = 'default'; label = 'a missing environment'; field = 'AZURE_ENV_NAME'; value = $null }
+    @{ read = 'default'; label = 'a subscription array'; field = 'AZURE_SUBSCRIPTION_ID'; value = @() }
+    @{ read = 'selected'; label = 'an empty environment array'; field = 'AZURE_ENV_NAME'; value = @() }
+    @{ read = 'selected'; label = 'a matching singleton environment array'; field = 'AZURE_ENV_NAME'; value = @('maester-test') }
+    @{ read = 'selected'; label = 'a missing environment'; field = 'AZURE_ENV_NAME'; value = $null }
+    @{ read = 'selected'; label = 'a mismatched scalar environment'; field = 'AZURE_ENV_NAME'; value = 'other' }
+    @{ read = 'selected'; label = 'an empty subscription array'; field = 'AZURE_SUBSCRIPTION_ID'; value = @() }
+    @{ read = 'selected'; label = 'a matching singleton subscription array'; field = 'AZURE_SUBSCRIPTION_ID'; value = @('11111111-1111-4111-8111-111111111111') }
+    @{ read = 'selected'; label = 'a boolean subscription'; field = 'AZURE_SUBSCRIPTION_ID'; value = $false }
+    @{ read = 'selected'; label = 'a missing subscription'; field = 'AZURE_SUBSCRIPTION_ID'; value = $null }
+    @{ read = 'selected'; label = 'a mismatched scalar subscription'; field = 'AZURE_SUBSCRIPTION_ID'; value = '22222222-2222-4222-8222-222222222222' }
+    @{ read = 'selected'; label = 'an empty resource group array'; field = 'AZURE_RESOURCE_GROUP'; value = @() }
+  ) {
+    $calls = [System.Collections.Generic.List[string]]::new()
+    function azd {
+      $command = $args -join ' '
+      $calls.Add($command)
+      $values = @{ AZURE_ENV_NAME = $environmentName; AZURE_SUBSCRIPTION_ID = $subscriptionId; AZURE_RESOURCE_GROUP = $resourceGroupName }
+      $currentRead = switch -Exact ($command) {
+        'env get-values --output json' { 'default' }
+        "env get-values -e $environmentName --output json" { 'selected' }
+        default { throw 'Unexpected azd command.' }
+      }
+      if ($currentRead -eq $read) {
+        if ($null -eq $value) { $values.Remove($field) }
+        else { $values[$field] = $value }
+      }
+      $global:LASTEXITCODE = 0
+      $values | ConvertTo-Json -Compress
+    }
+    $expected = if ($read -eq 'default') { '*default azd environment*' } else { '*selected Azure subscription/resource group*' }
+    { Get-MaesterDeploymentValues -EnvironmentName $environmentName -SubscriptionId $subscriptionId -ResourceGroupName $resourceGroupName } |
+      Should -Throw $expected
+    $calls.Count | Should -Be $(if ($read -eq 'default') { 1 } else { 2 })
+  }
 }
 
 Describe 'Main Automation account preflight' {

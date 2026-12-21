@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.6
+#Requires -Version 7.6
 param(
   [Parameter(Mandatory = $false)]
   [string]$StorageAccountName,
@@ -39,17 +39,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ConfirmPreference = 'None'
 
-# Azure Automation hosts may not enforce #Requires; validate the host explicitly.
-# Accept stable PowerShell 7.6+ Core on .NET 10+ or the exact observed Automation
-# preview host (7.6.0-preview.5 on .NET 10), rejecting all other prereleases.
-$isStableRuntime = [string]::IsNullOrEmpty($PSVersionTable.PSVersion.PreReleaseLabel) -and
-  $PSVersionTable.PSVersion -ge [version]'7.6'
-$isObservedServiceRuntime = $PSVersionTable.PSVersion.ToString() -ceq '7.6.0-preview.5' -and
-  [Environment]::Version.Major -eq 10
-if ((-not $isStableRuntime -and -not $isObservedServiceRuntime) -or
-    $PSVersionTable.PSEdition -ne 'Core' -or
-    [Environment]::Version.Major -lt 10) {
-  throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+ (stable releases, or exactly 7.6.0-preview.5 on .NET 10). Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+# Automation hosts may not enforce #Requires.
+if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSVersion.PreReleaseLabel -or
+    $PSVersionTable.PSEdition -ne 'Core' -or [Environment]::Version.Major -lt 10) {
+  throw ('The maintained runbook requires stable PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version)
 }
 
 if (-not [string]::IsNullOrWhiteSpace($ValidationJobId)) {
@@ -513,6 +506,14 @@ function Assert-MaesterNativeAssessmentResult {
   }
 
   $result = $results[0]
+  if ($PesterEngineEvidencePath) {
+    $htmlFiles = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($OutputHtmlPath)) -Recurse -Filter '*.html' -File)
+    if ($result.OutputFiles.OutputHtmlFile -isnot [string] -or
+        [IO.Path]::GetFullPath($result.OutputFiles.OutputHtmlFile) -cne $OutputHtmlPath -or
+        $htmlFiles.Count -ne 1 -or $htmlFiles[0].FullName -cne $OutputHtmlPath) {
+      throw 'assessment.reportOutputInvalid'
+    }
+  }
   $parsedResult = ConvertFrom-StrictMaesterReport -Report $result -Source 'pass-through'
 
   $jsonObject = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $OutputJsonPath -Raw) -NoEnumerate -ErrorAction Stop
@@ -534,6 +535,22 @@ function Assert-MaesterNativeAssessmentResult {
   }
   if ([int]$parsedResult.Counts.ErrorCount -gt 0) {
     throw "Maester recorded $($parsedResult.Counts.ErrorCount) test execution errors."
+  }
+  foreach ($row in $parsedResult.Rows.Values) {
+    if ($row.Format -ceq 'Pester') {
+      if (-not $row.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
+      $records = @($row.ErrorRecord | Where-Object { $null -ne $_ })
+      $allowed = switch ($row.Result) {
+        'Failed' { @('PesterAssertionFailed') }
+        'Skipped' { @('PesterTestSkipped', 'PesterTestInconclusive') }
+        'Investigate' { @('PesterAssertionFailed', 'PesterTestSkipped', 'PesterTestInconclusive') }
+        default { @() }
+      }
+      if ($row.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
+      foreach ($record in $records) {
+        if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
+      }
+    }
   }
   $defaultSkippedIds = @()
   if ($DefaultEntraTestIds.Count -gt 0) {
@@ -1312,6 +1329,7 @@ try {
     OutputJsonFile    = $outputJsonPath
     PesterConfiguration = $pesterConfiguration
     Config            = @{}
+    ExcludeTestId      = @('MT.1060')
   }
 
   $defaultEntraIds = @(Get-MaesterDefaultEntraTestIds -AssessmentSelection $AssessmentSelection -TestId $TestId -Tag $Tag `
@@ -1352,11 +1370,17 @@ try {
     Write-Warning 'Invocation-time MailRecipient is disabled for Maester 3.0.0 pending a separately qualified post-gate mail action. No email will be sent.'
   }
 
+  $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   try {
+    [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
     $rawMaesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorAction Continue 2>&1)
   }
   catch {
     throw "Invoke-Maester failed: $($_.Exception.Message)"
+  }
+  finally {
+    $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
+    [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
   }
 
   $enabledWorkloads = [Collections.Generic.List[string]]::new()

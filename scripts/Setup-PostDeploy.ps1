@@ -1,4 +1,5 @@
-﻿[CmdletBinding()]
+#Requires -Version 7.6
+[CmdletBinding()]
 param(
   [Parameter(Mandatory = $false)]
   [string]$SubscriptionId,
@@ -70,9 +71,14 @@ if (-not $TenantId -and $env:AZURE_TENANT_ID) {
   $TenantId = $env:AZURE_TENANT_ID
 }
 
+if ([string]::IsNullOrWhiteSpace($TenantId)) {
+  throw 'TenantId is required. Pass -TenantId or set AZURE_TENANT_ID to the expected tenant.'
+}
+
 $azAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
-if (-not $TenantId) { $TenantId = $azAccount.tenantId }
-$armToken = az account get-access-token --subscription $SubscriptionId --resource https://management.azure.com/ --query accessToken -o tsv
+$TenantId = $azAccount.tenantId
+$armToken = Get-AzCliAccessToken -SubscriptionId $SubscriptionId -TenantId $TenantId -Resource 'https://management.azure.com/'
+if ([string]::IsNullOrWhiteSpace($armToken)) { throw 'ARM token acquisition failed for the validated target.' }
 $armHeaders = @{ Authorization = "Bearer $armToken" }
 if (-not $EnvironmentName) {
   $EnvironmentName = if ($env:AZURE_ENV_NAME) { $env:AZURE_ENV_NAME } else { 'dev' }
@@ -262,6 +268,30 @@ if ($null -ne $existingResourcesValue -and
     (($existingResourcesValue -eq 'true') -ne $existingAutomationResources)) {
   throw 'The live Automation resources differ from the verified preprovision state.'
 }
+$jobScheduleUri = "$expectedAutomationAccountId/jobSchedules/$($jobScheduleId)?api-version=2023-11-01"
+function Get-MaesterExactAssociation {
+  param($Account)
+  $association = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$jobScheduleUri" -Headers $armHeaders
+  Assert-MaesterOwnershipReceiptTarget -ExpectedAccountId $expectedAutomationAccountId -ExpectedPrincipalId $principalId `
+    -ExpectedJobScheduleId $jobScheduleId -Account $Account -JobSchedule $association
+  return $association
+}
+
+$originalExactAssociationProperties = if ($existingAutomationResources) {
+  $association = Get-MaesterExactAssociation -Account $initialAutomationState.Account
+  $exactProperties = ConvertTo-MaesterJobSchedulePropertiesJson $association.properties
+  $listedProperties = $initialAutomationState.Resources.JobSchedule.properties
+  # The list may project saved parameters as null. Preserve the exact GET
+  # separately and require all fields other than projected parameters to agree.
+  $projectedProperties = if ($listedProperties.PSObject.Properties['parameters'] -and $null -eq $listedProperties.parameters) {
+    ConvertTo-MaesterJobSchedulePropertiesJson $association.properties -OmitParameterValues
+  } else { $exactProperties }
+  if ($projectedProperties -cne $originalAssociationProperties) {
+    throw 'The existing Automation association properties changed or disagree with the inventory.'
+  }
+  $exactProperties
+} else { $null }
+
 $runbookContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw
 $armApiVersion = '2024-10-23'
 $expectedRunbookContent = $runbookContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
@@ -321,8 +351,6 @@ else {
   # ──────────────────────────────────────────────
 
   # Never infer Mail.Send from MAIL_RECIPIENT; require explicit IncludeMailSend opt-in.
-  $requireGraphConsentPlan = -not [string]::IsNullOrWhiteSpace($ApprovedGraphPlanHash) -or
-    (ConvertTo-BoolOrDefault -Value $env:MAESTER_REQUIRE_GRAPH_CONSENT_PLAN -Default $true)
   $graphInventory = Get-MaesterGraphRoleInventory -TenantId $TenantId -PrincipalObjectId $principalId -InvokeRequest {
     param($method, $uri, $tenant)
     Invoke-GraphRestRequest -Method $method -Uri $uri -TenantId $tenant
@@ -335,10 +363,10 @@ else {
     -ExistingRoleValues $graphInventory.PreExistingRoleValues `
     -ResourceServicePrincipalId $graphInventory.ResourceServicePrincipalId `
     -ExistingAssignments @($graphInventory.PreExistingAssignments)
-  if ($requireGraphConsentPlan) {
+  if (@($consentPlan.missing).Count -gt 0) {
     Write-Host ($consentPlan | ConvertTo-Json -Depth 10)
-    Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
   }
+  Assert-MaesterGraphConsentApproval -Plan $consentPlan -ApprovedPlanHash $ApprovedGraphPlanHash
 
   $rawPendingIntent = ([string]$deploymentValues['GRAPH_PENDING_APPROLE_INTENT']).Trim()
   $pendingResponseId = ''
@@ -481,7 +509,7 @@ else {
       -PrincipalObjectId $principalId `
       -Plan $consentPlan `
       -ApprovedPlanHash $ApprovedGraphPlanHash `
-      -RequireApproval:$requireGraphConsentPlan `
+      -RequireApproval `
       -ExpectedPreExistingAssignments @($graphInventory.PreExistingAssignments) `
       -InvokeRequest {
         param($method, $uri, $tenant, $body)
@@ -581,7 +609,7 @@ else {
       $exoServicePrincipalDisplayName = $miSp.displayName
 
       $installMsg = "Exchange Online PowerShell is required to grant the managed identity the Exchange RBAC role 'View-Only Configuration'."
-      if (-not (Test-ModuleAvailable -ModuleName 'ExchangeOnlineManagement' -InstallMessage $installMsg)) {
+      if (-not (Maester-SetupHelpers\Test-ModuleAvailable -ModuleName 'ExchangeOnlineManagement' -InstallMessage $installMsg)) {
         throw 'ExchangeOnlineManagement module is not available. Install it and rerun setup with -IncludeExchange.'
       }
 
@@ -600,7 +628,7 @@ else {
         Write-Verbose "Could not resolve tenant initial domain: $($_.Exception.Message)"
       }
 
-      Connect-ExchangeOnlineSilent -Organization $exoOrganization
+      Connect-ExchangeOnlineSilent -Organization $exoOrganization -TenantId $TenantId
 
       try {
         New-ServicePrincipal -AppId $miSp.appId -ObjectId $principalId -DisplayName $miSp.displayName | Out-Null
@@ -1011,6 +1039,10 @@ if ($existingAutomationResources) {
       (ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
     throw 'The existing Automation association or schedule changed before the runtime PATCH.'
   }
+  $beforeRuntimeAssociation = Get-MaesterExactAssociation -Account $beforeRuntimeState.Account
+  if ((ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeAssociation.properties) -cne $originalExactAssociationProperties) {
+    throw 'The existing Automation association properties changed before the runtime PATCH.'
+  }
   Update-MaesterExistingRunbookRuntime -ExpectedAccountId $expectedAutomationAccountId `
     -ExpectedRuntimeName $deploymentValues['automationRuntimeEnvironmentName'] `
     -ExpectedRuntimeVersion $deploymentValues['automationRuntimeEnvironmentVersion'] `
@@ -1053,17 +1085,13 @@ if ($existingAutomationResources -and
   throw 'The existing Automation association properties changed during final inventory readback.'
 }
 $liveAccount = $finalAutomationState.Account
-$jobScheduleUri = "/subscriptions/$SubscriptionId/resourceGroups/$resolvedResourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName/jobSchedules/$jobScheduleId`?api-version=2023-11-01"
 if (-not $existingAutomationResources) {
   $jobScheduleBody = @{ properties = @{ schedule = @{ name = 'maester-weekly-sunday' }; runbook = @{ name = $runbookName } } } | ConvertTo-Json -Depth 5
   Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$jobScheduleUri" -Headers $armHeaders -Body $jobScheduleBody -ContentType 'application/json' | Out-Null
 }
-$verifiedSchedule = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$jobScheduleUri" -Headers $armHeaders
-Assert-MaesterJobScheduleIdentity -ExpectedAccountId $expectedAutomationAccountId -ExpectedJobScheduleId $jobScheduleId -JobSchedule $verifiedSchedule
-Assert-MaesterOwnershipReceiptTarget -ExpectedAccountId $expectedAutomationAccountId -ExpectedPrincipalId $principalId `
-  -ExpectedJobScheduleId $jobScheduleId -Account $liveAccount -JobSchedule $verifiedSchedule
+$verifiedSchedule = Get-MaesterExactAssociation -Account $liveAccount
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties) -cne $originalAssociationProperties) {
+    (ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties) -cne $originalExactAssociationProperties) {
   throw 'The existing Automation association properties changed during postdeployment.'
 }
 # Preserve existing receipts exactly; explicit adoption records a receipt only

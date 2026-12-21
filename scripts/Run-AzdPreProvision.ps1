@@ -1,3 +1,4 @@
+#Requires -Version 7.6
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $false)]
@@ -27,16 +28,27 @@ if (($SubscriptionId -and $ambientValues['AZURE_SUBSCRIPTION_ID'] -ine $Subscrip
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvision.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-Helpers.psm1') -Force
 
-$location = $env:AZURE_LOCATION
 if (-not $SubscriptionId) { $SubscriptionId = [string]$ambientValues['AZURE_SUBSCRIPTION_ID'] }
+if (-not $TenantId) { $TenantId = [string]$ambientValues['AZURE_TENANT_ID'] }
+if ([string]::IsNullOrWhiteSpace($TenantId)) { throw 'The selected azd environment must specify AZURE_TENANT_ID.' }
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
+$selectedValues = Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '-e', $EnvironmentName, '--output', 'json') `
+  -FailureMessage 'Could not verify the selected azd environment before the preprovision wizard.'
+if (-not $SubscriptionId -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
+    $selectedValues['AZURE_TENANT_ID'] -ine $TenantId) {
+  throw 'The selected azd environment differs from the verified Azure target.'
+}
+Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId | Out-Null
+
+$location = $env:AZURE_LOCATION
 
 function Invoke-MaesterSelectedPreprovisionWizard {
   Invoke-MaesterPreProvision -SolutionName 'automation-account' -SubscriptionId $SubscriptionId `
     -TenantId $TenantId -Location $location | Out-Host
   Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-  $values = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-  if ($LASTEXITCODE -ne 0 -or -not $values -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName -or
-      $values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
+  $values = Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '-e', $EnvironmentName, '--output', 'json') `
+    -FailureMessage 'Could not verify the selected azd environment after the preprovision wizard.'
+  if ($values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
       ($env:AZURE_SUBSCRIPTION_ID -and $values['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
       ($env:AZURE_TENANT_ID -and $values['AZURE_TENANT_ID'] -ine $env:AZURE_TENANT_ID) -or
       ($TenantId -and $values['AZURE_TENANT_ID'] -ine $TenantId)) {
@@ -45,7 +57,6 @@ function Invoke-MaesterSelectedPreprovisionWizard {
   return $values
 }
 
-$selectedValues = $ambientValues
 $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($rgName)) {
   # Match the vendored wizard's Get-LocationOrDefault and resource-group
@@ -54,9 +65,6 @@ if ([string]::IsNullOrWhiteSpace($rgName)) {
   if ([string]::IsNullOrWhiteSpace($location)) { $location = 'eastus2' }
   $normalizedLocation = ($location -replace '\s+', '').ToLower()
   $rgName = "rg-$($EnvironmentName.ToLower())-$normalizedLocation"
-}
-if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
-  throw 'The selected azd environment has no matching subscription.'
 }
 if ([string]::IsNullOrWhiteSpace($location)) { $location = [string]$selectedValues['AZURE_LOCATION'] }
 $aaName = "aa-$($EnvironmentName.ToLower())"

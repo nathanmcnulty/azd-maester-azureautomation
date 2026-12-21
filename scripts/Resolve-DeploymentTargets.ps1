@@ -1,6 +1,23 @@
+#Requires -Version 7.6
 . (Join-Path $PSScriptRoot 'PreservationMetadata.ps1')
 . (Join-Path $PSScriptRoot 'JobScheduleOwnership.ps1')
 . (Join-Path $PSScriptRoot 'Resolve-AutomationStorageTarget.ps1')
+
+function Read-MaesterAzdEnvironmentValues {
+  param([string]$EnvironmentName, [string[]]$AzdArguments, [string]$FailureMessage)
+
+  $values = & azd @AzdArguments | ConvertFrom-Json -AsHashtable -NoEnumerate
+  if ($LASTEXITCODE -ne 0 -or $values -isnot [System.Collections.IDictionary] -or
+      $values['AZURE_ENV_NAME'] -isnot [string] -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName) {
+    throw $FailureMessage
+  }
+  foreach ($name in @('AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP')) {
+    if ($values.Contains($name) -and $values[$name] -isnot [string]) {
+      throw "${FailureMessage} $name must be a scalar string."
+    }
+  }
+  return $values
+}
 
 function Assert-MaesterAzdEnvironmentContext {
   [CmdletBinding()]
@@ -9,11 +26,8 @@ function Assert-MaesterAzdEnvironmentContext {
   if ($env:AZURE_ENV_NAME -and $env:AZURE_ENV_NAME -ine $EnvironmentName) {
     throw 'The process Azure environment differs from the requested azd environment.'
   }
-  $defaultValues = & azd env get-values --output json | ConvertFrom-Json -AsHashtable
-  if ($LASTEXITCODE -ne 0 -or -not $defaultValues -or $defaultValues['AZURE_ENV_NAME'] -ine $EnvironmentName) {
-    throw 'The default azd environment differs from the requested environment.'
-  }
-  return $defaultValues
+  Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '--output', 'json') `
+    -FailureMessage 'The default azd environment differs from the requested environment.'
 }
 
 function Get-MaesterDeploymentValues {
@@ -21,11 +35,12 @@ function Get-MaesterDeploymentValues {
   param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroupName)
 
   Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-  $values = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-  if ($LASTEXITCODE -ne 0 -or -not $values -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName -or
-      $values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
+  $failureMessage = 'The requested azd environment and selected Azure subscription/resource group could not be verified.'
+  $values = Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '-e', $EnvironmentName, '--output', 'json') `
+    -FailureMessage $failureMessage
+  if ($values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
       ($values['AZURE_RESOURCE_GROUP'] -and $values['AZURE_RESOURCE_GROUP'] -ine $ResourceGroupName)) {
-    throw 'The requested azd environment and selected Azure subscription/resource group could not be verified.'
+    throw $failureMessage
   }
   return $values
 }

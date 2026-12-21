@@ -6,7 +6,7 @@ This opt-in draft qualifies Maester **3.0.0** with Pester **6.2.0** on PowerShel
 
 - **Maester 3.0.0** Gallery `.nupkg` SHA-256: `56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10` ([PowerShell Gallery](https://www.powershellgallery.com/packages/Maester/3.0.0), [upstream release](https://github.com/maester365/maester/releases/tag/3.0.0)).
 - **Pester 6.2.0**: The candidate locks it in the runtime package and runbook byte verifier (7 core packages plus optional Exchange and Teams).
-- **7.6 / .NET 10 host gate**: The runbook enforces PowerShell Core `7.6+` stable on `.NET 10+`, or the exact observed Azure Automation preview host `7.6.0-preview.5` on `.NET 10`, failing closed with observed host versions on any other runtime.
+- **7.6 / .NET 10 host gate**: The runbook enforces PowerShell Core `7.6+` stable on `.NET 10+`, failing closed with observed host versions on any other runtime.
 
 ## Changed behavior vs. 2.2.0
 
