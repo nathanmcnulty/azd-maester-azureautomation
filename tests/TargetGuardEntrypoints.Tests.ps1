@@ -51,7 +51,8 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       Values = @{ AZURE_ENV_NAME = 'guard'; AZURE_SUBSCRIPTION_ID = $script:guardSub; AZURE_TENANT_ID = $script:guardTenant; AZURE_RESOURCE_GROUP = 'rg-guard'; AZURE_LOCATION = 'westus2' }
       Cli = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[string]]::new()
       Headers = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); Connects = [Collections.Generic.List[object]]::new()
-      DisableTargetAfterArmToken = $false
+      DisableTargetAfterArmToken = $false; SourceFault = ''
+      RunbookContent = Get-Content (Join-Path $script:guardRepo 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
       JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
     }
     function global:az {
@@ -93,7 +94,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       throw "Offline tripwire: unexpected azd call $args"
     }
     function global:Invoke-RestMethod {
-      param($Method, $Uri, $Headers, $Body, $ContentType, [switch]$SkipHttpErrorCheck, $StatusCodeVariable)
+      param($Method, $Uri, $Headers, $Body, $ContentType, [switch]$SkipHttpErrorCheck, $StatusCodeVariable, $MaximumRedirection, $TimeoutSec)
       $f = $global:targetGuard
       $f.Headers.Add([string]$Headers.Authorization)
       if ($Method -ne 'GET') {
@@ -122,6 +123,22 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         if ($path -match '/runbooks/maester-runbook/content$') { return $f.Published }
         if ($path -match '/runbooks/maester-runbook$') { return [pscustomobject]@{ properties = @{ state = 'Published' } } }
         if ($path -eq "https://management.azure.com$($f.Job.id)") { return $f.Job }
+      }
+      if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook\?') {
+        $id = "$($f.Metadata.id)/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/runbooks/maester-runbook"
+        if ($f.SourceFault -eq 'foreign metadata') { $id += '-other' }
+        return [pscustomobject]@{ id = $id; type = 'Microsoft.Automation/automationAccounts/runbooks'; properties = @{ state = 'Published'; runbookType = 'PowerShell' } }
+      }
+      if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook/content\?') {
+        if ($f.SourceFault -eq 'unavailable preflight') { throw 'Synthetic missing published content' }
+        if ($f.SourceFault -eq 'older published source') { return '# no runtime-only contract' }
+        if ($f.SourceFault -eq 'disabled after source') { $f.Metadata.state = 'Disabled' }
+        return $f.RunbookContent
+      }
+      if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/runbookContent\?') {
+        if ($f.SourceFault -eq 'unavailable job snapshot') { throw 'Synthetic missing job snapshot' }
+        if ($f.SourceFault -eq 'different job source') { return '# different executable' }
+        return $f.RunbookContent
       }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') { return [pscustomobject]@{ value = @() } }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+\?') { return [pscustomobject]@{ properties = @{ status = $f.JobStatus; exception = $f.JobException } } }
@@ -217,8 +234,24 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $f.Cli[2] | Should -Match "^account get-access-token .*--subscription $script:guardSub"
     $f.Cli[3] | Should -Match "^rest .*management.azure.com/subscriptions/${script:guardSub}\?"
     $f.Writes.Count | Should -Be 0
-    $f.Reads.Count | Should -Be 0
+    $f.Reads.Count | Should -Be 2
     $f.JobBodies.Count | Should -Be 0
+  }
+
+  It 'requires exact source through the actual runtime-only caller with <Fault>' -ForEach @(
+    @{ Fault = 'foreign metadata'; Expected = '*publishedRunbookInvalid*'; Submit = $false }
+    @{ Fault = 'unavailable preflight'; Expected = '*publishedContentUnavailable*'; Submit = $false }
+    @{ Fault = 'older published source'; Expected = '*publishedContentMismatch*'; Submit = $false }
+    @{ Fault = 'disabled after source'; Expected = '*Enabled*'; Submit = $false }
+    @{ Fault = 'different job source'; Expected = '*jobContentMismatch*'; Submit = $true }
+    @{ Fault = 'unavailable job snapshot'; Expected = '*jobContentUnavailable*'; Submit = $true }
+  ) {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.SourceFault = $Fault
+    { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw $Expected
+    $f.JobBodies.Count | Should -Be ([int]$Submit)
+    @($f.Reads | Where-Object { $_ -match '/jobs/[^/]+/runbookContent' }).Count | Should -Be ([int]$Submit)
   }
 
   It 'serializes the actual job parameter contract for <Mode>' -ForEach @(@{ Mode = 'default' }, @{ Mode = 'enabled' }, @{ Mode = 'explicit false' }) {
