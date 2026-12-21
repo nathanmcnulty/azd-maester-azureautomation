@@ -486,6 +486,7 @@ $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
+  # Capture emitted errors. ErrorVariable also captures handled Pester assertions.
   $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
 }
 catch {
@@ -513,14 +514,13 @@ $tests = @($assessment.Tests)
 if ($tests.Count -ne $assessment.TotalCount -or ($assessment.PassedCount + $assessment.FailedCount) -le 0) {
   throw 'assessment.countMismatch'
 }
+$classified = 0
 foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
-  if ($assessment.($state + 'Count') -ne @($tests | Where-Object Result -CEQ $state).Count) {
-    throw 'assessment.countMismatch'
-  }
+  $count = @($tests | Where-Object Result -CEQ $state).Count
+  if ($assessment.($state + 'Count') -ne $count) { throw 'assessment.countMismatch' }
+  $classified += $count
 }
-if (@($tests | Where-Object { $_.Result -cnotin @('Passed','Failed','Error','Investigate','Skipped','NotRun') }).Count -gt 0) {
-  throw 'assessment.resultInvalid'
-}
+if ($classified -ne $tests.Count) { throw 'assessment.resultInvalid' }
 if ($assessment.ErrorCount -gt 0) { throw 'assessment.maesterErrors' }
 foreach ($test in $tests) {
   if (-not $test.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
