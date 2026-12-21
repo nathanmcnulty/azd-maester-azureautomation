@@ -98,6 +98,7 @@ function Invoke-Maester {
   $result | Add-Member OutputFiles ([pscustomobject]@{ OutputHtmlFile = $reportPath })
   if ($Mode -ne 'no-report') { Set-Content $reportPath '<html>private policy findings</html>' }
   if ($Mode -eq 'wrong-report') { $result.OutputFiles.OutputHtmlFile = Join-Path $OutputFolder 'older.html'; Set-Content $result.OutputFiles.OutputHtmlFile '<html>older</html>' }
+  if ($Mode -eq 'ambiguous-report') { Set-Content (Join-Path $OutputFolder 'other.html') '<html>another report</html>' }
   if ($Mode -eq 'stale-html-only') { return 'old success text' }
   if ($Mode -eq 'duplicate-result') { Write-Output $result }
   if ($Mode -eq 'zero') { $result.Tests=@(); $result.TotalCount=0; $result.PassedCount=0; $result.FailedCount=0; $result.SkippedCount=0; $result.NotRunCount=0 }

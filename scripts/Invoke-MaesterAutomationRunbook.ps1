@@ -334,6 +334,9 @@ function Get-MaesterAssessmentEvidence {
       ($junit.failures + $junit.disabled) -gt $junit.tests) { throw 'assessment.junitCountMismatch' }
   if ([string]::IsNullOrWhiteSpace($result.OutputFiles.OutputHtmlFile) -or [IO.Path]::GetFullPath($result.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($ReportPath)) { throw 'assessment.reportMismatch' }
   if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf) -or (Get-Item -LiteralPath $ReportPath).Length -le 0) { throw 'assessment.reportMissing' }
+  if (@(Get-ChildItem -LiteralPath (Split-Path -Parent $ReportPath) -Recurse -Filter '*.html' -File).Count -ne 1) {
+    throw 'assessment.reportOutputInvalid'
+  }
   [ordered]@{
     Outcome = 'Completed'; Counts = $counts; CoreCases = $core
     JunitErrors = $junit.errors; JunitTests = $junit.tests
@@ -595,6 +598,9 @@ Write-Output 'Using verified Maester tests.'
 Write-Output "Running Invoke-Maester assessment."
 $outputHtmlPath = Join-Path $tempRoot 'assessment.html'
 $junitPath = Join-Path $tempRoot 'pester-junit.xml'
+if ((Test-Path -LiteralPath $junitPath) -or (Test-Path -LiteralPath $outputHtmlPath)) {
+  throw 'assessment.outputAlreadyExists'
+}
 
 $pesterConfig = [PesterConfiguration]@{
   Run = @{

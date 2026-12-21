@@ -72,6 +72,8 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
   }
   It 'keeps the last good report when Graph failures are present in <Mode>' -ForEach @(
     @{ Mode = 'maester-error'; Expected = 'assessment.maesterErrors' },
+    @{ Mode = 'engine-error'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' },
     @{ Mode = 'graph-incomplete'; Expected = 'assessment.unclassifiedFailure' },
     @{ Mode = 'graph-nonterminating'; Expected = 'assessment.invocationErrors' }
   ) {
