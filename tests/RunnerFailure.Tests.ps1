@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Continue'
 $maesterInvokeParameters = @{}
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $testsPath = $tempRoot
+function Copy-MaesterRecommendationSuite { param($SourcePath,$StageRoot); $SourcePath }
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
@@ -46,7 +47,7 @@ function Invoke-Maester {
     }
     $null = New-Item -ItemType Directory -Path $testDirectory -Force
     $recommendationsTest = Join-Path $testDirectory 'Test-EntraRecommendations.Tests.ps1'
-    $line = if ($env:RUNNER_TEST_MODE -eq 'recommendation-empty') { 11 } else { 3 }
+    $line = if ($env:RUNNER_TEST_MODE -eq 'recommendation-empty') { 11 } else { 13 }
     $failure = if ($line -eq 11) { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
       else { 'throw [Net.Http.HttpRequestException]::new("Denied synthetic request", $null, [Net.HttpStatusCode]::Unauthorized)' }
     Set-Content -LiteralPath $recommendationsTest -Value (@('# Fixture') * ($line - 1) + $failure)
