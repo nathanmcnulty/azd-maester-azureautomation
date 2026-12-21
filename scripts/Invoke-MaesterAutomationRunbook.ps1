@@ -121,6 +121,45 @@ function Get-PlainToken {
   finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ssPtr) }
 }
 
+function New-MaesterMailClaim {
+  param([string]$AccountName, [string]$Container)
+
+  $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
+  $jobId = [guid]::Empty
+  if (-not $metadata -or -not $metadata.JobId -or
+      -not [guid]::TryParse([string]$metadata.JobId.Guid, [ref]$jobId) -or $jobId -eq [guid]::Empty) {
+    throw 'assessment.mailJobIdUnavailable'
+  }
+  if ($AccountName -cnotmatch '^[a-z0-9]{3,24}$' -or
+      $Container -cnotmatch '^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,61}[a-z0-9]$') {
+    throw 'assessment.mailClaimStorageUnavailable'
+  }
+
+  $claimPath = "https://$AccountName.blob.core.windows.net/$Container/mail-claims/azure-automation/$($jobId.ToString('D')).json"
+  try {
+    $headers = @{
+      Authorization = 'Bearer ' + (Get-PlainToken -ResourceUrl 'https://storage.azure.com/')
+      'x-ms-version' = '2023-11-03'
+    }
+    $createHeaders = $headers.Clone()
+    $createHeaders['If-None-Match'] = '*'
+    $createHeaders['x-ms-blob-type'] = 'BlockBlob'
+    $createHeaders['x-ms-meta-maesterclaim'] = 'v1'
+    $created = Invoke-WebRequest -Method Put -Uri $claimPath -Headers $createHeaders -ContentType 'application/json' -Body '{"schemaVersion":1,"state":"reserved"}' -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    if ($created.StatusCode -eq 201) { return $true }
+    $errorCode = @($created.Headers['x-ms-error-code'])[0]
+    if (($created.StatusCode -eq 412 -and $errorCode -ceq 'ConditionNotMet') -or
+        ($created.StatusCode -eq 409 -and $errorCode -ceq 'BlobAlreadyExists')) {
+      $existing = Invoke-WebRequest -Method Head -Uri $claimPath -Headers $headers -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+      if ($existing.StatusCode -eq 200 -and @($existing.Headers['x-ms-meta-maesterclaim'])[0] -ceq 'v1') {
+        return $false
+      }
+    }
+  }
+  catch { throw 'assessment.mailClaimUnverified' }
+  throw 'assessment.mailClaimUnverified'
+}
+
 function Set-BlobContent {
   param(
     [Parameter(Mandatory = $true)][string]$AccountName,
@@ -476,12 +515,6 @@ $maesterInvokeParameters = @{
   PesterConfiguration = $pesterConfig
 }
 
-if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  $maesterInvokeParameters['MailRecipient'] = $MailRecipient
-  $maesterInvokeParameters['MailUserId'] = $MailRecipient
-  Write-Output "Email notifications enabled for recipient: $MailRecipient"
-}
-
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
@@ -548,6 +581,22 @@ else {
 }
 
 Write-Output "Maester run completed. Report generated successfully."
+
+if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
+  if (New-MaesterMailClaim -AccountName $StorageAccountName -Container $DashboardContainer) {
+    try {
+      $mailOutput = @(Maester\Send-MtMail -MaesterResults $assessment -Recipient $MailRecipient -UserId $MailRecipient -ErrorAction Continue 2>&1)
+    }
+    catch { throw 'assessment.mailDispatchFailed' }
+    if (@($mailOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
+      throw 'assessment.mailDispatchErrors'
+    }
+    Write-Output 'Maester mail invocation completed. Delivery remains unverified.'
+  }
+  else {
+    Write-Output 'Maester mail claim already exists. Delivery remains unverified.'
+  }
+}
 
 # ──────────────────────────────────────────────
 # Upload results to storage

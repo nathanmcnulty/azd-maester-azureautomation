@@ -1,6 +1,8 @@
 Describe 'Maester runner result boundary' {
   AfterAll {
-    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD') {
+    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD',
+                       'RUNNER_TEST_MAIL_PARAMETER', 'RUNNER_TEST_MAIL_VARIABLE', 'RUNNER_TEST_MAIL_TRANSPORT',
+                       'RUNNER_TEST_MAIL_JOB_ID', 'RUNNER_TEST_CLAIM_ROOT', 'RUNNER_TEST_CLAIM_FAILURE') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
@@ -12,6 +14,14 @@ Describe 'Maester runner result boundary' {
     $end = $source.IndexOf('# Publish to web app', $start)
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
+    $mailStart = $source.IndexOf('if (-not $MailRecipient) {')
+    $mailEnd = $source.IndexOf('$tempRoot =', $mailStart)
+    if ($mailStart -lt 0 -or $mailEnd -le $mailStart) { throw 'Could not isolate the production mail fallback.' }
+    $mailFallback = $source.Substring($mailStart, $mailEnd - $mailStart)
+    $claimStart = $source.IndexOf('function New-MaesterMailClaim {')
+    $claimEnd = $source.IndexOf('function Set-BlobContent {', $claimStart)
+    if ($claimStart -lt 0 -or $claimEnd -le $claimStart) { throw 'Could not isolate the production mail claim.' }
+    $mailClaim = $source.Substring($claimStart, $claimEnd - $claimStart)
     $harness = @'
 Import-Module Pester -RequiredVersion 6.2.0
 $ErrorActionPreference = 'Continue'
@@ -20,12 +30,40 @@ $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
+$MailRecipient = $env:RUNNER_TEST_MAIL_PARAMETER
+if ($env:RUNNER_TEST_MAIL_JOB_ID) {
+  $PSPrivateMetadata = @{ JobId = [pscustomobject]@{ Guid = $env:RUNNER_TEST_MAIL_JOB_ID } }
+}
 $latestPath = Join-Path $tempRoot 'latest.blob'
 Set-Content -LiteralPath $latestPath -Value '<html>last good assessment</html>'
 function Write-Step { param([string] $Message) }
+function Get-AutomationVariable {
+  param([string]$Name)
+  if ($Name -cne 'MailRecipient') { throw 'Unexpected Automation variable.' }
+  $env:RUNNER_TEST_MAIL_VARIABLE
+}
+Import-Module (New-Module -Name Maester -ScriptBlock {
+  function Send-MtMail {
+    [CmdletBinding()]
+    param($MaesterResults, [string[]]$Recipient, [string]$UserId, [string]$TestResultsUri)
+    [ordered]@{
+      Recipient = $Recipient
+      UserId = $UserId
+      UriWasBound = $PSBoundParameters.ContainsKey('TestResultsUri')
+      FailedCount = $MaesterResults.FailedCount
+    } | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts')
+    if ($env:RUNNER_TEST_MAIL_TRANSPORT -ceq 'error') { Write-Error 'private mail transport fault' }
+    if ($env:RUNNER_TEST_MAIL_TRANSPORT -ceq 'unknown') { throw 'private response loss after dispatch' }
+  }
+  Export-ModuleMember -Function Send-MtMail
+})
 function Invoke-Maester {
   [CmdletBinding()]
-  param($Path,$OutputFolder,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration)
+  param($Path,$OutputFolder,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration,
+        $MailRecipient,$MailUserId)
+  if ($PSBoundParameters.ContainsKey('MailRecipient') -or $PSBoundParameters.ContainsKey('MailUserId')) {
+    throw 'Inline mail arguments reached the assessment.'
+  }
   if ($DisableTelemetry) {
     New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
   }
@@ -61,6 +99,36 @@ function Invoke-Maester {
   }
 }
 function Get-PlainToken { 'test-token' }
+function Invoke-WebRequest {
+  [CmdletBinding()]
+  param($Method,$Uri,$Headers,$ContentType,$Body,[switch]$SkipHttpErrorCheck,$MaximumRedirection,$MaximumRetryCount,$TimeoutSec)
+  if ($Uri -cnotmatch '^https://testaccount\.blob\.core\.windows\.net/latest/mail-claims/azure-automation/(?<Job>[0-9a-f-]+)\.json$' -or
+      $Headers.Authorization -cne 'Bearer test-token' -or $MaximumRedirection -ne 0 -or $MaximumRetryCount -ne 0) {
+    throw 'Unexpected claim transport.'
+  }
+  $claimRoot = if ($env:RUNNER_TEST_CLAIM_ROOT) { $env:RUNNER_TEST_CLAIM_ROOT } else { $env:RUNNER_TEST_TEMP_ROOT }
+  $path = Join-Path $claimRoot "$($Matches.Job).claim"
+  if ($Method -ceq 'Head') {
+    if (-not (Test-Path -LiteralPath $path)) { return @{ StatusCode = 404; Headers = @{} } }
+    return @{ StatusCode = 200; Headers = @{ 'x-ms-meta-maesterclaim' = 'v1' } }
+  }
+  if ($Method -cne 'Put' -or $Headers['If-None-Match'] -cne '*' -or $Headers['x-ms-meta-maesterclaim'] -cne 'v1') {
+    throw 'Expected a create-only claim.'
+  }
+  if ($env:RUNNER_TEST_CLAIM_FAILURE -ceq 'denied') { return @{ StatusCode = 403; Headers = @{} } }
+  try { $created = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write) }
+  catch [IO.IOException] {
+    if (-not (Test-Path -LiteralPath $path)) { throw }
+    return @{ StatusCode = 412; Headers = @{ 'x-ms-error-code' = 'ConditionNotMet' } }
+  }
+  try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+    $created.Write($bytes, 0, $bytes.Length)
+  }
+  finally { $created.Dispose() }
+  if ($env:RUNNER_TEST_CLAIM_FAILURE -ceq 'unknown') { throw 'mocked claim response lost' }
+  return @{ StatusCode = 201; Headers = @{} }
+}
 function Compress-GzipFile { param($InputPath, $OutputPath) }
 function Set-BlobContent {
   param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
@@ -70,7 +138,7 @@ function Set-BlobContent {
     Copy-Item -LiteralPath $SourcePath -Destination $latestPath
   }
 }
-'@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
+'@ + "`n" + $mailClaim + "`n" + $mailFallback + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
     $harnessPath = Join-Path $TestDrive 'runner-harness.ps1'
     Set-Content -LiteralPath $harnessPath -Value $harness
   }
@@ -131,6 +199,169 @@ function Set-BlobContent {
     (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
       Should -BeExactly '<html>security finding</html>'
     Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
+  }
+
+  It 'keeps optional mail out of the assessment and makes one sender call for <Name>' -ForEach @(
+    @{ Name = 'explicit recipient'; Explicit = 'explicit@example.invalid'; Fallback = 'fallback@example.invalid'; Expected = 'explicit@example.invalid' },
+    @{ Name = 'Automation variable recipient'; Explicit = ''; Fallback = 'fallback@example.invalid'; Expected = 'fallback@example.invalid' },
+    @{ Name = 'unset recipient'; Explicit = ''; Fallback = ''; Expected = '' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = 'testaccount'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $env:RUNNER_TEST_MAIL_PARAMETER = $Explicit
+    $env:RUNNER_TEST_MAIL_VARIABLE = $Fallback
+    $env:RUNNER_TEST_MAIL_TRANSPORT = ''
+    $env:RUNNER_TEST_MAIL_JOB_ID = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'
+    try {
+      New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+      $attempts = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts'
+      if ($Expected) {
+        $lines = @(Get-Content -LiteralPath $attempts)
+        $lines.Count | Should -Be 1
+        $attempt = ConvertFrom-Json $lines[0]
+        $attempt.Recipient | Should -Be @($Expected)
+        $attempt.UserId | Should -BeExactly $Expected
+        $attempt.UriWasBound | Should -BeFalse
+        $attempt.FailedCount | Should -Be 1
+        ($output -join "`n") | Should -Match 'Delivery remains unverified'
+      }
+      else {
+        Test-Path -LiteralPath $attempts | Should -BeFalse
+        @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.claim').Count | Should -Be 0
+      }
+      ($output -join "`n") | Should -Not -Match '@example\.invalid'
+    }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_VARIABLE = $null
+      $env:RUNNER_TEST_MAIL_TRANSPORT = $null
+      $env:RUNNER_TEST_MAIL_JOB_ID = $null
+    }
+  }
+
+  It 'does not send mail when the structured assessment contains a provider error' {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'mail-assessment-error'
+    $env:RUNNER_TEST_MODE = 'graph-report-error'
+    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_MAIL_PARAMETER = 'test@example.invalid'
+    try {
+      New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 1
+      ($output -join "`n") | Should -Match 'assessment.maesterErrors'
+      Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts') | Should -BeFalse
+    }
+    finally { $env:RUNNER_TEST_MAIL_PARAMETER = $null }
+  }
+
+  It 'does not retry the exported mail command after <Transport> dispatch' -ForEach @(
+    @{ Transport = 'error'; Failure = 'assessment.mailDispatchErrors' },
+    @{ Transport = 'unknown'; Failure = 'assessment.mailDispatchFailed' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "mail-$Transport"
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = 'testaccount'
+    $env:RUNNER_TEST_MAIL_PARAMETER = 'test@example.invalid'
+    $env:RUNNER_TEST_MAIL_TRANSPORT = $Transport
+    $env:RUNNER_TEST_MAIL_JOB_ID = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'
+    try {
+      New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 1
+      ($output -join "`n") | Should -Match ([regex]::Escape($Failure))
+      ($output -join "`n") | Should -Not -Match 'Delivery remains unverified|private mail transport|private response loss'
+      @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts')).Count | Should -Be 1
+      Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
+    }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_TRANSPORT = $null
+      $env:RUNNER_TEST_MAIL_JOB_ID = $null
+    }
+  }
+
+  It 'deduplicates a lost mail response across fresh processes for the same Automation job ID' {
+    $env:RUNNER_TEST_CLAIM_ROOT = Join-Path $TestDrive 'shared-claims'
+    $first = Join-Path $TestDrive 'first-send'
+    $replay = Join-Path $TestDrive 'same-job-replay'
+    $different = Join-Path $TestDrive 'different-schedule-job'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_CLAIM_ROOT,$first,$replay,$different | Out-Null
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = 'testaccount'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $env:RUNNER_TEST_MAIL_PARAMETER = 'test@example.invalid'
+    try {
+      $env:RUNNER_TEST_MAIL_JOB_ID = '11fa93fa-c7f2-4a2f-8446-84af362a60b9'
+      $env:RUNNER_TEST_TEMP_ROOT = $first
+      $env:RUNNER_TEST_MAIL_TRANSPORT = 'unknown'
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 1
+      ($output -join "`n") | Should -Match 'assessment.mailDispatchFailed'
+      @(Get-Content -LiteralPath (Join-Path $first 'mail-attempts')).Count | Should -Be 1
+
+      $env:RUNNER_TEST_TEMP_ROOT = $replay
+      $env:RUNNER_TEST_MAIL_TRANSPORT = ''
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+      ($output -join "`n") | Should -Match 'claim already exists. Delivery remains unverified'
+      Test-Path -LiteralPath (Join-Path $replay 'mail-attempts') | Should -BeFalse
+
+      $env:RUNNER_TEST_MAIL_JOB_ID = '22ae9e46-ef1d-4493-a2b7-b871476e43ed'
+      $env:RUNNER_TEST_TEMP_ROOT = $different
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+      @(Get-Content -LiteralPath (Join-Path $different 'mail-attempts')).Count | Should -Be 1
+      @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_CLAIM_ROOT -Filter '*.claim').Count | Should -Be 2
+    }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_TRANSPORT = $null
+      $env:RUNNER_TEST_MAIL_JOB_ID = $null
+      $env:RUNNER_TEST_CLAIM_ROOT = $null
+    }
+  }
+
+  It 'does not send when the mail claim is <Mode>' -ForEach @(
+    @{ Mode = 'denied'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 0 },
+    @{ Mode = 'unknown'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
+    @{ Mode = 'without-job-id'; JobId = ''; Storage = 'testaccount'; Expected = 'assessment.mailJobIdUnavailable'; ClaimCount = 0 },
+    @{ Mode = 'without-storage'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = ''; Expected = 'assessment.mailClaimStorageUnavailable'; ClaimCount = 0 }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "claim-$Mode"
+    $env:RUNNER_TEST_MODE = 'result'
+    $env:RUNNER_TEST_STORAGE = $Storage
+    $env:RUNNER_TEST_MAIL_PARAMETER = 'test@example.invalid'
+    $env:RUNNER_TEST_MAIL_JOB_ID = $JobId
+    $env:RUNNER_TEST_CLAIM_FAILURE = $Mode
+    try {
+      New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be 1
+      ($output -join "`n") | Should -Match ([regex]::Escape($Expected))
+      Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts') | Should -BeFalse
+      @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.claim').Count | Should -Be $ClaimCount
+      if ($Mode -eq 'unknown') {
+        $env:RUNNER_TEST_CLAIM_ROOT = $env:RUNNER_TEST_TEMP_ROOT
+        $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'unknown-claim-replay'
+        $env:RUNNER_TEST_CLAIM_FAILURE = $null
+        New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
+        $output = & pwsh -NoProfile -File $harnessPath 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+        ($output -join "`n") | Should -Match 'claim already exists. Delivery remains unverified'
+        Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'mail-attempts') | Should -BeFalse
+        @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_CLAIM_ROOT -Filter '*.claim').Count | Should -Be 1
+      }
+    }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_JOB_ID = $null
+      $env:RUNNER_TEST_CLAIM_FAILURE = $null
+      $env:RUNNER_TEST_CLAIM_ROOT = $null
+    }
   }
 
   It 'exits nonzero when publishing the latest report fails' {

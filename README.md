@@ -35,6 +35,13 @@ During interactive `azd up`, the preprovision wizard prompts for:
 
 For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is set, `preup` creates it automatically when missing.
 
+Optional mail runs after assessment health is verified. The runbook uses the
+Automation job ID to create a private claim in the latest report container
+before calling Maester's sender. The default archive lifecycle excludes these
+claims. A run that loses the claim response or stops after reserving it can miss
+the mail. Replays of that Automation job keep the claim and skip the sender.
+Delivery and any retries inside the Graph SDK remain unverified.
+
 ## Advanced options (optional)
 
 You can optionally enable additional data collection/connectivity for Maester by enabling one or more include options in the `azd up` wizard.
