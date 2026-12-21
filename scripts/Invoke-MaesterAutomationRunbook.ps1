@@ -472,6 +472,7 @@ $maesterInvokeParameters = @{
   OutputFolder        = $tempRoot
   NonInteractive      = $true
   DisableTelemetry    = $true
+  PassThru            = $true
   PesterConfiguration = $pesterConfig
 }
 
@@ -485,7 +486,8 @@ $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
-  Invoke-Maester @maesterInvokeParameters
+  $invocationErrors = @()
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorVariable invocationErrors)
 }
 catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
@@ -498,6 +500,40 @@ finally {
     $previousDriftRoot
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
+}
+if ($invocationErrors.Count -gt 0) { throw 'assessment.invocationErrors' }
+
+# Maester can leave an HTML report even when its test run is incomplete.
+$assessments = @($maesterOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
+if ($assessments.Count -ne 1) { throw 'assessment.resultMissingOrAmbiguous' }
+$assessment = $assessments[0]
+if ($assessment.EndOfJson -cne 'EndOfJson' -or [string]$assessment.CurrentVersion -cne '2.2.0') { throw 'assessment.resultInvalid' }
+$tests = @($assessment.Tests)
+if ($tests.Count -ne $assessment.TotalCount -or ($assessment.PassedCount + $assessment.FailedCount) -le 0) {
+  throw 'assessment.countMismatch'
+}
+foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+  if ($assessment.($state + 'Count') -ne @($tests | Where-Object Result -CEQ $state).Count) {
+    throw 'assessment.countMismatch'
+  }
+}
+if (@($tests | Where-Object { $_.Result -cnotin @('Passed','Failed','Error','Investigate','Skipped','NotRun') }).Count -gt 0) {
+  throw 'assessment.resultInvalid'
+}
+if ($assessment.ErrorCount -gt 0) { throw 'assessment.maesterErrors' }
+foreach ($test in $tests) {
+  if (-not $test.PSObject.Properties['ErrorRecord']) { throw 'assessment.errorRecordsMissing' }
+  $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+  $allowed = switch ($test.Result) {
+    'Failed' { @('PesterAssertionFailed') }
+    'Skipped' { @('PesterTestSkipped') }
+    'Investigate' { @('PesterAssertionFailed','PesterTestSkipped','PesterTestInconclusive') }
+    default { @() }
+  }
+  if ($test.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
+  foreach ($record in $records) {
+    if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
+  }
 }
 Write-Output 'Invoke-Maester execution completed.'
 
