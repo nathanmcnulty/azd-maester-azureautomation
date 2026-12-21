@@ -629,8 +629,7 @@ $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
-  $invocationErrors = @()
-  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorVariable invocationErrors 2>$null 3>$null 4>$null 5>$null 6>$null)
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1 3>$null 4>$null 5>$null 6>$null)
 }
 catch {
   throw 'assessment.invokeFailed'
@@ -644,7 +643,9 @@ finally {
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
 }
-if ($invocationErrors.Count -gt 0) { throw 'assessment.invocationErrors' }
+if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
+  throw 'assessment.invocationErrors'
+}
 $assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $junitPath -TestsPath $testsPath -ReportPath $outputHtmlPath
 Write-Output 'Maester assessment health verified; policy findings may remain.'
 $publication = [ordered]@{

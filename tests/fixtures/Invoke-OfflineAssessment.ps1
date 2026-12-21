@@ -85,6 +85,10 @@ function Invoke-Maester {
   if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or -not $SkipVersionCheck -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'JUnitXml' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'OFFLINE_JUNIT_CONTRACT' }
   if ($Mode -eq 'throw') { throw 'PRIVATE_INVOCATION_DIAGNOSTIC' }
+  if ($Mode -eq 'policy') {
+    try { Write-Error -ErrorAction Stop 'Handled assertion diagnostic inside Maester.' }
+    catch {}
+  }
   if ($Mode -eq 'nonterminating') { Write-Error 'PRIVATE_NONTERMINATING_DIAGNOSTIC' }
   if ($Mode -eq 'graph-nonterminating') { Write-Error 'Graph workload request forbidden (403).' }
   Write-Host 'PRIVATE_INFORMATION_DIAGNOSTIC'
