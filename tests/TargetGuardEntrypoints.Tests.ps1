@@ -126,8 +126,14 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       }
       if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook\?') {
         $id = "$($f.Metadata.id)/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/runbooks/maester-runbook"
-        if ($f.SourceFault -eq 'foreign metadata') { $id += '-other' }
-        return [pscustomobject]@{ id = $id; type = 'Microsoft.Automation/automationAccounts/runbooks'; properties = @{ state = 'Published'; runbookType = 'PowerShell' } }
+        $type = 'Microsoft.Automation/automationAccounts/runbooks'
+        switch ($f.SourceFault) {
+          'foreign metadata' { $id += '-other' }
+          'ordinal metadata ID' { $id = $id.Insert(10, [string][char]0x00AD) }
+          'ordinal metadata type' { $type = $type.Insert(10, [string][char]0x00AD) }
+          'benign metadata casing' { $id = $id.ToUpperInvariant(); $type = $type.ToUpperInvariant() }
+        }
+        return [pscustomobject]@{ id = $id; type = $type; properties = @{ state = 'Published'; runbookType = 'PowerShell' } }
       }
       if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook/content\?') {
         if ($f.SourceFault -eq 'unavailable preflight') { throw 'Synthetic missing published content' }
@@ -242,6 +248,9 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
 
   It 'requires exact source through the actual runtime-only caller with <Fault>' -ForEach @(
     @{ Fault = 'foreign metadata'; Expected = '*publishedRunbookInvalid*'; Submit = $false }
+    @{ Fault = 'ordinal metadata ID'; Expected = '*publishedRunbookInvalid*'; Submit = $false }
+    @{ Fault = 'ordinal metadata type'; Expected = '*publishedRunbookInvalid*'; Submit = $false }
+    @{ Fault = 'benign metadata casing'; Expected = ''; Submit = $true }
     @{ Fault = 'unavailable preflight'; Expected = '*publishedContentUnavailable*'; Submit = $false }
     @{ Fault = 'older published source'; Expected = '*publishedContentMismatch*'; Submit = $false }
     @{ Fault = 'disabled after source'; Expected = '*Enabled*'; Submit = $false }
@@ -253,7 +262,11 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $f = $global:targetGuard
     $f.AllowValidation = $true
     $f.SourceFault = $Fault
-    { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw $Expected
+    if ($Expected) {
+      { Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly } | Should -Throw $Expected
+    } else {
+      (Invoke-GuardEntrypoint -Name 'Invoke-RunbookValidation.ps1' -RuntimeValidationOnly).ValidationPassed | Should -BeTrue
+    }
     $f.JobBodies.Count | Should -Be ([int]$Submit)
     @($f.Reads | Where-Object { $_ -match '/jobs/[^/]+/runbookContent' }).Count | Should -Be ([int]$Submit)
   }

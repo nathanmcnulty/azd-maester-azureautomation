@@ -327,6 +327,9 @@ Describe 'Preprovision preservation decision uses readable complete live invento
     @{ Case = 'unreadable detail'; Failure = '*exact Automation jobSchedule*' }
     @{ Case = 'partial detail'; Failure = '*does not match*' }
     @{ Case = 'singleton array detail'; Failure = '*detail must be a single object*' }
+    @{ Case = 'ordinal detail ID'; Failure = '*does not match*' }
+    @{ Case = 'ordinal detail type'; Failure = '*does not match*' }
+    @{ Case = 'benign detail casing'; Failure = '' }
   ) {
     $scenario = New-UpgradePreProvisionScenario
     $listed = $scenario.Responses.jobSchedules.value | Where-Object name -eq $script:upgradeJobId
@@ -339,6 +342,9 @@ Describe 'Preprovision preservation decision uses readable complete live invento
       'contradictory populated list' { $listed.properties.parameters = @{ StorageAccount = 'stother' } }
       'unreadable detail' { $scenario.FailKind = 'jobScheduleDetail' }
       'partial detail' { $detail | Add-Member -NotePropertyName nextLink -NotePropertyValue 'https://management.azure.com/not-a-detail' }
+      'ordinal detail ID' { $detail.id = $detail.id.Insert(10, [string][char]0x00AD) }
+      'ordinal detail type' { $detail.type = $detail.type.Insert(10, [string][char]0x00AD) }
+      'benign detail casing' { $detail.id = $detail.id.ToUpperInvariant(); $detail.type = $detail.type.ToUpperInvariant() }
       'singleton array detail' {
         $scenario.RawKind = 'jobScheduleDetail'
         $scenario.RawResponse = ConvertTo-Json -InputObject @($detail) -Depth 20 -Compress

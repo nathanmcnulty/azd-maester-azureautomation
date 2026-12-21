@@ -68,8 +68,8 @@ if ($RuntimeValidationOnly) {
   }
   catch { throw 'validation.publishedContentUnavailable: cannot verify published source before runtime-only submission.' }
   if ($publishedRunbook -is [array] -or $publishedRunbook -isnot [pscustomobject] -or
-      $publishedRunbook.id -isnot [string] -or $publishedRunbook.id -ine "$basePath/runbooks/$RunbookName" -or
-      $publishedRunbook.type -isnot [string] -or $publishedRunbook.type -ine 'Microsoft.Automation/automationAccounts/runbooks' -or
+      $publishedRunbook.id -isnot [string] -or -not [string]::Equals($publishedRunbook.id, "$basePath/runbooks/$RunbookName", [StringComparison]::OrdinalIgnoreCase) -or
+      $publishedRunbook.type -isnot [string] -or -not [string]::Equals($publishedRunbook.type, 'Microsoft.Automation/automationAccounts/runbooks', [StringComparison]::OrdinalIgnoreCase) -or
       $publishedRunbook.properties.state -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.state, 'Published', [StringComparison]::Ordinal) -or
       $publishedRunbook.properties.runbookType -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.runbookType, 'PowerShell', [StringComparison]::Ordinal)) {
     throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook.'

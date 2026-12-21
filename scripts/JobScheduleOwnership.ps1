@@ -17,13 +17,13 @@ function Assert-MaesterJobScheduleIdentity {
   $message = 'The Automation association readback does not match its exact ID, selected GUID, and any supplied name/type.'
   if (-not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
       -not $record.PSObject.Properties['id'] -or $record.id -isnot [string] -or
-      $record.id -ine "$ExpectedAccountId/jobSchedules/$ExpectedJobScheduleId" -or
+      -not [string]::Equals($record.id, "$ExpectedAccountId/jobSchedules/$ExpectedJobScheduleId", [StringComparison]::OrdinalIgnoreCase) -or
       -not $record.PSObject.Properties['properties'] -or $null -eq $record.properties) { throw $message }
   $properties = [pscustomobject]$record.properties
   if (-not $properties.PSObject.Properties['jobScheduleId'] -or $properties.jobScheduleId -isnot [string] -or
-      $properties.jobScheduleId -ine $ExpectedJobScheduleId -or
-      ($record.PSObject.Properties['name'] -and ($record.name -isnot [string] -or $record.name -ine $ExpectedJobScheduleId)) -or
-      ($record.PSObject.Properties['type'] -and ($record.type -isnot [string] -or $record.type -ine 'Microsoft.Automation/automationAccounts/jobSchedules'))) {
+      -not [string]::Equals($properties.jobScheduleId, $ExpectedJobScheduleId, [StringComparison]::OrdinalIgnoreCase) -or
+      ($record.PSObject.Properties['name'] -and ($record.name -isnot [string] -or -not [string]::Equals($record.name, $ExpectedJobScheduleId, [StringComparison]::OrdinalIgnoreCase))) -or
+      ($record.PSObject.Properties['type'] -and ($record.type -isnot [string] -or -not [string]::Equals($record.type, 'Microsoft.Automation/automationAccounts/jobSchedules', [StringComparison]::OrdinalIgnoreCase)))) {
     throw $message
   }
 }
@@ -45,10 +45,10 @@ function Assert-MaesterOwnershipReceiptTarget {
   if (($continuation -and $null -ne $continuation.Value -and
         ($continuation.Value -isnot [string] -or $continuation.Value.Length -ne 0)) -or
       -not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
-      [string]$Account.id -ine $ExpectedAccountId -or
-      [string]$Account.identity.principalId -ine $ExpectedPrincipalId -or
-      [string]$JobSchedule.properties.schedule.name -ine 'maester-weekly-sunday' -or
-      [string]$JobSchedule.properties.runbook.name -ine 'maester-runbook') {
+      $Account.id -isnot [string] -or -not [string]::Equals($Account.id, $ExpectedAccountId, [StringComparison]::OrdinalIgnoreCase) -or
+      $Account.identity.principalId -isnot [string] -or -not [string]::Equals($Account.identity.principalId, $ExpectedPrincipalId, [StringComparison]::OrdinalIgnoreCase) -or
+      $JobSchedule.properties.schedule.name -isnot [string] -or -not [string]::Equals($JobSchedule.properties.schedule.name, 'maester-weekly-sunday', [StringComparison]::OrdinalIgnoreCase) -or
+      $JobSchedule.properties.runbook.name -isnot [string] -or -not [string]::Equals($JobSchedule.properties.runbook.name, 'maester-runbook', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Provisioned Automation account or jobSchedule does not match the template ownership receipt.'
   }
 }
