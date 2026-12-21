@@ -59,6 +59,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r.TelemetryDisabled | Should -BeTrue
     $r.Auth | Should -Be 2
     $r.Uploads.Count | Should -Be 2
+    $r.Latest.Trim() | Should -BeExactly '<html>private policy findings</html>'
     $receipt = Get-OfflineReceipt $r
     $receipt.Assessment.Counts.FailedCount | Should -Be 1
     $receipt.Publication.Mail | Should -BeExactly 'Disabled'
@@ -68,6 +69,18 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $e = Read-AutomationJobEvidence -Output ($r.Output -join "`n") -JobContent $runbookText -ExpectedContent $runbookText -JobId $receipt.RequestedJobId -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1)) -RequireNoMail
     $e.Scope | Should -BeExactly 'NoMailAssessmentHealthAndPublication'
     (($r.Output -join "`n") + $r.Console) | Should -Not -Match 'private|offline-token|DIAGNOSTIC|ScriptBlock|ErrorRecord'
+  }
+  It 'keeps the last good report when Graph failures are present in <Mode>' -ForEach @(
+    @{ Mode = 'graph-incomplete'; Expected = 'assessment.unclassifiedFailure' },
+    @{ Mode = 'graph-nonterminating'; Expected = 'assessment.invocationErrors' }
+  ) {
+    $r = Invoke-OfflineAssessment -Mode $Mode -RequireNoMail
+    $r.ExitCode | Should -Be 1
+    $r.Error | Should -BeExactly $Expected
+    $r.Invokes | Should -Be 1
+    $r.Latest | Should -BeExactly '<html>last good assessment</html>'
+    $r.Uploads.Count | Should -Be 0
+    ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:|assessment health verified'
   }
   It 'fails closed for <_> before report publication or assessment receipt' -ForEach @('throw','nonterminating','stale-html-only','duplicate-result','zero','no-report','wrong-report','no-junit','maester-error','runtime-error','engine-error','core-missing') {
     $r = Invoke-OfflineAssessment -Mode $_

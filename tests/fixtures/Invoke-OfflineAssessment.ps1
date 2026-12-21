@@ -7,6 +7,7 @@ $global:assessmentProbe = @{
   Imports = [Collections.Generic.List[string]]::new(); Auth = 0; Invokes = 0
   Uploads = [Collections.Generic.List[string]]::new(); Output = [Collections.Generic.List[object]]::new()
   Mail = ''; Error = ''; ErrorDetails = ''; Drift = ''; TelemetryDisabled = $false
+  Latest = '<html>last good assessment</html>'
 }
 $locks = Get-Content (Join-Path $Fixtures 'locks.json') -Raw | ConvertFrom-Json -AsHashtable
 function Invoke-WebRequest {
@@ -70,6 +71,9 @@ function Invoke-RestMethod {
   if ($Method -ne 'Put' -or $Uri -notmatch '^https://(offlinestorage\.blob\.core\.windows\.net/(archive|latest)/|offlineweb\.scm\.azurewebsites\.net/api/vfs/site/wwwroot/index\.html)') { throw 'OFFLINE_UNEXPECTED_REST' }
   $assessmentProbe.Uploads.Add($Uri)
   if (($Mode -eq 'archive-failure' -and $Uri -match '/archive/') -or ($Mode -eq 'latest-failure' -and $Uri -match '/latest/') -or ($Mode -eq 'webapp-failure' -and $Uri -match '\.scm\.')) { throw 'PRIVATE_UPLOAD_DIAGNOSTIC' }
+  if ($Uri -ceq 'https://offlinestorage.blob.core.windows.net/latest/latest.html') {
+    $assessmentProbe.Latest = Get-Content -LiteralPath $InFile -Raw
+  }
 }
 function Invoke-Maester {
   [CmdletBinding()]
@@ -82,6 +86,7 @@ function Invoke-Maester {
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'JUnitXml' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'OFFLINE_JUNIT_CONTRACT' }
   if ($Mode -eq 'throw') { throw 'PRIVATE_INVOCATION_DIAGNOSTIC' }
   if ($Mode -eq 'nonterminating') { Write-Error 'PRIVATE_NONTERMINATING_DIAGNOSTIC' }
+  if ($Mode -eq 'graph-nonterminating') { Write-Error 'Graph workload request forbidden (403).' }
   Write-Host 'PRIVATE_INFORMATION_DIAGNOSTIC'
   Write-Warning 'PRIVATE_WARNING_DIAGNOSTIC'
   $result = New-TestAssessmentResult $Path
@@ -94,10 +99,22 @@ function Invoke-Maester {
   if ($Mode -eq 'zero') { $result.Tests=@(); $result.TotalCount=0; $result.PassedCount=0; $result.FailedCount=0; $result.SkippedCount=0; $result.NotRunCount=0 }
   if ($Mode -eq 'maester-error') { $result.Tests[1].Result='Error'; $result.ErrorCount=1; $result.FailedCount=0 }
   if ($Mode -in @('runtime-error','mail-runtime-error')) { $result.Tests[1].ErrorRecord=@([pscustomobject]@{ FullyQualifiedErrorId='System.IO.IOException'; Exception='private-runtime-diagnostic' }) }
+  if ($Mode -in @('graph-incomplete', 'graph-nonterminating')) {
+    foreach ($id in 'MT.1106', 'MT.1107', 'MT.1108', 'MT.1109', 'MT.1110') {
+      $result.Tests += [pscustomobject]@{
+        Id = $id
+        Result = 'Failed'
+        ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = 'Microsoft.Graph.PowerShell.Authentication.Cmdlets.InvokeMgGraphRequest'; Exception = 'Forbidden (403)' })
+        ScriptBlockFile = ''
+      }
+    }
+    $result.FailedCount += 5
+    $result.TotalCount += 5
+  }
   if ($Mode -eq 'core-missing') { $result.Tests[0].Id='other' }
   if ($Mode -ne 'no-junit') {
     $engineErrors = if ($Mode -eq 'engine-error') { 1 } else { 0 }
-    Set-Content $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"5`" errors=`"$engineErrors`" failures=`"1`" disabled=`"3`" />"
+    Set-Content $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"$($result.TotalCount)`" errors=`"$engineErrors`" failures=`"$($result.FailedCount)`" disabled=`"3`" />"
   }
   $result
 }
