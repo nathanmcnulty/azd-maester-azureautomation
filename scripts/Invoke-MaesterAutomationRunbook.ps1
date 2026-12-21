@@ -212,6 +212,74 @@ function Assert-MaesterPesterEngineEvidence {
   }
 }
 
+function Assert-MaesterNativeSelectionEvidence {
+  param(
+    [Parameter(Mandatory)]$Report,
+    [Parameter(Mandatory)]$Rows,
+    [Parameter(Mandatory)]$Expected,
+    [Parameter(Mandatory)]$Catalog,
+    [switch]$HtmlProjection
+  )
+
+  if ($Report.RunMetadata.RunId -isnot [string] -or $Report.RunMetadata.RunId -cne $Expected.RunId -or
+      $Report.TenantContext.TenantId -ine $Expected.TenantId -or $Report.TenantContext.Services.Graph -cne $true -or
+      $Report.TenantContext.Services.Graph -isnot [bool] -or
+      -not $Report.PSObject.Properties['PesterConfig'] -or $null -ne $Report.PesterConfig -or
+      $Report.Selection.BuiltIn -cne 'All' -or $Report.Selection.DryRun -isnot [bool] -or $Report.Selection.DryRun -or
+      $Report.Selection.UnknownIds -isnot [array] -or $Report.Selection.UnknownIds.Count -ne 0 -or
+      $Report.Selection.Superseded -isnot [array] -or $Report.Selection.Superseded.Count -ne 0 -or
+      $Report.Selection.IncludeTag -isnot [array] -or $Report.Selection.IncludeTag.Count -ne 0 -or
+      $Report.Selection.ExcludeTag -isnot [array] -or ($Report.Selection.ExcludeTag -join ',') -cne 'Preview,LongRunning,AD') {
+    throw 'assessment.nativeInvocationMismatch'
+  }
+
+  # The locked formatter emits literal ID arrays and non-code type placeholders.
+  if ($Report.InvokeCommand -isnot [string] -or -not $Report.InvokeCommand.StartsWith('Invoke-Maester ', [StringComparison]::Ordinal)) {
+    throw 'assessment.nativeSelectorMismatch'
+  }
+  $selectors = [regex]::Matches($Report.InvokeCommand, "(?<!\S)-TestId\s+@\((?<ids>'[A-Za-z0-9.-]+'(?:,\s*'[A-Za-z0-9.-]+')*)\)(?=\s|$)")
+  $expectedPath = [regex]::Escape($Expected.InputPath)
+  if ($selectors.Count -ne 1 -or
+      [regex]::Matches($Report.InvokeCommand, '(?<!\S)-SkipPack(?=\s|$)').Count -ne 1 -or
+      [regex]::Matches($Report.InvokeCommand, "(?<!\S)-Path\s+'$expectedPath'(?=\s|$)").Count -ne 1) {
+    throw 'assessment.nativeSelectorMismatch'
+  }
+  $actualIds = @([regex]::Matches($selectors[0].Groups['ids'].Value, "'(?<id>[A-Za-z0-9.-]+)'") |
+    ForEach-Object { $_.Groups['id'].Value })
+
+  $expectedIds = [Collections.Generic.HashSet[string]]::new([string[]]$Expected.TestIds, [StringComparer]::Ordinal)
+  if ($expectedIds.Count -eq 0 -or $expectedIds.Count -ne $Expected.TestIds.Count -or
+      $actualIds.Count -ne $expectedIds.Count -or -not $expectedIds.SetEquals([string[]]$actualIds)) {
+    throw 'assessment.nativeSelectorMismatch'
+  }
+
+  foreach ($id in $expectedIds) {
+    $entry = $null
+    if (-not $Catalog.TryGetValue($id, [ref]$entry) -or $entry.Format -cne 'Native' -or
+        $entry.InstanceSource -or $entry.IdPattern -or $entry.ShimOf -or @($entry.Parameters).Count -ne 0 -or
+        @($entry.Service).Count -ne 1 -or $entry.Service[0] -cne 'Graph' -or $entry.Block -cne 'Entra ID') {
+      throw 'assessment.nativeInventoryUnsupported'
+    }
+    if (-not $Rows.ContainsKey($id)) { throw 'assessment.nativeInventoryMismatch' }
+    $row = $Rows[$id]
+    if ($row.Id -cne $id -or $row.Format -cne 'Native' -or $row.Source -cne $entry.Source -or
+        $row.Suite -cne $entry.Suite -or $row.Block -cne $entry.Block -or $row.ScriptBlockFile -cne $entry.File -or
+        -not $row.PSObject.Properties['ParentId'] -or $null -ne $row.ParentId -or
+        -not $row.PSObject.Properties['InstanceId'] -or $null -ne $row.InstanceId -or
+        $row.Result -cnotin @('Passed', 'Failed') -or $null -ne $row.ReasonCode -or
+        ((-not $HtmlProjection -or $row.PSObject.Properties['ErrorRecord']) -and
+          ($row.ErrorRecord -isnot [array] -or $row.ErrorRecord.Count -ne 0)) -or $row.Diagnostics -isnot [array] -or
+        @($row.Diagnostics | Where-Object { $_ -isnot [string] -or $_.StartsWith('ERROR: ', [StringComparison]::Ordinal) }).Count -ne 0) {
+      throw 'assessment.nativeExecutionIncomplete'
+    }
+  }
+  foreach ($row in $Rows.Values) {
+    if (-not $expectedIds.Contains($row.Id) -and ($row.Result -cne 'NotRun' -or $row.Format -ceq 'Pester')) {
+      throw 'assessment.nativeInventoryMismatch'
+    }
+  }
+}
+
 function Assert-MaesterNativeAssessmentResult {
   param(
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$RawOutput,
@@ -219,6 +287,7 @@ function Assert-MaesterNativeAssessmentResult {
     [Parameter(Mandatory)][string]$OutputJsonPath,
     [Parameter(Mandatory)][string]$OutputJunitPath,
     [string]$PesterEngineEvidencePath,
+    [hashtable]$NativeSelectionEvidence,
     [string[]]$RequestedTestIds = @(),
     [string[]]$RequestedTags = @(),
     [string[]]$DefaultEntraTestIds = @(),
@@ -539,6 +608,13 @@ function Assert-MaesterNativeAssessmentResult {
   $parsedHtml = ConvertFrom-StrictMaesterReport -Report $htmlReportObject -Source 'HTML'
   Assert-StrictReportMatch -Expected $parsedResult -Actual $parsedHtml -Source 'HTML'
 
+  if ($NativeSelectionEvidence) {
+    if (Test-Path -LiteralPath $PesterEngineEvidencePath) { throw 'assessment.unexpectedPesterEvidence' }
+    Assert-MaesterNativeSelectionEvidence -Report $result -Rows $parsedResult.Rows -Expected $NativeSelectionEvidence -Catalog $catalogById
+    Assert-MaesterNativeSelectionEvidence -Report $jsonObject -Rows $parsedJson.Rows -Expected $NativeSelectionEvidence -Catalog $catalogById
+    Assert-MaesterNativeSelectionEvidence -Report $htmlReportObject -Rows $parsedHtml.Rows -Expected $NativeSelectionEvidence -Catalog $catalogById -HtmlProjection
+  }
+
   # When running with the real pinned Maester 3.0.0 module, also verify exact template rendering
   # against the same immutable byte snapshot (Container #69 pattern).
   if ($maesterMod) {
@@ -805,8 +881,13 @@ function Assert-MaesterNativeAssessmentResult {
     }
   }
 
-  if ($PesterEngineEvidencePath) {
+  if ($PesterEngineEvidencePath -and -not $NativeSelectionEvidence) {
     Assert-MaesterPesterEngineEvidence -Path $PesterEngineEvidencePath -Rows $parsedResult.Rows.Values
+    foreach ($row in $parsedResult.Rows.Values) {
+      if ($row.Format -ceq 'Native' -and $row.Result -cne 'NotRun' -and ($row.ParentId -or $row.InstanceId)) {
+        throw 'assessment.nativeInventoryUnsupported'
+      }
+    }
   }
 
   if ($null -ne $VerifiedReportBytes) {
@@ -1245,6 +1326,28 @@ try {
   if ($Tag -and $Tag.Count -gt 0) {
     $maesterInvokeParameters['Tag'] = $Tag
   }
+
+  # The reviewed default has independently cataloged singleton IDs. A caller may
+  # select an exact subset under the same Entra-only profile and permission contract.
+  $nativeIds = $defaultEntraIds
+  if ($TestId -and -not $Tag -and -not ($includeExchange -or $includeTeams -or $includeAzure)) {
+    $contract = Get-MaesterMinimalEntraContract
+    if (@($TestId | Where-Object { $_ -cnotin $contract.TestIds }).Count -eq 0 -and
+        @($contract.RequiredRoles | Where-Object { $_ -notin $ctx.Scopes }).Count -eq 0) {
+      $nativeIds = @($TestId)
+    }
+  }
+  $nativeSelectionEvidence = $null
+  if ($nativeIds.Count -gt 0) {
+    if ([string]::IsNullOrWhiteSpace($ctx.TenantId)) { throw 'assessment.nativeInvocationMismatch' }
+    $runId = [guid]::NewGuid().ToString('D')
+    $inputPath = (New-Item -Path (Join-Path $tempRoot 'native-input') -ItemType Directory -ErrorAction Stop).FullName
+    $nativeSelectionEvidence = @{ RunId = $runId; TestIds = [string[]]$nativeIds; TenantId = [string]$ctx.TenantId; InputPath = $inputPath }
+    $maesterInvokeParameters.TestId = $nativeSelectionEvidence.TestIds
+    $maesterInvokeParameters.Config = @{ Metadata = @{ RunId = $runId } }
+    $maesterInvokeParameters.Path = $inputPath
+    $maesterInvokeParameters.SkipPack = $true
+  }
   if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
     Write-Warning 'Invocation-time MailRecipient is disabled for Maester 3.0.0 pending a separately qualified post-gate mail action. No email will be sent.'
   }
@@ -1275,6 +1378,7 @@ try {
     -OutputJsonPath $outputJsonPath `
     -OutputJunitPath $outputJunitPath `
     -PesterEngineEvidencePath $pesterEnginePath `
+    -NativeSelectionEvidence $nativeSelectionEvidence `
     -RequestedTestIds @($TestId) -RequestedTags $Tag `
     -DefaultEntraTestIds $defaultEntraIds `
     -EnabledWorkloads $enabledWorkloads.ToArray() `

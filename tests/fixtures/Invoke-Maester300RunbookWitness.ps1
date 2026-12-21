@@ -10,7 +10,7 @@ if ($parseErrors.Count) { throw 'The runbook did not parse.' }
 if (Get-Module Pester, Maester, Microsoft.Graph.Authentication) { throw 'Start in a fresh pwsh -NoProfile process.' }
 
 foreach ($name in 'Import-LockedRuntimeModule', 'Get-MaesterMinimalEntraContract', 'Get-MaesterDefaultEntraTestIds', 'Read-MaesterAssessmentXml',
-    'Get-MaesterXmlCounts', 'Assert-MaesterPesterEngineEvidence', 'Assert-MaesterNativeAssessmentResult') {
+    'Get-MaesterXmlCounts', 'Assert-MaesterPesterEngineEvidence', 'Assert-MaesterNativeSelectionEvidence', 'Assert-MaesterNativeAssessmentResult') {
   $definition = $ast.Find({ param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
   }, $true)
@@ -50,27 +50,61 @@ try {
   foreach ($command in 'Invoke-WebRequest', 'Invoke-RestMethod', 'Invoke-MgGraphRequest', 'Connect-MgGraph', 'Connect-AzAccount', 'Send-MtMail', 'Install-MtPack', 'Restore-MtPack') {
     Set-Item "function:script:$command" { $global:MaesterFixtureTransportAttempts++; throw 'Offline fixture forbids transport.' }
   }
+  $script:fixtureTenantId = 'ca4966bc-31ec-4f99-aa8e-e6dddb712c93'
   & (Get-Module Maester) {
+    $script:fixtureTenantId = 'ca4966bc-31ec-4f99-aa8e-e6dddb712c93'
     foreach ($command in 'Invoke-WebRequest', 'Invoke-RestMethod', 'Invoke-MgGraphRequest', 'Connect-MgGraph', 'Send-MtMail', 'Install-MtPack', 'Restore-MtPack') {
       Set-Item "function:script:$command" { $global:MaesterFixtureTransportAttempts++; throw 'Offline fixture forbids module transport.' }
+    }
+    function script:Get-MgContext {
+      if ($script:fixtureNativeMode) {
+        [pscustomobject]@{ TenantId = $script:fixtureTenantId; AuthType = 'AppOnly'; Account = 'offline' }
+      }
+    }
+    function script:Test-MtConnection { param($Service) $script:fixtureNativeMode -and $Service -eq 'Graph' }
+    function script:Invoke-MgGraphRequest {
+      param($Uri, $OutputType)
+      if ($Uri -ceq "/v1.0/organization/$script:fixtureTenantId/branding/localizations/default/bannerLogo" -and
+          $OutputType -ceq 'HttpResponseMessage') {
+        return [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::NotFound)
+      }
+      $global:MaesterFixtureTransportAttempts++
+      throw 'Unexpected Graph SDK transport in the offline fixture.'
+    }
+
+    function script:Invoke-MtGraphRequest {
+      [CmdletBinding()]
+      param($RelativeUri)
+      switch ($RelativeUri) {
+        'organization' { [pscustomobject]@{ tenantType = 'AAD'; displayName = 'Offline'; verifiedDomains = @() } }
+        'subscribedSkus' { @() }
+        'policies/authorizationPolicy' {
+          [pscustomobject]@{ defaultUserRolePermissions = [pscustomobject]@{ allowedToCreateApps = $false; allowedToCreateTenants = $true } }
+        }
+        default { $global:MaesterFixtureTransportAttempts++; throw "Unexpected offline Graph fixture request: $RelativeUri" }
+      }
     }
   }
 
   function Invoke-Maester {
     [CmdletBinding()]
     param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck,
-      $OutputHtmlFile, $OutputJsonFile, $Config, $PesterConfiguration, $TestId, $Tag)
+      $OutputHtmlFile, $OutputJsonFile, $Config, $PesterConfiguration, $TestId, $Tag, $Path, [switch]$SkipPack)
     $script:invocations++
     $parameters = @{} + $PSBoundParameters
     $null = $parameters.Remove('ErrorAction')
-    $parameters.Path = $custom
     $parameters.SkipGraphConnect = $true
-    $parameters.SkipBuiltIn = $true
     $parameters.SkipPack = $true
     $PesterConfiguration.Output.CIFormat = 'None'
-    # File-backed discovery control needs both containers included. This fixture keeps
-    # selection readback in the actual runbook and acts only on synthetic assessors.
-    $null = $parameters.Remove('TestId')
+    $nativeMode = $null -ne $Config.Metadata
+    & (Get-Module Maester) { param($NativeMode) $script:fixtureNativeMode = $NativeMode } $nativeMode
+    if ($Name -eq 'native-dry-run') { $parameters.DryRun = $true }
+    if ($Name -eq 'native-selector-drift') { $parameters.TestId = @($TestId[0]) }
+    if (-not $nativeMode) {
+      $parameters.Path = $custom
+      $parameters.SkipBuiltIn = $true
+      $null = $parameters.Remove('TestId')
+    }
     Maester\Invoke-Maester @parameters -ErrorAction Continue
   }
 
@@ -99,14 +133,17 @@ try {
     $AssessmentSelection = 'Full'
     $TestId = @('FIXTURE.1001')
     $Tag = @()
-    $ctx = [pscustomobject]@{ Scopes = @() }
+    $ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles; TenantId = $script:fixtureTenantId }
     $includeExchange = $includeTeams = $includeAzure = $exoConnected = $teamsConnected = $false
     $MailRecipient = 'mocked@example.invalid'
     $startedAt = [datetimeoffset]::UtcNow.ToString('o')
     $ValidationJobId = '22222222-2222-4222-8222-222222222222'
     $importedPackageVersions = @{ Maester = '3.0.0'; Pester = '6.2.0' }
 
-    if ($Name -eq 'no-engine') {
+    if ($Name -in 'native-static-subset', 'native-dry-run', 'native-selector-drift') {
+      $TestId = @('CIS.M365.5.1.2.2', 'CIS.M365.5.1.2.3')
+    }
+    elseif ($Name -eq 'no-engine') {
       $TestId = @('FIXTURE.1003')
       $null = New-MtTest -Id 'FIXTURE.1003' -Title 'Native only' -Path $custom
       @'
@@ -166,26 +203,32 @@ Describe 'Discoverable suite' {
   $stale = Invoke-WitnessCase -Name 'stale' -PriorWitness $first.Witness
   $mixed = Invoke-WitnessCase -Name 'mixed-discovery'
   $next = Invoke-WitnessCase -Name 'next-policy'
-  foreach ($result in $first, $next) {
+  $native = Invoke-WitnessCase -Name 'native-static-subset'
+  $nativeDry = Invoke-WitnessCase -Name 'native-dry-run'
+  $nativeDrift = Invoke-WitnessCase -Name 'native-selector-drift'
+  [ordered]@{
+    NativeDefaultTests = $defaultTests.Count
+    TransportAttempts = $global:MaesterFixtureTransportAttempts
+    Controls = @($first, $noEngine, $stale, $mixed, $next, $native, $nativeDry, $nativeDrift) | Select-Object -ExcludeProperty Witness *
+  } | ConvertTo-Json -Depth 4
+  foreach ($result in $first, $next, $native) {
     if ($result.Verdict -cne 'accepted' -or $result.PolicyFindings -ne 1 -or $result.PublicationCalls -ne 2 -or -not $result.SuccessReceipt) {
       throw "Offline policy control failed: $($result.Name) $($result.Verdict)"
     }
   }
-  foreach ($result in $noEngine, $stale, $mixed) {
+  foreach ($result in $noEngine, $stale, $mixed, $nativeDry, $nativeDrift) {
     if ($result.PublicationCalls -ne 0 -or -not $result.LatestUnchanged -or -not $result.ArchiveUnchanged -or
         $result.SuccessReceipt -or $result.CompletedMarker) { throw "Unexpected publication or success marker: $($result.Name)" }
   }
   if ($noEngine.Verdict -cne 'assessment.engineEvidenceInvalid' -or $noEngine.Witness -or $noEngine.StructuredErrors -ne 0 -or
       $stale.Verdict -cne 'Maester invocation output path already exists.' -or $stale.Invocations -ne 0 -or
       $mixed.Verdict -cne 'assessment.pesterEngineFailure' -or $mixed.StructuredErrors -ne 0 -or $mixed.PolicyFindings -ne 1 -or
-      $first.Witness -ceq $next.Witness -or $global:MaesterFixtureTransportAttempts -ne 0) {
+      $nativeDry.Verdict -notlike '*Selection.DryRun must be false*' -or
+      $nativeDrift.Verdict -cne 'assessment.nativeSelectorMismatch' -or
+      $first.Witness -ceq $next.Witness -or $native.Witness -or $native.StructuredErrors -ne 0 -or $global:MaesterFixtureTransportAttempts -ne 0) {
     throw 'The locked witness controls did not meet the expected outcomes.'
   }
-  [ordered]@{
-    NativeDefaultTests = $defaultTests.Count
-    TransportAttempts = $global:MaesterFixtureTransportAttempts
-    Controls = @($first, $noEngine, $stale, $mixed, $next) | Select-Object -ExcludeProperty Witness *
-  } | ConvertTo-Json -Depth 4
+
 }
 finally {
   Remove-Module Maester, Pester, Microsoft.Graph.Authentication -Force -ErrorAction SilentlyContinue

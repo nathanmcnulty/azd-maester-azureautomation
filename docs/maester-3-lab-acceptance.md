@@ -85,7 +85,7 @@ Replace `<candidate>` in both commands with the distinct runbook name when quali
      - `RequestedJobId` equals Job 2's GUID
      - `Runtime.PesterLoaded == true` and `Runtime.Packages.Maester == '3.0.0'`
      - `Assessment.CatalogVersion == '3.0.0'`, `ReportSchemaVersion == '2.1'`
-     - `Counts.ErrorCount == 0` and `(PassedCount + FailedCount + InvestigateCount) > 0`
+     - `Counts.ErrorCount == 0` and `(PassedCount + FailedCount + InvestigateCount) > 0`. Each reviewed native-only selected ID must execute with `Passed` or `Failed`. A missing or skipped required ID blocks the receipt.
      - `Assessment.Workloads.Entra.CompletedCount > 0` (catalog-backed `Graph` / Entra rows only — non-Entra rows such as `AD-CFG-01` do not satisfy the Entra gate) and `Connected == true`, `CompletedCount > 0` for each enabled integration, plus recorded `SkipReasons`
      - `Publication.Archive == 'Published'`, `Publication.ArchiveBlobName` non-empty, `Publication.Latest == 'Published'`, `Publication.Mail == 'Disabled'`
 

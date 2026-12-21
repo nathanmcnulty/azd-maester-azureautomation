@@ -16,7 +16,7 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
     $engineFunctions = $ast.FindAll({
       param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in @('Read-MaesterAssessmentXml', 'Get-MaesterXmlCounts', 'Assert-MaesterPesterEngineEvidence')
+        $node.Name -in @('Read-MaesterAssessmentXml', 'Get-MaesterXmlCounts', 'Assert-MaesterPesterEngineEvidence', 'Assert-MaesterNativeSelectionEvidence')
     }, $true) | ForEach-Object { $_.Extent.Text }
     $selectorAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterDefaultEntraTestIds' }, $true)
     $contractAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MaesterMinimalEntraContract' }, $true)
@@ -37,6 +37,18 @@ Describe 'Maester 3.0.0 native runner result boundary and blob publication' {
       $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$runtimePackages'
     }, $true)
 
+    # Supply fixture-only catalog entries independently from the emitted rows.
+    $catalogFixture = @'
+  foreach ($id in @(if ($NativeSelectionEvidence) { (Get-MaesterMinimalEntraContract).TestIds })) {
+    $catalogById[$id] = [pscustomobject]@{
+      Id = $id; Format = 'Native'; Service = @('Graph'); Block = 'Entra ID'
+      Source = 'Maester'; Suite = 'Maester'; File = "tests/$id.ps1"; Parameters = @()
+    }
+  }
+'@
+    $validatorSource = $validatorAst.Extent.Text
+    $catalogIndex = $validatorSource.IndexOf('  if ($maesterMod) {', [StringComparison]::Ordinal)
+    $validator = $validatorSource.Insert($catalogIndex, "$catalogFixture`n")
     $harness = @'
 param([string[]]$Tag)
 $ErrorActionPreference = 'Stop'
@@ -57,12 +69,12 @@ $teamsConnected = $false
 $MailRecipient = 'user@contoso.com'
 $startedAt = [datetimeoffset]::UtcNow.ToString('o')
 $ValidationJobId = '22222222-2222-4222-8222-222222222222'
-'@ + "`n" + ($engineFunctions -join "`n") + "`n" + $validatorAst.Extent.Text + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + $lockAst.Extent.Text + "`n" + @'
+'@ + "`n" + ($engineFunctions -join "`n") + "`n" + $validator + "`n" + $selectorAst.Extent.Text + "`n" + $contractAst.Extent.Text + "`n" + $lockAst.Extent.Text + "`n" + @'
 $importedPackageVersions = @{}
 foreach ($name in 'NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') {
   $importedPackageVersions[$name] = $runtimePackages[$name].Version
 }
-$ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles }
+$ctx = [pscustomobject]@{ Scopes = (Get-MaesterMinimalEntraContract).RequiredRoles; TenantId = 'ca4966bc-31ec-4f99-aa8e-e6dddb712c93' }
 function New-TestReport {
   param([object[]]$Tests, [switch]$StringZeroCounts)
   $passed = @($Tests | Where-Object Result -CEQ 'Passed').Count
@@ -117,9 +129,11 @@ function New-BoundJunitXml {
 
 function Invoke-Maester {
   [CmdletBinding()]
-  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient, $PesterConfiguration)
+  param($NonInteractive, $PassThru, $OutputMode, $DisableTelemetry, $SkipVersionCheck, $OutputHtmlFile, $OutputJsonFile, $Config, $TestId, $Tag, $MailRecipient, $PesterConfiguration, $Path, [switch]$SkipPack)
   Set-Content -LiteralPath (Join-Path $tempRoot 'invoked') -Value 'true'
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'NUnit3' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'Missing expected raw Pester configuration.' }
+  $native = [bool]$Config.Metadata
+  if ($native -and (-not $SkipPack -or @(Get-ChildItem -LiteralPath $Path -Force).Count -ne 0)) { throw 'Expected isolated built-in input.' }
   if ($MailRecipient) { throw 'Invocation-time MailRecipient must not be passed to Maester 3.0.0.' }
   if ($env:RUNNER_TEST_MODE -eq 'result' -and ($TestId -or $Tag)) { throw 'Full must reach native discovery without implicit selectors' }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
@@ -129,6 +143,7 @@ function Invoke-Maester {
   $tests = switch ($env:RUNNER_TEST_MODE) {
     { $_ -like 'default-entra-*' } {
       if ($TestId.Count -ne 12) { throw 'expected twelve reviewed default IDs' }
+      if ($env:RUNNER_TEST_MODE -eq 'default-entra-empty') { break }
       for ($i = 0; $i -lt $TestId.Count; $i++) {
         $id = $TestId[$i]
         $outcome = 'Passed'
@@ -139,8 +154,10 @@ function Invoke-Maester {
             default { 'Failed' }
           }
         }
-        if ($i -eq 1 -and $env:RUNNER_TEST_MODE -in @('default-entra-good', 'default-entra-unexplained-skip')) { $outcome = 'Skipped' }
-        $reason = if ($outcome -eq 'Skipped' -and $env:RUNNER_TEST_MODE -eq 'default-entra-good') { 'LicenseMissing' }
+        if ($i -eq 1 -and $env:RUNNER_TEST_MODE -in @('default-entra-explained-skip', 'default-entra-unexplained-skip')) { $outcome = 'Skipped' }
+        $reason = if ($outcome -eq 'Skipped' -and $env:RUNNER_TEST_MODE -eq 'default-entra-explained-skip') { 'LicenseMissing' }
+        if ($i -eq 1 -and $env:RUNNER_TEST_MODE -eq 'default-entra-missing') { continue }
+        if ($i -eq 1 -and $env:RUNNER_TEST_MODE -eq 'default-entra-duplicate') { $id = $TestId[0] }
         [pscustomobject]@{ Id = $id; Block = 'Entra ID'; Name = "${id}: Check"; Service = @('Graph'); Format = 'Native'; Result = $outcome; ReasonCode = $reason }
       }
       if ($env:RUNNER_TEST_MODE -eq 'default-entra-expanded') {
@@ -201,7 +218,8 @@ function Invoke-Maester {
       )
     }
   }
-  if ($tests.Count -gt 0 -and $env:RUNNER_TEST_MODE -notin @('missing-pester', 'spoofed-null-format', 'no-engine')) {
+  $tests = @($tests | Where-Object { $null -ne $_ })
+  if (-not $native -and $tests.Count -gt 0 -and $env:RUNNER_TEST_MODE -notin @('missing-pester', 'spoofed-null-format', 'no-engine')) {
     $tests[0].Format = 'Pester'
     if ($env:RUNNER_TEST_MODE -eq 'mixed-engine') {
       $xml = '<test-run total="1" passed="1" failed="0" skipped="0" inconclusive="0"><test-suite><failure/><test-case/></test-suite></test-run>'
@@ -216,13 +234,42 @@ function Invoke-Maester {
     }
     Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value -Value $xml
   }
+  if ($native) {
+    foreach ($test in $tests) {
+      $test | Add-Member -NotePropertyMembers @{
+        Source = 'Maester'; Suite = 'Maester'; ScriptBlockFile = "tests/$($test.Id).ps1"
+        ParentId = $null; InstanceId = $null; ErrorRecord = @(); Diagnostics = @()
+      }
+    }
+    if ($env:RUNNER_TEST_MODE -eq 'default-entra-dynamic') { $tests[0].InstanceId = 'unsupported-instance' }
+    if ($env:RUNNER_TEST_MODE -eq 'default-entra-operational') { $tests[0].Diagnostics = @('ERROR: provider failure') }
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'mixed-dynamic-native') {
+    $tests[1] | Add-Member -NotePropertyMembers @{ ParentId = 'MT.1060'; InstanceId = 'MT.1060.Sample.1' }
+  }
   $report = New-TestReport -Tests $tests -StringZeroCounts:($env:RUNNER_TEST_MODE -eq 'string-zero-counts')
   $echoedTags = @()
   if ($env:RUNNER_TEST_MODE -in @('explicit-tag','explicit-tag-drift')) {
     if (@($Tag).Count -ne 1 -or $Tag[0] -cne 'Entra' -or $TestId) { throw 'explicit tag not forwarded' }
     $echoedTags = if ($env:RUNNER_TEST_MODE -eq 'explicit-tag-drift') { @('Different') } else { @('Entra') }
   }
-  $report | Add-Member -NotePropertyName Selection -NotePropertyValue ([pscustomobject]@{ DryRun = $false; IncludeTag = @($echoedTags) })
+  $report | Add-Member -NotePropertyName Selection -NotePropertyValue ([pscustomobject]@{
+    DryRun = $env:RUNNER_TEST_MODE -eq 'default-entra-dry-run'; IncludeTag = @($echoedTags)
+    BuiltIn = 'All'; UnknownIds = @(); Superseded = @(); ExcludeTag = @('Preview', 'LongRunning', 'AD')
+  })
+  if ($native) {
+    $ids = if ($env:RUNNER_TEST_MODE -eq 'default-entra-selector-drift') { @('MT.9999') } else { $TestId }
+    $quotedIds = @($ids | ForEach-Object { "'$_'" }) -join ', '
+    $report | Add-Member -NotePropertyMembers @{
+      RunMetadata = [pscustomobject]@{ RunId = if ($env:RUNNER_TEST_MODE -eq 'default-entra-stale') { 'stale' } else { $Config.Metadata.RunId } }
+      TenantContext = [pscustomobject]@{ TenantId = $ctx.TenantId; Services = [pscustomobject]@{ Graph = $true } }
+      InvokeCommand = "Invoke-Maester -TestId @($quotedIds) -SkipPack -Path '$Path'"
+      PesterConfig = $null
+    }
+    if ($env:RUNNER_TEST_MODE -eq 'default-entra-ambiguous') {
+      Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value -Value '<test-run/>'
+    }
+  }
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     $html = switch ($env:RUNNER_TEST_MODE) {
       'arbitrary-html' { '<html>exact security finding</html>' }
@@ -294,7 +341,7 @@ function Set-BlobContent {
     @(Get-MaesterDefaultEntraTestIds -AssessmentSelection Default -IncludeOptionalWorkload).Count | Should -Be 0
   }
 
-  It 'validates a curated assessment with policy findings and legitimate skips' {
+  It 'validates a curated assessment with executed native policy findings' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'default-entra-good'
     $env:RUNNER_TEST_MODE = 'default-entra-good'
     $env:RUNNER_TEST_STORAGE = 'test-account'
@@ -333,6 +380,16 @@ function Set-BlobContent {
     @{ Problem = 'an unassessed selected test'; Mode = 'default-entra-not-run'; Message = 'did not assess or explicitly skip' },
     @{ Problem = 'an unexpected executed test'; Mode = 'default-entra-expanded'; Message = 'outside the selected default Entra set' },
     @{ Problem = 'an unexplained skip'; Mode = 'default-entra-unexplained-skip'; Message = 'did not explain why it skipped' }
+    @{ Problem = 'a skipped required case'; Mode = 'default-entra-explained-skip'; Message = 'assessment.nativeExecutionIncomplete' }
+    @{ Problem = 'an empty inventory'; Mode = 'default-entra-empty'; Message = 'empty or invalid test inventory' }
+    @{ Problem = 'a missing ID'; Mode = 'default-entra-missing'; Message = 'did not assess or explicitly skip' }
+    @{ Problem = 'a duplicate ID'; Mode = 'default-entra-duplicate'; Message = 'invalid or duplicate test row' }
+    @{ Problem = 'an unexpected instance'; Mode = 'default-entra-dynamic'; Message = 'assessment.nativeExecutionIncomplete' }
+    @{ Problem = 'a provider diagnostic'; Mode = 'default-entra-operational'; Message = 'assessment.nativeExecutionIncomplete' }
+    @{ Problem = 'a dry run'; Mode = 'default-entra-dry-run'; Message = 'Selection.DryRun must be false' }
+    @{ Problem = 'a stale run ID'; Mode = 'default-entra-stale'; Message = 'assessment.nativeInvocationMismatch' }
+    @{ Problem = 'selection drift'; Mode = 'default-entra-selector-drift'; Message = 'assessment.nativeSelectorMismatch' }
+    @{ Problem = 'unexpected engine XML'; Mode = 'default-entra-ambiguous'; Message = 'assessment.unexpectedPesterEvidence' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
     $env:RUNNER_TEST_MODE = $Mode
@@ -359,7 +416,7 @@ function Set-BlobContent {
   }
 
   It 'blocks publication when explicit execution differs from <Mode>' -ForEach @(
-    @{ Mode = 'explicit-expanded'; Message = 'outside the explicitly requested' },
+    @{ Mode = 'explicit-expanded'; Message = 'assessment.nativeInventoryMismatch' },
     @{ Mode = 'explicit-tag-drift'; Message = 'tag selectors differ' }
   ) {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
@@ -509,6 +566,7 @@ function Set-BlobContent {
   It 'blocks <Mode> before archive, latest, or a success receipt' -ForEach @(
     @{ Mode = 'no-engine'; ErrorId = 'assessment.engineEvidenceInvalid' }
     @{ Mode = 'mixed-engine'; ErrorId = 'assessment.pesterEngineFailure' }
+    @{ Mode = 'mixed-dynamic-native'; ErrorId = 'assessment.nativeInventoryUnsupported' }
     @{ Mode = 'engine-count-drift'; ErrorId = 'assessment.pesterEngineCountMismatch' }
     @{ Mode = 'stale-engine'; ErrorId = 'Maester invocation output path already exists.' }
   ) {
