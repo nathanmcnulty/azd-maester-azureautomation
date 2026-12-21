@@ -17,13 +17,13 @@ function Assert-MaesterJobScheduleIdentity {
   $message = 'The Automation association readback does not match its exact ID, selected GUID, and any supplied name/type.'
   if (-not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
       -not $record.PSObject.Properties['id'] -or $record.id -isnot [string] -or
-      $record.id -ine "$ExpectedAccountId/jobSchedules/$ExpectedJobScheduleId" -or
+      -not [string]::Equals($record.id, "$ExpectedAccountId/jobSchedules/$ExpectedJobScheduleId", [StringComparison]::OrdinalIgnoreCase) -or
       -not $record.PSObject.Properties['properties'] -or $null -eq $record.properties) { throw $message }
   $properties = [pscustomobject]$record.properties
   if (-not $properties.PSObject.Properties['jobScheduleId'] -or $properties.jobScheduleId -isnot [string] -or
-      $properties.jobScheduleId -ine $ExpectedJobScheduleId -or
-      ($record.PSObject.Properties['name'] -and ($record.name -isnot [string] -or $record.name -ine $ExpectedJobScheduleId)) -or
-      ($record.PSObject.Properties['type'] -and ($record.type -isnot [string] -or $record.type -ine 'Microsoft.Automation/automationAccounts/jobSchedules'))) {
+      -not [string]::Equals($properties.jobScheduleId, $ExpectedJobScheduleId, [StringComparison]::OrdinalIgnoreCase) -or
+      ($record.PSObject.Properties['name'] -and ($record.name -isnot [string] -or -not [string]::Equals($record.name, $ExpectedJobScheduleId, [StringComparison]::OrdinalIgnoreCase))) -or
+      ($record.PSObject.Properties['type'] -and ($record.type -isnot [string] -or -not [string]::Equals($record.type, 'Microsoft.Automation/automationAccounts/jobSchedules', [StringComparison]::OrdinalIgnoreCase)))) {
     throw $message
   }
 }
@@ -36,12 +36,19 @@ function Assert-MaesterOwnershipReceiptTarget {
     [Parameter(Mandatory = $true)]$Account,
     [Parameter(Mandatory = $true)]$JobSchedule
   )
+  if ($JobSchedule -is [array] -or
+      ($JobSchedule -isnot [pscustomobject] -and $JobSchedule -isnot [System.Collections.IDictionary])) {
+    throw 'The exact Automation association detail must be a single object.'
+  }
   Assert-MaesterJobScheduleIdentity -ExpectedAccountId $ExpectedAccountId -ExpectedJobScheduleId $ExpectedJobScheduleId -JobSchedule $JobSchedule
-  if (-not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
-      [string]$Account.id -ine $ExpectedAccountId -or
-      [string]$Account.identity.principalId -ine $ExpectedPrincipalId -or
-      [string]$JobSchedule.properties.schedule.name -ine 'maester-weekly-sunday' -or
-      [string]$JobSchedule.properties.runbook.name -ine 'maester-runbook') {
+  $continuation = ([pscustomobject]$JobSchedule).PSObject.Properties['nextLink']
+  if (($continuation -and $null -ne $continuation.Value -and
+        ($continuation.Value -isnot [string] -or $continuation.Value.Length -ne 0)) -or
+      -not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
+      $Account.id -isnot [string] -or -not [string]::Equals($Account.id, $ExpectedAccountId, [StringComparison]::OrdinalIgnoreCase) -or
+      $Account.identity.principalId -isnot [string] -or -not [string]::Equals($Account.identity.principalId, $ExpectedPrincipalId, [StringComparison]::OrdinalIgnoreCase) -or
+      $JobSchedule.properties.schedule.name -isnot [string] -or -not [string]::Equals($JobSchedule.properties.schedule.name, 'maester-weekly-sunday', [StringComparison]::OrdinalIgnoreCase) -or
+      $JobSchedule.properties.runbook.name -isnot [string] -or -not [string]::Equals($JobSchedule.properties.runbook.name, 'maester-runbook', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Provisioned Automation account or jobSchedule does not match the template ownership receipt.'
   }
 }
@@ -393,6 +400,20 @@ function ConvertTo-MaesterJobSchedulePropertiesJson {
   return ConvertTo-MaesterCanonicalJson $copy
 }
 
+function Test-MaesterJobScheduleProjection {
+  param(
+    [Parameter(Mandatory)]$ListedProperties,
+    [Parameter(Mandatory)]$ExactProperties
+  )
+
+  # A null List parameter bag can hide saved values. Only detail supplies those
+  # values in that case. An object in List must agree with detail as returned.
+  $listed = [pscustomobject]$ListedProperties
+  $omitsParameters = $listed.PSObject.Properties['parameters'] -and $null -eq $listed.parameters
+  $expected = ConvertTo-MaesterJobSchedulePropertiesJson $ExactProperties -OmitParameterValues:$omitsParameters
+  return [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $ListedProperties), $expected, [StringComparison]::Ordinal)
+}
+
 function Update-MaesterExistingRunbookRuntime {
   [CmdletBinding()]
   param(
@@ -437,7 +458,7 @@ function Update-MaesterExistingRunbookRuntime {
   $expected = $ExpectedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
   $published = & $GetContent $contentPath
   if ($published -isnot [string] -or [string]::IsNullOrWhiteSpace($published) -or
-      $published.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expected) {
+      -not [string]::Equals($published.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expected, [StringComparison]::Ordinal)) {
     throw 'Published/local runbook content differs before the runtime PATCH.'
   }
   if ($currentRuntime -ieq $ExpectedRuntimeName) {
@@ -456,9 +477,9 @@ function Update-MaesterExistingRunbookRuntime {
   $afterContent = & $GetContent $contentPath
   if ($afterRecord['properties']['runtimeEnvironment'] -isnot [string] -or
       $afterRecord['properties']['runtimeEnvironment'] -ine $ExpectedRuntimeName -or
-      (ConvertTo-MaesterCanonicalJson $afterMetadata) -cne (ConvertTo-MaesterCanonicalJson $beforeMetadata) -or
+      -not [string]::Equals((ConvertTo-MaesterCanonicalJson $afterMetadata), (ConvertTo-MaesterCanonicalJson $beforeMetadata), [StringComparison]::Ordinal) -or
       $afterContent -isnot [string] -or
-      $afterContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expected) {
+      -not [string]::Equals($afterContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expected, [StringComparison]::Ordinal)) {
     throw 'The runtime PATCH did not preserve the published runbook content, metadata, and expected binding.'
   }
   Write-Host "Verified existing runbook runtime binding '$ExpectedRuntimeName' with published content and metadata unchanged."

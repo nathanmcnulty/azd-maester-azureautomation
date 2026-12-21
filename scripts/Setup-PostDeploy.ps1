@@ -237,9 +237,6 @@ function Get-MaesterPostDeployAutomationState {
 # Complete all exact-target, ownership, and live-child checks before any write.
 $initialAutomationState = Get-MaesterPostDeployAutomationState
 $existingAutomationResources = [bool]$initialAutomationState.Resources.Existing
-$originalAssociationProperties = if ($existingAutomationResources) {
-  ConvertTo-MaesterJobSchedulePropertiesJson $initialAutomationState.Resources.JobSchedule.properties
-} else { $null }
 $originalScheduleProperties = if ($existingAutomationResources) {
   ConvertTo-MaesterCanonicalJson $initialAutomationState.Resources.Schedule.properties
 } else { $null }
@@ -256,19 +253,16 @@ function Get-MaesterExactAssociation {
   return $association
 }
 
-$originalExactAssociationProperties = if ($existingAutomationResources) {
+$originalExactAssociation = if ($existingAutomationResources) {
   $association = Get-MaesterExactAssociation -Account $initialAutomationState.Account
-  $exactProperties = ConvertTo-MaesterJobSchedulePropertiesJson $association.properties
-  $listedProperties = $initialAutomationState.Resources.JobSchedule.properties
-  # The list may project saved parameters as null. Preserve the exact GET
-  # separately and require all fields other than projected parameters to agree.
-  $projectedProperties = if ($listedProperties.PSObject.Properties['parameters'] -and $null -eq $listedProperties.parameters) {
-    ConvertTo-MaesterJobSchedulePropertiesJson $association.properties -OmitParameterValues
-  } else { $exactProperties }
-  if ($projectedProperties -cne $originalAssociationProperties) {
+  if (-not (Test-MaesterJobScheduleProjection -ListedProperties $initialAutomationState.Resources.JobSchedule.properties `
+        -ExactProperties $association.properties)) {
     throw 'The existing Automation association properties changed or disagree with the inventory.'
   }
-  $exactProperties
+  $association
+} else { $null }
+$originalExactAssociationProperties = if ($existingAutomationResources) {
+  ConvertTo-MaesterJobSchedulePropertiesJson $originalExactAssociation.properties
 } else { $null }
 if ($preserveExistingAccess) {
   Write-Host 'Verified existing Automation deployment; preserving all permissions, setup receipts, and Easy Auth settings.'
@@ -560,7 +554,7 @@ if ($existingAutomationResources) {
   $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
   $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
   Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
-  $publishLocalContent = $normalizedOriginalContent -cne $expectedRunbookContent
+  $publishLocalContent = -not [string]::Equals($normalizedOriginalContent, $expectedRunbookContent, [StringComparison]::Ordinal)
   if ($preserveExistingAccess -and $publishLocalContent) {
     throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. Reconcile the runbook before upgrading."
   }
@@ -815,7 +809,7 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
   $runbookResource = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$runbookResourceUri" -Headers $armHeaders
   if ($runbookResource.properties.state -eq 'Published') {
     $publishedContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
-    if ($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -ceq $expectedRunbookContent) {
+    if ([string]::Equals($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedRunbookContent, [StringComparison]::Ordinal)) {
       $publishedLocalRunbook = $true
       break
     }
@@ -830,12 +824,13 @@ if (-not $publishedLocalRunbook) { throw 'Local Maester runbook publication was 
 if ($existingAutomationResources) {
   $beforeRuntimeState = Get-MaesterPostDeployAutomationState
   if (-not $beforeRuntimeState.Resources.Existing -or
-      (ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeState.Resources.JobSchedule.properties) -cne $originalAssociationProperties -or
-      (ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
+      -not (Test-MaesterJobScheduleProjection -ListedProperties $beforeRuntimeState.Resources.JobSchedule.properties `
+        -ExactProperties $originalExactAssociation.properties) -or
+      -not [string]::Equals((ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties), $originalScheduleProperties, [StringComparison]::Ordinal)) {
     throw 'The existing Automation association or schedule changed before the runtime PATCH.'
   }
   $beforeRuntimeAssociation = Get-MaesterExactAssociation -Account $beforeRuntimeState.Account
-  if ((ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeAssociation.properties) -cne $originalExactAssociationProperties) {
+  if (-not [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeAssociation.properties), $originalExactAssociationProperties, [StringComparison]::Ordinal)) {
     throw 'The existing Automation association properties changed before the runtime PATCH.'
   }
   Update-MaesterExistingRunbookRuntime -ExpectedAccountId $expectedAutomationAccountId `
@@ -871,11 +866,12 @@ if ($existingAutomationResources) {
   }
 }
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterCanonicalJson $finalAutomationState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
+    -not [string]::Equals((ConvertTo-MaesterCanonicalJson $finalAutomationState.Resources.Schedule.properties), $originalScheduleProperties, [StringComparison]::Ordinal)) {
   throw 'The existing Automation schedule properties changed during postdeployment.'
 }
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterJobSchedulePropertiesJson $finalAutomationState.Resources.JobSchedule.properties) -cne $originalAssociationProperties) {
+    -not (Test-MaesterJobScheduleProjection -ListedProperties $finalAutomationState.Resources.JobSchedule.properties `
+        -ExactProperties $originalExactAssociation.properties)) {
   throw 'The existing Automation association properties changed during final inventory readback.'
 }
 $liveAccount = $finalAutomationState.Account
@@ -885,8 +881,19 @@ if (-not $existingAutomationResources) {
 }
 $verifiedSchedule = Get-MaesterExactAssociation -Account $liveAccount
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties) -cne $originalExactAssociationProperties) {
+    -not [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties), $originalExactAssociationProperties, [StringComparison]::Ordinal)) {
   throw 'The existing Automation association properties changed during postdeployment.'
+}
+if (-not $existingAutomationResources) {
+  $properties = $verifiedSchedule.properties
+  $parameterProperty = $properties.PSObject.Properties['parameters']
+  $parameters = if ($parameterProperty) { $parameterProperty.Value }
+  $runOn = if ($properties.PSObject.Properties['runOn']) { $properties.runOn }
+  if (-not $parameterProperty -or
+      ($null -ne $parameters -and (ConvertTo-MaesterCanonicalJson $parameters) -cne '{}') -or
+      ($null -ne $runOn -and ($runOn -isnot [string] -or $runOn.Length -ne 0))) {
+    throw 'The new Automation association detail does not match the requested empty parameters and cloud worker.'
+  }
 }
 # Preserve existing receipts exactly; explicit adoption records a receipt only
 # after the live association has been verified without rewriting it.
