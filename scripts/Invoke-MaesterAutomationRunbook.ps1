@@ -486,8 +486,7 @@ $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT
 try {
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
   $ErrorActionPreference = 'Continue'
-  $invocationErrors = @()
-  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters -ErrorVariable invocationErrors)
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
 }
 catch {
   throw "Invoke-Maester failed: $($_.Exception.Message)"
@@ -501,7 +500,9 @@ finally {
   }
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
 }
-if ($invocationErrors.Count -gt 0) { throw 'assessment.invocationErrors' }
+if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
+  throw 'assessment.invocationErrors'
+}
 
 # Maester can leave an HTML report even when its test run is incomplete.
 $assessments = @($maesterOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })

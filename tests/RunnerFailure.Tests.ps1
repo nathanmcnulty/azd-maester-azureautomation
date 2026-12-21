@@ -30,6 +30,10 @@ function Invoke-Maester {
     New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
   }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
+  if ($env:RUNNER_TEST_MODE -eq 'result') {
+    try { Write-Error -ErrorAction Stop 'Handled assertion diagnostic inside Maester.' }
+    catch {}
+  }
   if ($env:RUNNER_TEST_MODE -eq 'graph-stream-error') { Write-Error 'Graph entitlement management request forbidden (403).' }
   if ($env:RUNNER_TEST_MODE -ne 'missing') {
     Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
