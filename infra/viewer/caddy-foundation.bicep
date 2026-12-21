@@ -25,9 +25,9 @@ resource projection 'Microsoft.Storage/storageAccounts/blobServices/containers@2
   name: 'viewer-projection'
   parent: blobService
   properties: {
-    publicAccess: storage.properties.allowBlobPublicAccess == false && tenantId == subscription().tenantId
+    publicAccess: storage.properties.allowBlobPublicAccess == false && storage.properties.allowSharedKeyAccess == false && tenantId == subscription().tenantId
       ? 'None'
-      : fail('The projection requires the selected tenant and a storage account with public blob access disabled.')
+      : fail('The projection requires the selected tenant and a storage account with both public blob access and Shared Key disabled.')
   }
 }
 
