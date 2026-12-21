@@ -271,8 +271,15 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
 
 
 
-  It 'executes real Setup imports/publication and Exchange branch: <ExchangeMode>' -ForEach @(
-    @{ ExchangeMode = 'disabled' }, @{ ExchangeMode = 'valid' }, @{ ExchangeMode = 'wrong tenant' }, @{ ExchangeMode = 'missing token' }, @{ ExchangeMode = 'CLI failure' }
+  It 'executes real Setup with Exchange <ExchangeMode> and binding detail <NewDetail>' -ForEach @(
+    @{ ExchangeMode = 'disabled'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'valid'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'wrong tenant'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'missing token'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'CLI failure'; NewDetail = 'expected' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'unexpected parameters' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'hybrid worker' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'missing parameters' }
   ) {
     # Retain every real script/module except the external Graph grant boundary.
     $root = Join-Path $TestDrive ('setup-publication-' + [guid]::NewGuid().ToString('N'))
@@ -308,7 +315,12 @@ Export-ModuleMember -Function *
     $tags = @{ workload = 'maester'; solution = 'automation-account'; environment = 'guard'; managedBy = 'azd' }
     $f.Account = [pscustomobject]@{ id = "$scope/providers/Microsoft.Automation/automationAccounts/aa-guard"; name = 'aa-guard'; type = 'Microsoft.Automation/automationAccounts'; tags = $tags; identity = @{ type = 'SystemAssigned'; principalId = $principal } }
     $f.Storage = [pscustomobject]@{ id = "$scope/providers/Microsoft.Storage/storageAccounts/stguard"; name = 'stguard'; type = 'Microsoft.Storage/storageAccounts'; tags = $tags }
-    $f.Job = [pscustomobject]@{ id = "$($f.Account.id)/jobSchedules/$jobId"; properties = @{ jobScheduleId = $jobId; schedule = @{ name = 'maester-weekly-sunday' }; runbook = @{ name = 'maester-runbook' } } }
+    $f.Job = [pscustomobject]@{ id = "$($f.Account.id)/jobSchedules/$jobId"; properties = [pscustomobject]@{ jobScheduleId = $jobId; schedule = @{ name = 'maester-weekly-sunday' }; runbook = @{ name = 'maester-runbook' }; parameters = @{}; runOn = $null } }
+    switch ($NewDetail) {
+      'unexpected parameters' { $f.Job.properties.parameters = @{ RuntimeValidationOnly = 'true' } }
+      'hybrid worker' { $f.Job.properties.runOn = 'unexpected-worker' }
+      'missing parameters' { $f.Job.properties.PSObject.Properties.Remove('parameters') }
+    }
     $f.Values.automationAccountName = 'aa-guard'; $f.Values.automationPrincipalId = $principal
     $f.Values.STORAGE_ACCOUNT_NAME = 'stguard'; $f.Values.WEB_APP_ENABLED = 'false'
     $f.Values.AUTOMATION_JOB_SCHEDULE_ID = $jobId; $f.Values.AUTOMATION_EXISTING_RESOURCES = 'false'
@@ -316,6 +328,13 @@ Export-ModuleMember -Function *
     try {
       & (Join-Path $root 'scripts/Setup-PostDeploy.ps1') -SubscriptionId $script:guardSub -TenantId $script:guardTenant -EnvironmentName guard -ResourceGroupName rg-guard -IncludeExchange:$exchangeEnabled -IncludeTeams:$false -IncludeAzure:$false
     } catch { $failure = $_ }
+    if ($NewDetail -ne 'expected') {
+      $failure | Should -Not -BeNullOrEmpty
+      $failure.Exception.Message | Should -Match 'new Automation association detail'
+      @($f.Writes | Where-Object { $_ -match '^PUT .*?/jobSchedules/' }).Count | Should -Be 1
+      $f.Values.ContainsKey('AUTOMATION_OWNED_JOB_SCHEDULE_ID') | Should -BeFalse
+      return
+    }
     if ($exchangeEnabled) {
       $exchangeCalls = @($f.Cli | Where-Object { $_ -match '--resource https://outlook.office365.com' })
       $exchangeCalls.Count | Should -Be 1
