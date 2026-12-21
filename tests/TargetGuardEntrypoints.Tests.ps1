@@ -32,7 +32,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $script:guardSavedEnv = @{}
     # Real Set-AzdEnvValue also updates process state; restore every changed key.
     foreach ($variable in Get-ChildItem Env:) { $script:guardSavedEnv[$variable.Name] = $variable.Value }
-    foreach ($name in @('AZURE_ENV_NAME', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'AZURE_LOCATION', 'PERMISSION_PROFILE', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_ADOPT_SOLUTION_TAG', 'MAIL_RECIPIENT', 'MAESTER_STEP_FAILURE_ACTION', 'PSModulePath')) {
+    foreach ($name in @('AZURE_ENV_NAME', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'AZURE_LOCATION', 'PERMISSION_PROFILE', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_ADOPT_SOLUTION_TAG', 'MAIL_RECIPIENT', 'MAESTER_STEP_FAILURE_ACTION', 'INCLUDE_WEB_APP', 'INCLUDE_CONTAINER_WEB_APP', 'INCLUDE_STATIC_WEB_APP', 'PSModulePath')) {
       $script:guardSavedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
       Remove-Item "Env:$name" -ErrorAction SilentlyContinue
     }
@@ -176,6 +176,28 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       else { Set-Item "Function:global:$name" $script:guardSavedFunctions[$name] }
     }
     Remove-Variable targetGuard -Scope Global -ErrorAction SilentlyContinue
+  }
+
+  It 'rejects conflicting viewer selections before the first ARM request' {
+    $global:targetGuard.Values.INCLUDE_WEB_APP = 'true'
+    $env:INCLUDE_CONTAINER_WEB_APP = 'true'
+    { Invoke-GuardEntrypoint 'Run-AzdPreProvision.ps1' } | Should -Throw '*Select only one Maester report viewer*'
+    $global:targetGuard.Cli.Count | Should -Be 0
+    Assert-GuardNoWrites
+  }
+
+  It 'rejects an invalid Caddy flag before the first ARM request' {
+    $global:targetGuard.Values.INCLUDE_CONTAINER_WEB_APP = 'yes'
+    { Invoke-GuardEntrypoint 'Run-AzdPreProvision.ps1' } | Should -Throw '*INCLUDE_CONTAINER_WEB_APP must be true or false*'
+    $global:targetGuard.Cli.Count | Should -Be 0
+    Assert-GuardNoWrites
+  }
+
+  It 'refuses Caddy activation while the reviewed signed image set is unavailable' {
+    $global:targetGuard.Values.INCLUDE_CONTAINER_WEB_APP = 'true'
+    { Invoke-GuardEntrypoint 'Run-AzdPreProvision.ps1' } | Should -Throw '*reviewed signed worker and proxy image set*'
+    $global:targetGuard.Cli.Count | Should -Be 0
+    Assert-GuardNoWrites
   }
 
   It '<Entry> blocks <Fault> before publication, jobs, grants, or environment writes' -ForEach @(
