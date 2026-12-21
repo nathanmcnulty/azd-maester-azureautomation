@@ -21,6 +21,10 @@ $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
 function Write-Step { param([string] $Message) }
 function Invoke-Maester {
+  param([switch]$DisableTelemetry)
+  if ($DisableTelemetry) {
+    New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
+  }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
   if ($env:RUNNER_TEST_MODE -eq 'result') {
     Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
@@ -73,6 +77,7 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
+    (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'telemetry-disabled')) | Should -BeTrue
     Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
   }
 
