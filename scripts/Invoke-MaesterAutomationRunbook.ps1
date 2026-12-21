@@ -334,9 +334,6 @@ function Get-MaesterAssessmentEvidence {
       ($junit.failures + $junit.disabled) -gt $junit.tests) { throw 'assessment.junitCountMismatch' }
   if ([string]::IsNullOrWhiteSpace($result.OutputFiles.OutputHtmlFile) -or [IO.Path]::GetFullPath($result.OutputFiles.OutputHtmlFile) -cne [IO.Path]::GetFullPath($ReportPath)) { throw 'assessment.reportMismatch' }
   if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf) -or (Get-Item -LiteralPath $ReportPath).Length -le 0) { throw 'assessment.reportMissing' }
-  if (@(Get-ChildItem -LiteralPath (Split-Path -Parent $ReportPath) -Recurse -Filter '*.html' -File).Count -ne 1) {
-    throw 'assessment.reportOutputInvalid'
-  }
   [ordered]@{
     Outcome = 'Completed'; Counts = $counts; CoreCases = $core
     JunitErrors = $junit.errors; JunitTests = $junit.tests
@@ -653,6 +650,9 @@ if (@($maesterOutput | Where-Object { $_ -is [System.Management.Automation.Error
   throw 'assessment.invocationErrors'
 }
 $assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $junitPath -TestsPath $testsPath -ReportPath $outputHtmlPath
+if (@(Get-ChildItem -LiteralPath $tempRoot -Recurse -Filter '*.html' -File).Count -ne 1) {
+  throw 'assessment.reportOutputInvalid'
+}
 Write-Output 'Maester assessment health verified; policy findings may remain.'
 $publication = [ordered]@{
   Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'
