@@ -39,7 +39,12 @@ jobs:
         run: |
           Import-Module Pester -RequiredVersion 6.2.0 -Force
           Write-Host "Validation Pester: $((Get-Module Pester).Version)"
-          $result = Invoke-Pester -Path ./tests -CI -PassThru
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests'
+          $config.Run.ExcludePath = (Resolve-Path -LiteralPath './tests/windows/CustomStaging.Tests.ps1').ProviderPath
+          $config.Run.PassThru = $true
+          $config.TestResult.Enabled = $true
+          $result = Invoke-Pester -Configuration $config
           if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -eq 0 -or
               $result.FailedCount -gt 0 -or $result.FailedBlocksCount -gt 0 -or $result.FailedContainersCount -gt 0 -or
               $result.InconclusiveCount -gt 0 -or $result.SkippedCount -gt 0 -or $result.NotRunCount -gt 0) {
@@ -72,3 +77,24 @@ jobs:
             $errors += @($fileErrors)
           }
           if ($errors.Count) { throw ($errors | Out-String) }
+
+  validate-custom-staging-windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify approved custom staging ACL
+        run: |
+          if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Windows custom staging requires PowerShell 7.6 or newer.' }
+          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
+          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          $config = New-PesterConfiguration
+          $config.Run.Path = './tests/windows/CustomStaging.Tests.ps1'
+          $config.Run.PassThru = $true
+          $result = Invoke-Pester -Configuration $config
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -ne 1 -or $result.SkippedCount -ne 0) {
+            throw 'The Windows custom staging regression did not pass exactly once.'
+          }
