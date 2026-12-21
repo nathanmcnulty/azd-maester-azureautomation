@@ -544,6 +544,20 @@ foreach ($test in $tests) {
     default { @() }
   }
   if ($test.Result -ceq 'Failed' -and $records.Count -eq 0) { throw 'assessment.unclassifiedFailure' }
+  if ($test.Result -ceq 'Failed') {
+    # These locked checks write policy details after evaluating the setting.
+    # A failed Pester assertion alone cannot establish that the read completed.
+    $testId = $test.PSObject.Properties['Id']?.Value
+    if ($testId -is [string] -and $testId -cmatch '\AMT\.(?:1024(?:\.[A-Za-z0-9_.-]+)?|1070|110[6-9]|1110)\z') {
+      $detail = $test.PSObject.Properties['ResultDetail']?.Value
+      if ($detail -isnot [Collections.IDictionary] -or $detail.TestResult -isnot [string] -or
+          [string]::IsNullOrWhiteSpace($detail.TestResult) -or
+          -not [string]::IsNullOrEmpty($detail.TestSkipped) -or
+          -not [string]::IsNullOrEmpty($detail.SkippedReason)) {
+        throw 'assessment.unverifiedPolicyFinding'
+      }
+    }
+  }
   foreach ($record in $records) {
     if ($record.FullyQualifiedErrorId -cnotin $allowed) { throw 'assessment.unclassifiedFailure' }
   }

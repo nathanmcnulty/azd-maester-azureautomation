@@ -1,6 +1,6 @@
 Describe 'Maester runner result boundary' {
   AfterAll {
-    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD') {
+    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD', 'RUNNER_TEST_CONTROL_ID') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
@@ -50,6 +50,18 @@ function Invoke-Maester {
   $reason = 'PesterAssertionFailed'
   if ($env:RUNNER_TEST_MODE -eq 'graph-report-error') { $outcome = 'Error'; $reason = 'HttpRequestException' }
   if ($env:RUNNER_TEST_MODE -eq 'graph-failed-row') { $reason = 'HttpResponseException' }
+  $detail = switch -CaseSensitive ($env:RUNNER_TEST_MODE) {
+    'failed-authorization-detail' { @{
+      TestSkipped = 'Error'
+      SkippedReason = 'An error occurred while running the test. Status: 401 (Unauthorized)'
+      TestResult = 'Error. An error occurred while running the test.'
+    } }
+    'failed-policy-detail' { @{
+      TestSkipped = ''
+      SkippedReason = $null
+      TestResult = 'Policy permits unauthorized devices and a catalog name contains Forbidden.'
+    } }
+  }
   if ($PassThru) {
     $engineErrors = [int]($env:RUNNER_TEST_MODE -eq 'mixed-discovery-error')
     $engineCount = if ($env:RUNNER_TEST_MODE -eq 'junit-count-mismatch') { 3 } else { 2 }
@@ -70,7 +82,12 @@ function Invoke-Maester {
       OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
       Tests = @(
         [pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() }
-        [pscustomobject]@{ Result = $outcome; ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = $reason }) }
+        [pscustomobject]@{
+          Id = $env:RUNNER_TEST_CONTROL_ID
+          Result = $outcome
+          ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = $reason })
+          ResultDetail = $detail
+        }
       )
     }
   }
@@ -136,6 +153,42 @@ function Set-BlobContent {
     Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
     (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
       Should -BeExactly '<html>last good assessment</html>'
+  }
+
+  It 'handles <Mode> for <Id> before report publication' -ForEach @(
+    @{ Id = 'MT.1024.synthetic'; Mode = 'failed-authorization-detail'; Blocked = $true }
+    @{ Id = 'MT.1070'; Mode = 'failed-authorization-detail'; Blocked = $true }
+    @{ Id = 'MT.1106'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1107'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1108'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1109'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1110'; Mode = 'failed-assertion-only'; Blocked = $true }
+    @{ Id = 'MT.1070'; Mode = 'failed-policy-detail'; Blocked = $false }
+    @{ Id = 'MT.1024.synthetic'; Mode = 'failed-policy-detail'; Blocked = $false }
+    @{ Id = 'MT.10240.synthetic'; Mode = 'failed-assertion-only'; Blocked = $false }
+    @{ Id = 'MT.11060'; Mode = 'failed-assertion-only'; Blocked = $false }
+    @{ Id = 'MT.1005'; Mode = 'failed-assertion-only'; Blocked = $false }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive "$Id-$Mode"
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_CONTROL_ID = $Id
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $null = New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT
+    try {
+      $output = & pwsh -NoProfile -File $harnessPath 2>&1
+      $LASTEXITCODE | Should -Be ([int]$Blocked)
+      $latest = Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob'
+      if ($Blocked) {
+        ($output -join [Environment]::NewLine) | Should -Match 'assessment.unverifiedPolicyFinding'
+        Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
+        (Get-Content -LiteralPath $latest -Raw).Trim() | Should -BeExactly '<html>last good assessment</html>'
+      }
+      else {
+        (Get-Content -LiteralPath $latest -Raw).Trim() | Should -BeExactly '<html>security finding</html>'
+      }
+    }
+    finally { [Environment]::SetEnvironmentVariable('RUNNER_TEST_CONTROL_ID', [Management.Automation.Language.NullString]::Value, 'Process') }
   }
 
   It 'preserves genuine test findings as a successful runner result' {
