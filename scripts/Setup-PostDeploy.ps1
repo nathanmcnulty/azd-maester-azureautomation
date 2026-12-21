@@ -554,7 +554,7 @@ if ($existingAutomationResources) {
   $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedOriginalContent)))
   $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($expectedRunbookContent)))
   Write-Host "Published/local normalized runbook SHA-256: $originalHash / $localHash"
-  $publishLocalContent = $normalizedOriginalContent -cne $expectedRunbookContent
+  $publishLocalContent = -not [string]::Equals($normalizedOriginalContent, $expectedRunbookContent, [StringComparison]::Ordinal)
   if ($preserveExistingAccess -and $publishLocalContent) {
     throw "Runtime-only preservation requires matching published/local runbook content. SHA-256 mismatch: published $originalHash; local $localHash. Reconcile the runbook before upgrading."
   }
@@ -809,7 +809,7 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
   $runbookResource = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$runbookResourceUri" -Headers $armHeaders
   if ($runbookResource.properties.state -eq 'Published') {
     $publishedContent = [string](Invoke-RestMethod -Method GET -Uri "https://management.azure.com$contentUri" -Headers $armHeaders)
-    if ($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -ceq $expectedRunbookContent) {
+    if ([string]::Equals($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedRunbookContent, [StringComparison]::Ordinal)) {
       $publishedLocalRunbook = $true
       break
     }
@@ -826,11 +826,11 @@ if ($existingAutomationResources) {
   if (-not $beforeRuntimeState.Resources.Existing -or
       -not (Test-MaesterJobScheduleProjection -ListedProperties $beforeRuntimeState.Resources.JobSchedule.properties `
         -ExactProperties $originalExactAssociation.properties) -or
-      (ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
+      -not [string]::Equals((ConvertTo-MaesterCanonicalJson $beforeRuntimeState.Resources.Schedule.properties), $originalScheduleProperties, [StringComparison]::Ordinal)) {
     throw 'The existing Automation association or schedule changed before the runtime PATCH.'
   }
   $beforeRuntimeAssociation = Get-MaesterExactAssociation -Account $beforeRuntimeState.Account
-  if ((ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeAssociation.properties) -cne $originalExactAssociationProperties) {
+  if (-not [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $beforeRuntimeAssociation.properties), $originalExactAssociationProperties, [StringComparison]::Ordinal)) {
     throw 'The existing Automation association properties changed before the runtime PATCH.'
   }
   Update-MaesterExistingRunbookRuntime -ExpectedAccountId $expectedAutomationAccountId `
@@ -866,7 +866,7 @@ if ($existingAutomationResources) {
   }
 }
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterCanonicalJson $finalAutomationState.Resources.Schedule.properties) -cne $originalScheduleProperties) {
+    -not [string]::Equals((ConvertTo-MaesterCanonicalJson $finalAutomationState.Resources.Schedule.properties), $originalScheduleProperties, [StringComparison]::Ordinal)) {
   throw 'The existing Automation schedule properties changed during postdeployment.'
 }
 if ($existingAutomationResources -and
@@ -881,7 +881,7 @@ if (-not $existingAutomationResources) {
 }
 $verifiedSchedule = Get-MaesterExactAssociation -Account $liveAccount
 if ($existingAutomationResources -and
-    (ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties) -cne $originalExactAssociationProperties) {
+    -not [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $verifiedSchedule.properties), $originalExactAssociationProperties, [StringComparison]::Ordinal)) {
   throw 'The existing Automation association properties changed during postdeployment.'
 }
 if (-not $existingAutomationResources) {
@@ -891,7 +891,7 @@ if (-not $existingAutomationResources) {
   $runOn = if ($properties.PSObject.Properties['runOn']) { $properties.runOn }
   if (-not $parameterProperty -or
       ($null -ne $parameters -and (ConvertTo-MaesterCanonicalJson $parameters) -cne '{}') -or
-      ($null -ne $runOn -and ($runOn -isnot [string] -or $runOn -cne ''))) {
+      ($null -ne $runOn -and ($runOn -isnot [string] -or $runOn.Length -ne 0))) {
     throw 'The new Automation association detail does not match the requested empty parameters and cloud worker.'
   }
 }
