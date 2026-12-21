@@ -444,8 +444,12 @@ function Assert-AutomationCustomAssessment {
       $tests.Count -eq 0 -or $result.TotalCount -ne $tests.Count -or $result.ErrorCount -ne 0) {
     throw 'custom.assessmentInvalid'
   }
+  $counts = @{ Passed = 0; Failed = 0; Skipped = 0; NotRun = 0; Investigate = 0 }
   foreach ($test in $tests) {
-    if ($test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate')) { throw 'custom.assessmentInvalid' }
+    if ($null -eq $test -or $test.Result -isnot [string] -or
+        $test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate') -or
+        -not $test.PSObject.Properties['ErrorRecord']) { throw 'custom.assessmentInvalid' }
+    $counts[$test.Result]++
     $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
     $allowed = switch -CaseSensitive ($test.Result) {
       'Failed' { 'PesterAssertionFailed' }
@@ -457,6 +461,10 @@ function Assert-AutomationCustomAssessment {
       throw 'custom.assessmentExecutionFailed'
     }
   }
+  foreach ($state in $counts.Keys) {
+    if ($result.($state + 'Count') -ne $counts[$state]) { throw 'custom.assessmentInvalid' }
+  }
+  if ($counts.Passed + $counts.Failed -eq 0) { throw 'custom.assessmentInvalid' }
   $settings = [Xml.XmlReaderSettings]::new()
   $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
   $settings.XmlResolver = $null
@@ -467,13 +475,28 @@ function Assert-AutomationCustomAssessment {
     $xml.XmlResolver = $null
     $xml.Load($reader)
   } finally { $reader.Dispose() }
-  if ($xml.DocumentElement.get_Name() -cne 'testsuites' -or $xml.DocumentElement.GetAttribute('errors') -cne '0' -or
-      $xml.DocumentElement.GetAttribute('tests') -cne [string]$tests.Count) { throw 'custom.assessmentInvalid' }
+  $root = $xml.DocumentElement
+  if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw 'custom.assessmentInvalid' }
+  $junit = @{}
+  foreach ($name in 'tests','errors','failures','disabled') {
+    $number = 0
+    $value = $root.GetAttribute($name)
+    if ($value -cnotmatch '\A(?:0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
+      throw 'custom.assessmentInvalid'
+    }
+    $junit[$name] = $number
+  }
+  $investigateFailures = $junit.failures - $counts.Failed
+  $investigateDisabled = $junit.disabled - $counts.Skipped - $counts.NotRun
+  if ($junit.errors -ne 0 -or $junit.tests -ne $tests.Count -or
+      $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
+      ($investigateFailures + $investigateDisabled) -gt $counts.Investigate -or
+      ([long]$junit.failures + $junit.disabled) -gt $junit.tests) { throw 'custom.assessmentInvalid' }
 
   $report = Get-Item -LiteralPath $result.OutputFiles.OutputHtmlFile -ErrorAction Stop
   if ($report.PSIsContainer -or $report.Length -le 0 -or
       $report.Directory.FullName -cne [IO.Path]::GetFullPath($OutputFolder)) { throw 'custom.reportInvalid' }
-  [pscustomobject]@{ Path = $report.FullName; FailedCount = @($tests | Where-Object Result -CEQ 'Failed').Count }
+  [pscustomobject]@{ Path = $report.FullName; FailedCount = $counts.Failed }
 }
 
 function Invoke-MaesterAutomationCustomAssessment {
