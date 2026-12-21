@@ -16,6 +16,7 @@ BeforeAll {
         }
         [Environment]::SetEnvironmentVariable($Name, $valueToRestore, 'Process')
     }
+    function Copy-MaesterRecommendationSuite { param($SourcePath, $StageRoot); $SourcePath }
     function Invoke-Maester {
         param($Path, $OutputFolder, $OutputFolderFileName, [switch]$NonInteractive, [switch]$DisableTelemetry, [switch]$PassThru, $PesterConfiguration)
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
@@ -79,7 +80,12 @@ Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
         $configStart = $script:runner.IndexOf('$pesterConfig = [PesterConfiguration]@{')
         $configEnd = $script:runner.IndexOf('$maesterInvokeParameters =', $configStart)
         if ($configStart -lt 0 -or $configEnd -lt $configStart) { throw 'Production Pester configuration was not found.' }
-        $configuration = $script:runner.Substring($configStart, $configEnd - $configStart)
+        $ast = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
+        $excludeDrift = $ast.Find({
+            param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$pesterConfig.Run.ExcludePath'
+        }, $true)
+        $configuration = $script:runner.Substring($configStart, $configEnd - $configStart) + $excludeDrift.Extent.Text
         $harness = @'
 param([string]$TestsPath)
 $ErrorActionPreference = 'Stop'
