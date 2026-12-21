@@ -573,12 +573,6 @@ $maesterInvokeParameters = @{
   PesterConfiguration = $pesterConfig
 }
 
-if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  $maesterInvokeParameters['MailRecipient'] = $MailRecipient
-  $maesterInvokeParameters['MailUserId'] = $MailRecipient
-  Write-Output "Email notifications enabled for recipient: $MailRecipient"
-}
-
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 $assessmentInvocationErrors = @()
 $recommendationStage = $null
@@ -732,6 +726,11 @@ if ([string]::IsNullOrWhiteSpace($assessment.OutputFiles.OutputHtmlFile) -or
 Write-Output 'Invoke-Maester execution completed.'
 Write-Output "Using generated HTML report: $outputHtmlPath"
 Write-Output "Maester run completed. Report generated successfully."
+
+if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
+  # A fresh claim path cannot prove that a resumed job never attempted mail.
+  Write-Warning 'assessment.mailHistoryUnverified: Maester email notification is held pending verified delivery history.'
+}
 
 # ──────────────────────────────────────────────
 # Upload results to storage

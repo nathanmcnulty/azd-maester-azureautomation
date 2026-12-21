@@ -1,6 +1,6 @@
 Describe 'Maester runner result boundary' {
   AfterAll {
-    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD', 'RUNNER_TEST_CONTROL_ID') {
+    foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD', 'RUNNER_TEST_CONTROL_ID', 'RUNNER_TEST_MAIL_PARAMETER', 'RUNNER_TEST_MAIL_VARIABLE') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
@@ -12,6 +12,10 @@ Describe 'Maester runner result boundary' {
     $end = $source.IndexOf('# Publish to web app', $start)
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
+    $mailStart = $source.IndexOf('if (-not $MailRecipient) {')
+    $mailEnd = $source.IndexOf('$tempRoot =', $mailStart)
+    if ($mailStart -lt 0 -or $mailEnd -le $mailStart) { throw 'Could not isolate the production mail fallback.' }
+    $mailFallback = $source.Substring($mailStart, $mailEnd - $mailStart)
     $harness = @'
 Import-Module Pester -RequiredVersion 6.2.0
 $ErrorActionPreference = 'Continue'
@@ -22,15 +26,29 @@ function Copy-MaesterRecommendationSuite { param($SourcePath,$StageRoot); $Sourc
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
+$MailRecipient = $env:RUNNER_TEST_MAIL_PARAMETER
 $latestPath = Join-Path $tempRoot 'latest.blob'
 Set-Content -LiteralPath $latestPath -Value '<html>last good assessment</html>'
 if ($env:RUNNER_TEST_MODE -eq 'stale-junit') {
   Set-Content -LiteralPath (Join-Path $tempRoot 'pester-junit.xml') '<testsuites tests="2" errors="0" failures="1" disabled="0" />'
 }
 function Write-Step { param([string] $Message) }
+function Get-AutomationVariable {
+  param([string]$Name)
+  if ($Name -cne 'MailRecipient') { throw 'Offline fixture received an unexpected Automation variable request.' }
+  New-Item -Path (Join-Path $tempRoot 'mail-variable-read') -ItemType File -Force | Out-Null
+  $env:RUNNER_TEST_MAIL_VARIABLE
+}
+function Send-MtMail {
+  New-Item -Path (Join-Path $tempRoot 'mail-attempted') -ItemType File -Force | Out-Null
+  throw 'Offline fixture forbids sending mail.'
+}
 function Invoke-Maester {
   [CmdletBinding()]
-  param($Path,$OutputFolder,$OutputFolderFileName,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration)
+  param($Path,$OutputFolder,$OutputFolderFileName,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration,$MailRecipient,$MailUserId)
+  if ($PSBoundParameters.ContainsKey('MailRecipient') -or $PSBoundParameters.ContainsKey('MailUserId')) {
+    Send-MtMail
+  }
   if ($DisableTelemetry) {
     New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
   }
@@ -125,9 +143,11 @@ function Set-BlobContent {
     Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value 'yes'
     if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
     Copy-Item -LiteralPath $SourcePath -Destination $latestPath
+  } elseif ($BlobName -like 'maester-report-*.html.gz') {
+    New-Item -Path (Join-Path $tempRoot 'archive-attempted') -ItemType File -Force | Out-Null
   }
 }
-'@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
+'@ + "`n" + $mailFallback + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
     $harnessPath = Join-Path $TestDrive 'runner-harness.ps1'
     Set-Content -LiteralPath $harnessPath -Value $harness
   }
@@ -237,6 +257,44 @@ function Set-BlobContent {
     (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
       Should -BeExactly '<html>security finding</html>'
     Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'assessment.html') -Raw | Should -Match 'security finding'
+  }
+
+  It 'keeps configured mail held and preserves the last-good contract for <Case>' -ForEach @(
+    @{ Case = 'explicit recipient'; Explicit = 'explicit@example.invalid'; Fallback = 'fallback@example.invalid'; Mode = 'result'; ReadsVariable = $false; HeldWarning = $true }
+    @{ Case = 'variable recipient'; Explicit = ''; Fallback = 'fallback@example.invalid'; Mode = 'result'; ReadsVariable = $true; HeldWarning = $true }
+    @{ Case = 'unconfigured recipient'; Explicit = ''; Fallback = ''; Mode = 'result'; ReadsVariable = $true; HeldWarning = $false }
+    @{ Case = 'failed assessment'; Explicit = 'explicit@example.invalid'; Fallback = ''; Mode = 'graph-report-error'; ReadsVariable = $false; HeldWarning = $false }
+  ) {
+    $temp = Join-Path $TestDrive "mail-$Case"
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    $env:RUNNER_TEST_TEMP_ROOT = $temp
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_MAIL_PARAMETER = $Explicit
+    $env:RUNNER_TEST_MAIL_VARIABLE = $Fallback
+    try {
+      $output = (& pwsh -NoProfile -File $harnessPath 2>&1) -join "`n"
+      $exit = $LASTEXITCODE
+      Test-Path -LiteralPath (Join-Path $temp 'archive-attempted') | Should -Be ($Mode -eq 'result')
+      if ($Mode -eq 'result') {
+        $exit | Should -Be 0 -Because $output
+        $output | Should -Match 'RUNNER_SUCCESS'
+        (Get-Content (Join-Path $temp 'latest.blob') -Raw).Trim() | Should -BeExactly '<html>security finding</html>'
+      } else {
+        $exit | Should -Be 1
+        $output | Should -Not -Match 'RUNNER_SUCCESS'
+        (Get-Content (Join-Path $temp 'latest.blob') -Raw).Trim() | Should -BeExactly '<html>last good assessment</html>'
+      }
+      ($output -match 'assessment.mailHistoryUnverified') | Should -Be $HeldWarning
+      $output | Should -Not -Match 'example\.invalid'
+      Test-Path -LiteralPath (Join-Path $temp 'mail-variable-read') | Should -Be $ReadsVariable
+      Test-Path -LiteralPath (Join-Path $temp 'mail-attempted') | Should -BeFalse
+    }
+    finally {
+      $env:RUNNER_TEST_MAIL_PARAMETER = $null
+      $env:RUNNER_TEST_MAIL_VARIABLE = $null
+    }
   }
 
   It 'exits nonzero when publishing the latest report fails' {

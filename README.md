@@ -31,9 +31,11 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Include Web App / Exchange / Teams / Azure
 - Security group object ID (required when Web App is enabled)
 - Azure RBAC scopes (when Azure is enabled)
-- Optional mail recipient
+- Optional mail recipient (delivery held pending verified job history)
 
 For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is set, `preup` creates it automatically when missing.
+
+The Automation runner preserves the configured mail recipient and reports a delivery hold when it completes a healthy assessment with mail configured. Report publication continues through the usual health checks. A missing claim in the current account or container cannot distinguish a fresh job from a pre-claim job, an expired archive claim, or a job whose claim was in another namespace or account. Replaying historical jobs requires independently verified history and separate activation approval.
 
 ## Advanced options (optional)
 
