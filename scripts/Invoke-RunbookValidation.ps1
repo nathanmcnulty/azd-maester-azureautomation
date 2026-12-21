@@ -58,6 +58,28 @@ $jobBody = @{
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
+if ($RuntimeValidationOnly) {
+  # Only the reviewed maintained runbook is known to honor the runtime-only switch.
+  $expectedContent = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
+  try {
+    $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+    $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  }
+  catch { throw 'validation.publishedContentUnavailable: cannot verify published source before runtime-only submission.' }
+  if ($publishedRunbook -is [array] -or $publishedRunbook -isnot [pscustomobject] -or
+      $publishedRunbook.id -isnot [string] -or $publishedRunbook.id -ine "$basePath/runbooks/$RunbookName" -or
+      $publishedRunbook.type -isnot [string] -or $publishedRunbook.type -ine 'Microsoft.Automation/automationAccounts/runbooks' -or
+      $publishedRunbook.properties.state -isnot [string] -or $publishedRunbook.properties.state -cne 'Published' -or
+      $publishedRunbook.properties.runbookType -isnot [string] -or $publishedRunbook.properties.runbookType -cne 'PowerShell') {
+    throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook.'
+  }
+  if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -or
+      $publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expectedContent) {
+    throw 'validation.publishedContentMismatch: published source differs from the maintained runtime-only runbook.'
+  }
+}
+
 $null = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
 Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders -Body $jobBody -ContentType 'application/json' | Out-Null
 Write-Host "Started runbook job: $jobId"
@@ -117,6 +139,18 @@ if ($status -ne 'Completed') {
     throw "Runbook job did not complete successfully. Final status: $status. Exception: $exception"
   }
   throw "Runbook job did not complete successfully. Final status: $status"
+}
+
+if ($RuntimeValidationOnly) {
+  # Read the source bound to this job, independent of subsequent publication.
+  try {
+    $jobContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+  }
+  catch { throw 'validation.jobContentUnavailable: cannot verify the source bound to the runtime-only job.' }
+  if ($jobContent -isnot [string] -or $jobContent.Length -gt 1048576 -or
+      $jobContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expectedContent) {
+    throw 'validation.jobContentMismatch: runtime-only job source differs from the reviewed runbook.'
+  }
 }
 
 Write-Host 'Runbook validation completed successfully.'
