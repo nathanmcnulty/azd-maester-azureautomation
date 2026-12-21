@@ -42,10 +42,8 @@ Invoke-MaesterPreProvision `
   -Location $location
 
 Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-$selectedValues = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-if ($LASTEXITCODE -ne 0 -or -not $selectedValues -or $selectedValues['AZURE_ENV_NAME'] -ine $EnvironmentName) {
-  throw 'Could not verify the selected azd environment after the preprovision wizard.'
-}
+$selectedValues = Read-MaesterAzdEnvironmentValues -EnvironmentName $EnvironmentName -AzdArguments @('env', 'get-values', '-e', $EnvironmentName, '--output', 'json') `
+  -FailureMessage 'Could not verify the selected azd environment after the preprovision wizard.'
 if (($env:AZURE_SUBSCRIPTION_ID -and $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
     ($env:AZURE_TENANT_ID -and $selectedValues['AZURE_TENANT_ID'] -ine $env:AZURE_TENANT_ID) -or
     ($TenantId -and $selectedValues['AZURE_TENANT_ID'] -ine $TenantId)) {
