@@ -471,6 +471,7 @@ $maesterInvokeParameters = @{
   Path                = $testsPath
   OutputFolder        = $tempRoot
   NonInteractive      = $true
+  DisableTelemetry    = $true
   PesterConfiguration = $pesterConfig
 }
 
