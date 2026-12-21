@@ -13,7 +13,7 @@ Describe 'Maester runner result boundary' {
     if ($start -lt 0 -or $end -le $start) { throw 'Could not isolate the production Maester run and report block.' }
     $runBlock = $source.Substring($start, $end - $start)
     $harness = @'
-Import-Module Pester -RequiredVersion 6.2.0 -Force
+Import-Module Pester -RequiredVersion 6.2.0
 $ErrorActionPreference = 'Continue'
 $maesterInvokeParameters = @{}
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
@@ -21,19 +21,48 @@ $testsPath = $tempRoot
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
+$latestPath = Join-Path $tempRoot 'latest.blob'
+Set-Content -LiteralPath $latestPath -Value '<html>last good assessment</html>'
 function Write-Step { param([string] $Message) }
 function Invoke-Maester {
-  param([switch]$DisableTelemetry)
+  [CmdletBinding()]
+  param($Path,$OutputFolder,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$PassThru,$PesterConfiguration)
   if ($DisableTelemetry) {
     New-Item -Path (Join-Path $tempRoot 'telemetry-disabled') -ItemType File | Out-Null
   }
   if ($env:RUNNER_TEST_DRIFT_DEFAULT -eq '1') {
-    if ($null -ne [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')) { throw 'Ordinary run inherited a drift input path.' }
-    if ($maesterInvokeParameters.PesterConfiguration.Run.ExcludePath.Value -notcontains (Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) { throw 'Ordinary run did not exclude MT1060.' }
+    if ($null -ne [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')) { throw 'Ordinary run inherited a drift input path.' }
+    if ($PesterConfiguration.Run.ExcludePath.Value -notcontains (Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')) { throw 'Ordinary run did not exclude MT1060.' }
   }
   if ($env:RUNNER_TEST_MODE -eq 'throw') { throw 'simulated execution failure' }
   if ($env:RUNNER_TEST_MODE -eq 'result') {
+    try { Write-Error -ErrorAction Stop 'Handled assertion diagnostic inside Maester.' }
+    catch {}
+  }
+  if ($env:RUNNER_TEST_MODE -eq 'graph-stream-error') { Write-Error 'Graph entitlement management request forbidden (403).' }
+  if ($env:RUNNER_TEST_MODE -ne 'missing') {
     Set-Content -LiteralPath (Join-Path $tempRoot 'report.html') -Value '<html>security finding</html>'
+  }
+  $outcome = 'Failed'
+  $reason = 'PesterAssertionFailed'
+  if ($env:RUNNER_TEST_MODE -eq 'graph-report-error') { $outcome = 'Error'; $reason = 'HttpRequestException' }
+  if ($env:RUNNER_TEST_MODE -eq 'graph-failed-row') { $reason = 'HttpResponseException' }
+  if ($PassThru) {
+    [pscustomobject]@{
+      EndOfJson = 'EndOfJson'
+      CurrentVersion = [version]'2.2.0'
+      TotalCount = 2
+      PassedCount = 1
+      FailedCount = [int]($outcome -eq 'Failed')
+      ErrorCount = [int]($outcome -eq 'Error')
+      InvestigateCount = 0
+      SkippedCount = 0
+      NotRunCount = 0
+      Tests = @(
+        [pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() }
+        [pscustomobject]@{ Result = $outcome; ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = $reason }) }
+      )
+    }
   }
 }
 function Get-PlainToken { 'test-token' }
@@ -43,6 +72,7 @@ function Set-BlobContent {
   if ($BlobName -eq 'latest.html') {
     Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value 'yes'
     if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
+    Copy-Item -LiteralPath $SourcePath -Destination $latestPath
   }
 }
 '@ + "`n" + $runBlock + "`nWrite-Output 'RUNNER_SUCCESS'`n"
@@ -85,7 +115,7 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.html').Count | Should -Be 0
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') | Should -BeFalse
   }
 
   It 'exits nonzero when Maester produces no report' {
@@ -97,19 +127,40 @@ function Set-BlobContent {
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 1
     @($output) -join "`n" | Should -Not -Match 'RUNNER_SUCCESS|Maester Run Completed'
-    @(Get-ChildItem -LiteralPath $env:RUNNER_TEST_TEMP_ROOT -Filter '*.html').Count | Should -Be 0
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') | Should -BeFalse
+  }
+
+  It 'fails a Graph-incomplete assessment before replacing the last good report for <Mode>' -ForEach @(
+    @{ Mode = 'graph-stream-error'; Expected = 'assessment.invocationErrors' },
+    @{ Mode = 'graph-report-error'; Expected = 'assessment.maesterErrors' },
+    @{ Mode = 'graph-failed-row'; Expected = 'assessment.unclassifiedFailure' }
+  ) {
+    $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive $Mode
+    $env:RUNNER_TEST_MODE = $Mode
+    $env:RUNNER_TEST_STORAGE = 'test-account'
+    $env:RUNNER_TEST_FAIL_UPLOAD = '0'
+    New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT -Force | Out-Null
+    $output = & pwsh -NoProfile -File $harnessPath 2>&1
+    $LASTEXITCODE | Should -Be 1
+    ($output -join "`n") | Should -Match ([regex]::Escape($Expected))
+    ($output -join "`n") | Should -Not -Match 'RUNNER_SUCCESS|Uploaded latest report pointer'
+    Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest-attempted') | Should -BeFalse
+    (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
+      Should -BeExactly '<html>last good assessment</html>'
   }
 
   It 'preserves genuine test findings as a successful runner result' {
     $env:RUNNER_TEST_TEMP_ROOT = Join-Path $TestDrive 'finding'
     $env:RUNNER_TEST_MODE = 'result'
-    $env:RUNNER_TEST_STORAGE = ''
+    $env:RUNNER_TEST_STORAGE = 'test-account'
     $env:RUNNER_TEST_FAIL_UPLOAD = '0'
     New-Item -ItemType Directory -Path $env:RUNNER_TEST_TEMP_ROOT | Out-Null
     $output = & pwsh -NoProfile -File $harnessPath 2>&1
     $LASTEXITCODE | Should -Be 0
     @($output) -join "`n" | Should -Match 'RUNNER_SUCCESS'
     (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'telemetry-disabled')) | Should -BeTrue
+    (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'latest.blob') -Raw).Trim() |
+      Should -BeExactly '<html>security finding</html>'
     Get-Content -LiteralPath (Join-Path $env:RUNNER_TEST_TEMP_ROOT 'report.html') -Raw | Should -Match 'security finding'
   }
 
