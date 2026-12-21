@@ -215,7 +215,7 @@ if ($preserveUpgradeAccess) {
     $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($publishedContent)))
     $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localContent)))
     Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
-    if ($publishedContent -cne $localContent) {
+    if (-not [string]::Equals($publishedContent, $localContent, [StringComparison]::Ordinal)) {
       throw 'Runtime-only upgrade requires matching published/local runbook content; review and separately authorize any script replacement before retrying.'
     }
   }

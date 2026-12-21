@@ -70,12 +70,12 @@ if ($RuntimeValidationOnly) {
   if ($publishedRunbook -is [array] -or $publishedRunbook -isnot [pscustomobject] -or
       $publishedRunbook.id -isnot [string] -or $publishedRunbook.id -ine "$basePath/runbooks/$RunbookName" -or
       $publishedRunbook.type -isnot [string] -or $publishedRunbook.type -ine 'Microsoft.Automation/automationAccounts/runbooks' -or
-      $publishedRunbook.properties.state -isnot [string] -or $publishedRunbook.properties.state -cne 'Published' -or
-      $publishedRunbook.properties.runbookType -isnot [string] -or $publishedRunbook.properties.runbookType -cne 'PowerShell') {
+      $publishedRunbook.properties.state -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.state, 'Published', [StringComparison]::Ordinal) -or
+      $publishedRunbook.properties.runbookType -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.runbookType, 'PowerShell', [StringComparison]::Ordinal)) {
     throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook.'
   }
   if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -or
-      $publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expectedContent) {
+      -not [string]::Equals($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedContent, [StringComparison]::Ordinal)) {
     throw 'validation.publishedContentMismatch: published source differs from the maintained runtime-only runbook.'
   }
 }
@@ -148,7 +148,7 @@ if ($RuntimeValidationOnly) {
   }
   catch { throw 'validation.jobContentUnavailable: cannot verify the source bound to the runtime-only job.' }
   if ($jobContent -isnot [string] -or $jobContent.Length -gt 1048576 -or
-      $jobContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expectedContent) {
+      -not [string]::Equals($jobContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedContent, [StringComparison]::Ordinal)) {
     throw 'validation.jobContentMismatch: runtime-only job source differs from the reviewed runbook.'
   }
 }

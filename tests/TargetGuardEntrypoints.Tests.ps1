@@ -132,12 +132,14 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook/content\?') {
         if ($f.SourceFault -eq 'unavailable preflight') { throw 'Synthetic missing published content' }
         if ($f.SourceFault -eq 'older published source') { return '# no runtime-only contract' }
+        if ($f.SourceFault -eq 'ordinal published drift') { return $f.RunbookContent.Insert(10, [string][char]0x00AD) }
         if ($f.SourceFault -eq 'disabled after source') { $f.Metadata.state = 'Disabled' }
         return $f.RunbookContent
       }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/runbookContent\?') {
         if ($f.SourceFault -eq 'unavailable job snapshot') { throw 'Synthetic missing job snapshot' }
         if ($f.SourceFault -eq 'different job source') { return '# different executable' }
+        if ($f.SourceFault -eq 'ordinal job drift') { return $f.RunbookContent.Insert(10, [string][char]0x00AD) }
         return $f.RunbookContent
       }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') { return [pscustomobject]@{ value = @() } }
@@ -266,6 +268,8 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     @{ Fault = 'older published source'; Expected = '*publishedContentMismatch*'; Submit = $false }
     @{ Fault = 'disabled after source'; Expected = '*Enabled*'; Submit = $false }
     @{ Fault = 'different job source'; Expected = '*jobContentMismatch*'; Submit = $true }
+    @{ Fault = 'ordinal published drift'; Expected = '*publishedContentMismatch*'; Submit = $false }
+    @{ Fault = 'ordinal job drift'; Expected = '*jobContentMismatch*'; Submit = $true }
     @{ Fault = 'unavailable job snapshot'; Expected = '*jobContentUnavailable*'; Submit = $true }
   ) {
     $f = $global:targetGuard
@@ -334,6 +338,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     @{ ExchangeMode = 'CLI failure'; NewDetail = 'expected' }
     @{ ExchangeMode = 'disabled'; NewDetail = 'unexpected parameters' }
     @{ ExchangeMode = 'disabled'; NewDetail = 'hybrid worker' }
+    @{ ExchangeMode = 'disabled'; NewDetail = 'ordinal worker target' }
     @{ ExchangeMode = 'disabled'; NewDetail = 'missing parameters' }
   ) {
     # Retain every real script/module except the external Graph grant boundary.
@@ -374,6 +379,7 @@ Export-ModuleMember -Function *
     switch ($NewDetail) {
       'unexpected parameters' { $f.Job.properties.parameters = @{ RuntimeValidationOnly = 'true' } }
       'hybrid worker' { $f.Job.properties.runOn = 'unexpected-worker' }
+      'ordinal worker target' { $f.Job.properties.runOn = [string][char]0x00AD }
       'missing parameters' { $f.Job.properties.PSObject.Properties.Remove('parameters') }
     }
     $f.Values.automationAccountName = 'aa-guard'; $f.Values.automationPrincipalId = $principal

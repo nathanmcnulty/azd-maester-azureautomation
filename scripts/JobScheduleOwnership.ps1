@@ -43,7 +43,7 @@ function Assert-MaesterOwnershipReceiptTarget {
   Assert-MaesterJobScheduleIdentity -ExpectedAccountId $ExpectedAccountId -ExpectedJobScheduleId $ExpectedJobScheduleId -JobSchedule $JobSchedule
   $continuation = ([pscustomobject]$JobSchedule).PSObject.Properties['nextLink']
   if (($continuation -and $null -ne $continuation.Value -and
-        ($continuation.Value -isnot [string] -or $continuation.Value -cne '')) -or
+        ($continuation.Value -isnot [string] -or $continuation.Value.Length -ne 0)) -or
       -not (Test-MaesterGuid -Value $ExpectedJobScheduleId) -or
       [string]$Account.id -ine $ExpectedAccountId -or
       [string]$Account.identity.principalId -ine $ExpectedPrincipalId -or
@@ -411,7 +411,7 @@ function Test-MaesterJobScheduleProjection {
   $listed = [pscustomobject]$ListedProperties
   $omitsParameters = $listed.PSObject.Properties['parameters'] -and $null -eq $listed.parameters
   $expected = ConvertTo-MaesterJobSchedulePropertiesJson $ExactProperties -OmitParameterValues:$omitsParameters
-  return (ConvertTo-MaesterJobSchedulePropertiesJson $ListedProperties) -ceq $expected
+  return [string]::Equals((ConvertTo-MaesterJobSchedulePropertiesJson $ListedProperties), $expected, [StringComparison]::Ordinal)
 }
 
 function Update-MaesterExistingRunbookRuntime {
@@ -458,7 +458,7 @@ function Update-MaesterExistingRunbookRuntime {
   $expected = $ExpectedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n")
   $published = & $GetContent $contentPath
   if ($published -isnot [string] -or [string]::IsNullOrWhiteSpace($published) -or
-      $published.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expected) {
+      -not [string]::Equals($published.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expected, [StringComparison]::Ordinal)) {
     throw 'Published/local runbook content differs before the runtime PATCH.'
   }
   if ($currentRuntime -ieq $ExpectedRuntimeName) {
@@ -477,9 +477,9 @@ function Update-MaesterExistingRunbookRuntime {
   $afterContent = & $GetContent $contentPath
   if ($afterRecord['properties']['runtimeEnvironment'] -isnot [string] -or
       $afterRecord['properties']['runtimeEnvironment'] -ine $ExpectedRuntimeName -or
-      (ConvertTo-MaesterCanonicalJson $afterMetadata) -cne (ConvertTo-MaesterCanonicalJson $beforeMetadata) -or
+      -not [string]::Equals((ConvertTo-MaesterCanonicalJson $afterMetadata), (ConvertTo-MaesterCanonicalJson $beforeMetadata), [StringComparison]::Ordinal) -or
       $afterContent -isnot [string] -or
-      $afterContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n") -cne $expected) {
+      -not [string]::Equals($afterContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expected, [StringComparison]::Ordinal)) {
     throw 'The runtime PATCH did not preserve the published runbook content, metadata, and expected binding.'
   }
   Write-Host "Verified existing runbook runtime binding '$ExpectedRuntimeName' with published content and metadata unchanged."
