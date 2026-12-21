@@ -2,7 +2,7 @@ Describe 'Maester runner result boundary' {
   AfterAll {
     foreach ($name in 'RUNNER_TEST_TEMP_ROOT', 'RUNNER_TEST_MODE', 'RUNNER_TEST_STORAGE', 'RUNNER_TEST_FAIL_UPLOAD',
                        'RUNNER_TEST_MAIL_PARAMETER', 'RUNNER_TEST_MAIL_VARIABLE', 'RUNNER_TEST_MAIL_TRANSPORT',
-                       'RUNNER_TEST_MAIL_JOB_ID', 'RUNNER_TEST_CLAIM_ROOT', 'RUNNER_TEST_CLAIM_FAILURE') {
+                       'RUNNER_TEST_MAIL_JOB_ID', 'RUNNER_TEST_CLAIM_ROOT', 'RUNNER_TEST_CLAIM_FAILURE', 'RUNNER_TEST_DASHBOARD_CONTAINER') {
       [Environment]::SetEnvironmentVariable($name, $null, 'Process')
     }
   }
@@ -30,7 +30,7 @@ $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $testsPath = $tempRoot
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
-$DashboardContainer = 'latest'
+$DashboardContainer = if ($env:RUNNER_TEST_DASHBOARD_CONTAINER) { $env:RUNNER_TEST_DASHBOARD_CONTAINER } else { 'latest' }
 $MailRecipient = $env:RUNNER_TEST_MAIL_PARAMETER
 if ($env:RUNNER_TEST_MAIL_JOB_ID) {
   $PSPrivateMetadata = @{ JobId = [pscustomobject]@{ Guid = $env:RUNNER_TEST_MAIL_JOB_ID } }
@@ -135,6 +135,7 @@ function Invoke-WebRequest {
     throw 'Expected a create-only claim.'
   }
   if ($env:RUNNER_TEST_CLAIM_FAILURE -ceq 'denied') { return @{ StatusCode = 403; Headers = @{} } }
+  if ($env:RUNNER_TEST_CLAIM_FAILURE -ceq 'missing-claim-container') { return @{ StatusCode = 404; Headers = @{ 'x-ms-error-code' = 'ContainerNotFound' } } }
   try { $created = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write) }
   catch [IO.IOException] {
     if (-not (Test-Path -LiteralPath $path)) { throw }
@@ -161,7 +162,7 @@ function Compress-GzipFile { param($InputPath, $OutputPath) }
 function Set-BlobContent {
   param($AccountName, $Container, $BlobName, $SourcePath, $StorageToken, $ContentType, $AccessTier, $ContentEncoding)
   if ($BlobName -eq 'latest.html') {
-    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value 'yes'
+    Set-Content -LiteralPath (Join-Path $tempRoot 'latest-attempted') -Value $Container
     if ($env:RUNNER_TEST_FAIL_UPLOAD -eq '1') { throw 'simulated upload failure' }
     Copy-Item -LiteralPath $SourcePath -Destination $latestPath
   }
@@ -330,6 +331,7 @@ function Set-BlobContent {
   It 'checks <Mode> when a fresh process replays the same Automation job ID' -ForEach @(
     @{ Mode = 'verified-precondition'; Suppressed = $true }
     @{ Mode = 'blob-already-exists'; Suppressed = $true }
+    @{ Mode = 'archive-dashboard'; Suppressed = $true }
     @{ Mode = 'wrong-code-for-status'; Suppressed = $false }
     @{ Mode = 'ambiguous-code'; Suppressed = $false }
     @{ Mode = 'duplicate-marker'; Suppressed = $false }
@@ -357,6 +359,7 @@ function Set-BlobContent {
       $env:RUNNER_TEST_TEMP_ROOT = $replay
       $env:RUNNER_TEST_MAIL_TRANSPORT = ''
       $env:RUNNER_TEST_CLAIM_FAILURE = $Mode
+      if ($Mode -eq 'archive-dashboard') { $env:RUNNER_TEST_DASHBOARD_CONTAINER = 'archive' }
       $output = & pwsh -NoProfile -File $harnessPath 2>&1
       if ($Suppressed) {
         $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
@@ -367,6 +370,9 @@ function Set-BlobContent {
         ($output -join "`n") | Should -Match 'assessment.mailClaimUnverified'
       }
       Test-Path -LiteralPath (Join-Path $replay 'mail-attempts') | Should -BeFalse
+      if ($Mode -eq 'archive-dashboard') {
+        Get-Content -LiteralPath (Join-Path $replay 'latest-attempted') | Should -BeExactly 'archive'
+      }
 
       $env:RUNNER_TEST_CLAIM_FAILURE = $null
       $env:RUNNER_TEST_MAIL_JOB_ID = '22ae9e46-ef1d-4493-a2b7-b871476e43ed'
@@ -380,6 +386,7 @@ function Set-BlobContent {
       $env:RUNNER_TEST_MAIL_PARAMETER = $null
       $env:RUNNER_TEST_MAIL_TRANSPORT = $null
       $env:RUNNER_TEST_MAIL_JOB_ID = $null
+      $env:RUNNER_TEST_DASHBOARD_CONTAINER = $null
       $env:RUNNER_TEST_CLAIM_FAILURE = $null
       $env:RUNNER_TEST_CLAIM_ROOT = $null
     }
@@ -390,6 +397,7 @@ function Set-BlobContent {
     @{ Mode = 'unknown'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
     @{ Mode = 'string-create-status'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
     @{ Mode = 'create-with-error'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 1 },
+    @{ Mode = 'missing-claim-container'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = 'testaccount'; Expected = 'assessment.mailClaimUnverified'; ClaimCount = 0 },
     @{ Mode = 'without-job-id'; JobId = ''; Storage = 'testaccount'; Expected = 'assessment.mailJobIdUnavailable'; ClaimCount = 0 },
     @{ Mode = 'without-storage'; JobId = '8284444c-f05c-4ca7-87f8-a8c8b44e6d54'; Storage = ''; Expected = 'assessment.mailClaimStorageUnavailable'; ClaimCount = 0 }
   ) {

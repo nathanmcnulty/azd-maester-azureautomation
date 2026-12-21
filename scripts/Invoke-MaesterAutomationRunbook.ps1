@@ -122,7 +122,7 @@ function Get-PlainToken {
 }
 
 function New-MaesterMailClaim {
-  param([string]$AccountName, [string]$Container)
+  param([string]$AccountName)
 
   $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
   $jobId = [guid]::Empty
@@ -130,12 +130,12 @@ function New-MaesterMailClaim {
       -not [guid]::TryParse([string]$metadata.JobId.Guid, [ref]$jobId) -or $jobId -eq [guid]::Empty) {
     throw 'assessment.mailJobIdUnavailable'
   }
-  if ($AccountName -cnotmatch '^[a-z0-9]{3,24}$' -or
-      $Container -cnotmatch '^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,61}[a-z0-9]$') {
+  if ($AccountName -cnotmatch '^[a-z0-9]{3,24}$') {
     throw 'assessment.mailClaimStorageUnavailable'
   }
 
-  $claimPath = "https://$AccountName.blob.core.windows.net/$Container/mail-claims/azure-automation/$($jobId.ToString('D')).json"
+  # Keep claims in the maintained private latest container, outside archive expiry.
+  $claimPath = "https://$AccountName.blob.core.windows.net/latest/mail-claims/azure-automation/$($jobId.ToString('D')).json"
   try {
     $headers = @{
       Authorization = 'Bearer ' + (Get-PlainToken -ResourceUrl 'https://storage.azure.com/')
@@ -636,7 +636,7 @@ Write-Output "Using generated HTML report: $outputHtmlPath"
 Write-Output "Maester run completed. Report generated successfully."
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  if (New-MaesterMailClaim -AccountName $StorageAccountName -Container $DashboardContainer) {
+  if (New-MaesterMailClaim -AccountName $StorageAccountName) {
     try {
       $mailOutput = @(Maester\Send-MtMail -MaesterResults $assessment -Recipient $MailRecipient -UserId $MailRecipient -ErrorAction Continue 2>&1)
     }
