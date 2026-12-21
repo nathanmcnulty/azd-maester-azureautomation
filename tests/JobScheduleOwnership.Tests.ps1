@@ -31,7 +31,12 @@ BeforeAll {
       function Import-Module { param([string]$Name, [switch]$Force) }
       # Target guard behavior is exercised with real helpers in TargetGuardEntrypoints.Tests.ps1.
       function Get-AzCliSubscriptionContext { param($SubscriptionId, $TenantId) [pscustomobject]@{ id = $SubscriptionId; tenantId = $TenantId; state = 'Enabled' } }
-      function Invoke-MaesterPreProvision { param($SolutionName, $SubscriptionId, $TenantId, $Location) }
+      function Invoke-MaesterPreProvision {
+        param($SolutionName, $SubscriptionId, $TenantId, $Location)
+        if (-not $global:maesterOfflineScenario.Values['AZURE_RESOURCE_GROUP']) {
+          $global:maesterOfflineScenario.Values['AZURE_RESOURCE_GROUP'] = 'rg-test-westus'
+        }
+      }
       function azd {
         $global:maesterOfflineCalls.Add("azd $($args -join ' ')")
         $global:LASTEXITCODE = 0
@@ -68,6 +73,9 @@ BeforeAll {
           if ($command -like '*Microsoft.Storage/storageAccounts/stmaestero7scshewul3pm?*') { return ($global:maesterOfflineScenario.Storage | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/schedules?*') { return ($global:maesterOfflineScenario.Schedules | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/runbooks?*') { return ($global:maesterOfflineScenario.Runbooks | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/variables?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/runtimeEnvironments/*/packages?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
+          if ($command -like '*/runtimeEnvironments?*') { return (@{ value = @() } | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*/jobSchedules?*') { return ($global:maesterOfflineScenario.ScheduleList | ConvertTo-Json -Depth 12 -Compress) }
           if ($command -like '*automationAccounts/aa-test?*') { return ($global:maesterOfflineScenario.Account | ConvertTo-Json -Depth 12 -Compress) }
           return ($global:maesterOfflineScenario.AccountList | ConvertTo-Json -Depth 12 -Compress)
@@ -156,7 +164,7 @@ Describe 'Preprovision hook preserves Azure state' {
     if ($defaultRead) { $scenario.Values[$key] = $value }
     else { $scenario.SelectedValues[$key] = $value }
 
-    $expected = if ($defaultRead) { '*default azd environment*' } else { '*after the preprovision wizard*' }
+    $expected = if ($defaultRead) { '*default azd environment*' } else { '*before the preprovision wizard*' }
     { Invoke-OfflinePreProvision -Scenario $scenario } | Should -Throw $expected
     @($global:maesterOfflineCalls | Where-Object { $_ -match '^az |^azd env set ' }).Count | Should -Be 0
   }
@@ -169,12 +177,13 @@ Describe 'Preprovision hook preserves Azure state' {
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 
-  It 'allows a first provision before azd has recorded a resource group' {
-    $scenario = New-OfflineScenario
+  It 'allows a first provision after verifying the wizard default group is absent' {
+    $scenario = New-OfflineScenario -GroupExists 'false'
     $scenario.Values.Remove('AZURE_RESOURCE_GROUP')
     Invoke-OfflinePreProvision -Scenario $scenario
+    ($global:maesterOfflineCalls -join '|') | Should -Match 'group exists --name rg-test-westus'
     @($global:maesterOfflineCalls | Where-Object { $_ -like 'az rest *' }) | Should -BeExactly $script:quotaRead
-    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'group exists|DELETE'
+    ($global:maesterOfflineCalls -join '|') | Should -Not -Match 'DELETE'
     ($global:maesterOfflineCalls -join '|') | Should -Match 'azd env set -e test AUTOMATION_JOB_SCHEDULE_ID'
   }
 

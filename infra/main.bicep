@@ -12,9 +12,9 @@ param location string = resourceGroup().location
 @description('Environment name from azd')
 param environmentName string = 'dev'
 
-@description('Explicit runtime target. Use a distinct reviewed name to retain an existing runtime and its packages for rollback.')
+@description('Explicit runtime target. Defaults to PowerShell-76-Maester-300 so any existing 2.2.0 PowerShell-76-Maester runtime and its packages stay intact for rollback.')
 @minLength(1)
-param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester'
+param automationRuntimeEnvironmentName string = 'PowerShell-76-Maester-300'
 
 @description('Optional user-assigned managed identity resource id')
 param userAssignedIdentityResourceId string = ''
@@ -319,8 +319,8 @@ resource runtimePackageMaester 'Microsoft.Automation/automationAccounts/runtimeE
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/2.2.0'
-      contentHash: { algorithm: 'sha256', value: '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/3.0.0'
+      contentHash: { algorithm: 'sha256', value: '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
     }
   }
 }

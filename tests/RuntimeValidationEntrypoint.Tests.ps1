@@ -214,6 +214,8 @@ if ($global:runtimeProbe_errorText) { exit 1 }
     $receipt.PowerShellVersion | Should -Be $result.ActualPowerShellVersion
     [version]$receipt.PowerShellVersion | Should -BeGreaterOrEqual ([version]'7.6')
     $receipt.DotNetVersion | Should -Be $result.ActualDotNetVersion
+    $receipt.Edition | Should -BeExactly 'Core'
+    $receipt.PesterLoaded | Should -BeTrue
     ([version]$receipt.DotNetVersion).Major | Should -BeGreaterOrEqual 10
     @($receipt.Modules).Count | Should -Be 7
     ($receipt.Modules.Name -join ',') | Should -Be ($requiredModules -join ',')
@@ -223,7 +225,7 @@ if ($global:runtimeProbe_errorText) { exit 1 }
       $import.Count | Should -Be 1
       $module.ModuleBase | Should -Be (Split-Path $import[0].Path -Parent)
       $module.Path | Should -Be (Join-Path $module.ModuleBase "$($module.Name).psm1")
-      Test-Path -LiteralPath $module.Path -PathType Leaf | Should -BeTrue
+      Test-Path -LiteralPath $module.Path -PathType Leaf | Should -BeFalse
       $module.Path.StartsWith($result.CaseRoot, [StringComparison]::Ordinal) | Should -BeTrue
     }
     @($result.Trace | Where-Object { $_.Name -in @('ExchangeOnlineManagement', 'MicrosoftTeams') }).Count | Should -Be 0
@@ -295,7 +297,7 @@ if ($global:runtimeProbe_errorText) { exit 1 }
   ) {
     $result = Invoke-OfflineRunbook -RuntimeVersion $RuntimeVersion -RuntimeEdition $RuntimeEdition -RuntimeDotNet $RuntimeDotNet
     $result.ExitCode | Should -Be 1
-    $result.Error | Should -Be ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $RuntimeVersion, $RuntimeEdition, $RuntimeDotNet, ([version]$RuntimeDotNet).Major)
+    $result.Error | Should -Be ('The maintained runbook requires stable PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}.' -f $RuntimeVersion, $RuntimeEdition, $RuntimeDotNet)
     @($result.Output).Count | Should -Be 0
     @($result.Trace).Count | Should -Be 0
     Assert-NoValidationReceipt $result

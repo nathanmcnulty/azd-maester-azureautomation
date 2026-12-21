@@ -6,9 +6,13 @@ BeforeAll {
 BeforeEach { $env:AUTOMATION_RUNTIME_ENVIRONMENT_NAME = $null }
 AfterAll { $env:AUTOMATION_RUNTIME_ENVIRONMENT_NAME = $script:priorRuntimeTarget }
 
+  It 'protects the retained 2.2 runtime name' {
+    { Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{AUTOMATION_RUNTIME_ENVIRONMENT_NAME='PowerShell-76-Maester'} } |
+      Should -Throw '*retainedRuntimeProtected*'
+  }
   It 'retains the default for an absent or empty setting' {
-    Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{} | Should -BeExactly 'PowerShell-76-Maester'
-    Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{AUTOMATION_RUNTIME_ENVIRONMENT_NAME=''} | Should -BeExactly 'PowerShell-76-Maester'
+    Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{} | Should -BeExactly 'PowerShell-76-Maester-300'
+    Resolve-MaesterRuntimeEnvironmentName -EnvironmentValues @{AUTOMATION_RUNTIME_ENVIRONMENT_NAME=''} | Should -BeExactly 'PowerShell-76-Maester-300'
   }
   It 'uses the selected target and accepts matching process selection' {
     $env:AUTOMATION_RUNTIME_ENVIRONMENT_NAME = 'PowerShell-76-Maester-230'

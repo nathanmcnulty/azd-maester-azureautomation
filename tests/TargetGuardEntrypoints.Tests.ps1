@@ -40,7 +40,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $env:PSModulePath = $script:guardSavedEnv.PSModulePath
     $env:MAESTER_STEP_FAILURE_ACTION = 'Stop'
     $script:guardSavedFunctions = @{}
-    foreach ($name in @('az', 'azd', 'Invoke-RestMethod', 'Start-Sleep', 'Connect-ExchangeOnline', 'New-ManagementRoleAssignment', 'New-ServicePrincipal', 'Invoke-MgGraphRequest', 'Install-Module', 'Read-Host')) {
+    foreach ($name in @('az', 'azd', 'Invoke-RestMethod', 'Invoke-WebRequest', 'Start-Sleep', 'Connect-ExchangeOnline', 'New-ManagementRoleAssignment', 'New-ServicePrincipal', 'Invoke-MgGraphRequest', 'Install-Module', 'Read-Host')) {
       $script:guardSavedFunctions[$name] = if (Test-Path "Function:global:$name") { (Get-Item "Function:global:$name").ScriptBlock } else { $null }
     }
     $global:targetGuard = @{
@@ -52,7 +52,8 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       Cli = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[string]]::new()
       Headers = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); Connects = [Collections.Generic.List[object]]::new()
       DisableTargetAfterArmToken = $false
-      JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
+      RunbookContent = Get-Content -LiteralPath (Join-Path $script:guardRepo 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
+      JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphResource = $null; GraphAssignments = @(); ExoTokenFault = ''; ServicePrincipals = 0
     }
     function global:az {
       $f = $global:targetGuard
@@ -111,7 +112,8 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         $path = $Uri -replace '\?.*$', ''
         if ($Uri -like 'https://graph.microsoft.com/*') {
           if ($Uri -match '/organization') { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $f.Metadata.tenantId; verifiedDomains = @(@{ isInitial = $true; name = 'guard.onmicrosoft.com' }) }) } }
-          if ($Uri -match '/appRoleAssignments$') { return [pscustomobject]@{ value = @(@{ resourceId = 'exchange-resource'; appRoleId = 'dc50a0fb-09a3-484d-be87-e023b12c6440' }) } }
+          if ($path -match '/appRoleAssignments$') { return [pscustomobject]@{ value = $f.GraphAssignments } }
+          if ($Uri -match '00000003-0000-0000-c000-000000000000') { return [pscustomobject]@{ value = @($f.GraphResource) } }
           if ($Uri -match '/servicePrincipals\?') { return [pscustomobject]@{ value = @(@{ id = 'exchange-resource' }) } }
           if ($Uri -match '/servicePrincipals/') { return [pscustomobject]@{ id = $f.Account.identity.principalId; appId = 'app-guard'; displayName = 'Guard identity' } }
           return $null
@@ -123,9 +125,61 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         if ($path -match '/runbooks/maester-runbook$') { return [pscustomobject]@{ properties = @{ state = 'Published' } } }
         if ($path -eq "https://management.azure.com$($f.Job.id)") { return $f.Job }
       }
+      if ($f.AllowValidation -and $Uri -match '/runbooks/maester-runbook\?') {
+        $id = "$($f.Metadata.id)/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/runbooks/maester-runbook"
+        return [pscustomobject]@{ id = $id; type = 'Microsoft.Automation/automationAccounts/runbooks'; properties = @{ state = 'Published'; runbookType = 'PowerShell' } }
+      }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') { return [pscustomobject]@{ value = @() } }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+\?') { return [pscustomobject]@{ properties = @{ status = $f.JobStatus; exception = $f.JobException } } }
       throw "Offline read tripwire: $Method $Uri"
+    }
+    function global:Invoke-WebRequest {
+      param($Method, $Uri, $Headers, $MaximumRedirection, $TimeoutSec)
+      $f = $global:targetGuard
+      $f.Headers.Add([string]$Headers.Authorization)
+      $f.Reads.Add([string]$Uri)
+      if (-not $f.AllowValidation -or $Method -ne 'GET') { throw "Offline read tripwire: $Method $Uri" }
+      $content = if ($Uri -match '/(content|runbookContent)\?') {
+        $f.RunbookContent
+      }
+      elseif ($Uri -match '/jobs/([^/]+)/output\?') {
+        $jobId = $Matches[1]
+        $job = $f.JobBodies[-1] | ConvertFrom-Json -AsHashtable
+        $all = Get-AutomationEvidencePackages -RunbookContent $f.RunbookContent
+        $packages = @{}
+        foreach ($name in 'NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') {
+          $packages[$name] = $all[$name]
+        }
+        if ($job.properties.parameters.Contains('RuntimeValidationOnly')) {
+          @{
+            Kind = 'Maester.RuntimeValidation'; SchemaVersion = 1; PowerShellVersion = '7.6.9'
+            DotNetVersion = '10.0.14'; Edition = 'Core'; PesterLoaded = $true
+            Modules = @($packages.GetEnumerator() | ForEach-Object {
+              @{ Name = $_.Key; Version = $_.Value; Path = '/offline/manifest.psd1'; ModuleBase = '/offline' }
+            })
+          } | ConvertTo-Json -Depth 6 -Compress
+        }
+        else {
+          $ids = @('CIS.M365.5.1.2.2','CIS.M365.5.1.2.3','MT.1001','MT.1006','MT.1007','MT.1008','MT.1009','MT.1010','MT.1011','MT.1014','MT.1015','MT.1016')
+          $now = [datetimeoffset]::UtcNow.ToString('o')
+          $receipt = @{
+            Kind = 'Maester.AssessmentReceipt'; SchemaVersion = 3; RequestedJobId = $jobId
+            StartedAt = $now; CompletedAt = $now
+            Selection = @{ Mode = 'MinimalEntra'; RequestedTestIds = @(); RequestedTags = @(); SelectedTestIds = $ids; SkippedTestIds = @() }
+            Runtime = @{ PowerShell = '7.6.9'; DotNet = '10.0.14'; Edition = 'Core'; PesterLoaded = $true; Packages = $packages }
+            Assessment = @{
+              Outcome = 'Completed'; CatalogVersion = '3.0.0'; ReportSchemaVersion = '2.1'
+              Counts = @{ TotalCount = 12; PassedCount = 12; FailedCount = 0; ErrorCount = 0; SkippedCount = 0; NotRunCount = 0; InvestigateCount = 0 }
+              Workloads = @{ Entra = @{ Enabled = $true; Connected = $true; CompletedCount = 12; SkippedCount = 0; CompletedIds = $ids; SkipReasons = @{} } }
+              SkipReasons = @{}; ReportSha256 = ('a' * 64); JunitSha256 = ('b' * 64)
+            }
+            Publication = @{ Archive = 'Disabled'; ArchiveBlobName = ''; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+          }
+          'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 10 -Compress)
+        }
+      }
+      else { throw "Unexpected offline source or output read: $Uri" }
+      [pscustomobject]@{ Content = $content; Headers = @{ 'Content-Type' = 'text/plain' } }
     }
     function global:Start-Sleep { param($Seconds) }
     function global:Install-Module { throw 'Offline installation tripwire' }
@@ -217,7 +271,9 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $f.Cli[2] | Should -Match "^account get-access-token .*--subscription $script:guardSub"
     $f.Cli[3] | Should -Match "^rest .*management.azure.com/subscriptions/${script:guardSub}\?"
     $f.Writes.Count | Should -Be 0
-    $f.Reads.Count | Should -Be 0
+    $f.Reads.Count | Should -Be 2
+    $f.Reads[0] | Should -Match '/runbooks/maester-runbook\?api-version=2024-10-23$'
+    $f.Reads[1] | Should -Match '/runbooks/maester-runbook/content\?api-version=2024-10-23$'
     $f.JobBodies.Count | Should -Be 0
   }
 
@@ -235,7 +291,10 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       $job.properties.parameters.RuntimeValidationOnly | Should -BeExactly 'true'
       ($job.properties.parameters.RuntimeValidationOnly | ConvertFrom-Json) | Should -BeOfType ([bool])
       ($job.properties.parameters.RuntimeValidationOnly | ConvertFrom-Json) | Should -BeTrue
-    } else { $job.properties.parameters.Count | Should -Be 0 }
+    } else {
+      $job.properties.parameters.Count | Should -Be 1
+      ($job.properties.parameters.ValidationJobId | ConvertFrom-Json) | Should -Not -BeNullOrEmpty
+    }
     $f.Writes[0] | Should -Match "^PUT https://management.azure.com/subscriptions/$script:guardSub/resourceGroups/rg-guard/providers/Microsoft.Automation/automationAccounts/aa-guard/jobs/"
     ($f.Cli -join '|') | Should -Match "--subscription $script:guardSub"
     ($f.Cli -join '|') | Should -Not -Match 'account set|login'
@@ -274,15 +333,10 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
   It 'executes real Setup imports/publication and Exchange branch: <ExchangeMode>' -ForEach @(
     @{ ExchangeMode = 'disabled' }, @{ ExchangeMode = 'valid' }, @{ ExchangeMode = 'wrong tenant' }, @{ ExchangeMode = 'missing token' }, @{ ExchangeMode = 'CLI failure' }
   ) {
-    # Retain every real script/module except the external Graph grant boundary.
+    # Retain every real script and module. Mock the provider inventory at the HTTP boundary.
     $root = Join-Path $TestDrive ('setup-publication-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $root -Force | Out-Null
     Copy-Item (Join-Path $script:guardRepo 'scripts') $root -Recurse
-    Set-Content (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1') @'
-param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend)
-$global:targetGuard.GraphGrants++
-if ($TenantId -ne $global:targetGuard.Metadata.tenantId) { throw 'Wrong Graph grant tenant' }
-'@
     $f = $global:targetGuard; $f.AllowSetup = $true
     $exchangeEnabled = $ExchangeMode -ne 'disabled'
     if ($exchangeEnabled) {
@@ -304,6 +358,19 @@ Export-ModuleMember -Function *
     }
     $scope = "/subscriptions/$script:guardSub/resourceGroups/rg-guard"
     $principal = '33333333-3333-4333-8333-333333333333'
+    Import-Module (Join-Path $root 'scripts/Maester-GraphConsent.psm1') -Force
+    $appRoles = foreach ($role in (Get-MaesterReviewedGraphRoles -PermissionProfile Extended)) {
+      [pscustomobject]@{ id = [guid]::NewGuid().ToString(); value = $role; isEnabled = $true; allowedMemberTypes = @('Application') }
+    }
+    $f.GraphResource = [pscustomobject]@{
+      id = '55555555-5555-4555-8555-555555555555'; appId = '00000003-0000-0000-c000-000000000000'; appRoles = $appRoles
+    }
+    $f.GraphAssignments = @(
+      foreach ($role in $appRoles) {
+        [pscustomobject]@{ id = [guid]::NewGuid().ToString(); principalId = $principal; resourceId = $f.GraphResource.id; appRoleId = $role.id }
+      }
+      [pscustomobject]@{ id = 'exchange-assignment'; principalId = $principal; resourceId = 'exchange-resource'; appRoleId = 'dc50a0fb-09a3-484d-be87-e023b12c6440' }
+    )
     $jobId = '44444444-4444-4444-8444-444444444444'
     $tags = @{ workload = 'maester'; solution = 'automation-account'; environment = 'guard'; managedBy = 'azd' }
     $f.Account = [pscustomobject]@{ id = "$scope/providers/Microsoft.Automation/automationAccounts/aa-guard"; name = 'aa-guard'; type = 'Microsoft.Automation/automationAccounts'; tags = $tags; identity = @{ type = 'SystemAssigned'; principalId = $principal } }
@@ -336,7 +403,7 @@ Export-ModuleMember -Function *
       $f.Roles | Should -Be 1
     }
     $failure | Should -BeNullOrEmpty
-    $f.GraphGrants | Should -Be 1
+    @($f.Writes | Where-Object { $_ -match '/appRoleAssignments' }).Count | Should -Be 0
     $expectedContent = Get-Content (Join-Path $root 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
     $f.Published | Should -BeExactly $expectedContent
     @($f.Writes | Where-Object { $_ -match '^PUT .*?/draft/content\?' }).Count | Should -Be 1

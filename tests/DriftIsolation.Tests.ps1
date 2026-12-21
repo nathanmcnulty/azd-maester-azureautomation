@@ -1,8 +1,8 @@
 #Requires -Version 7.6
 BeforeAll {
     $script:runner = Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
-    $start = $script:runner.IndexOf('Write-Output "Running Invoke-Maester')
-    $end = $script:runner.IndexOf("Write-Output 'Invoke-Maester execution completed.'", $start)
+    $start = $script:runner.IndexOf('$previousDriftRoot =')
+    $end = $script:runner.IndexOf('  $enabledWorkloads =', $start)
     if ($start -lt 0 -or $end -lt $start) { throw 'Production invocation block was not found.' }
     $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($start, $end - $start))
     $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
@@ -17,25 +17,10 @@ BeforeAll {
         [Environment]::SetEnvironmentVariable($Name, $valueToRestore, 'Process')
     }
     function Invoke-Maester {
-        param($Path, $OutputFolder, $OutputFolderFileName, [switch]$NonInteractive, [switch]$DisableTelemetry, [switch]$PassThru, $PesterConfiguration)
+        [CmdletBinding()]
+        param()
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
         if ($script:throwDuringRun) { throw 'controlled Maester failure' }
-        $reportPath = Join-Path $OutputFolder "$OutputFolderFileName.html"
-        Set-Content -LiteralPath $reportPath '<html>complete assessment</html>'
-        Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath.Value '<testsuites tests="1" errors="0" failures="0" disabled="0" />'
-        [pscustomobject]@{
-            EndOfJson = 'EndOfJson'
-            CurrentVersion = [version]'2.2.0'
-            TotalCount = 1
-            PassedCount = 1
-            FailedCount = 0
-            ErrorCount = 0
-            InvestigateCount = 0
-            SkippedCount = 0
-            NotRunCount = 0
-            OutputFiles = [pscustomobject]@{ OutputHtmlFile = $reportPath }
-            Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
-        }
     }
 }
 Describe 'Default-disabled drift isolation' {
@@ -63,41 +48,15 @@ Describe 'Default-disabled drift isolation' {
         $script:observedDriftRoot | Should -BeNullOrEmpty
         [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process') | Should -Be $null
     }
-    It 'excludes the upstream drift file before Pester discovery while ordinary tests run' {
-        $testsPath = Join-Path $TestDrive 'suite'
-        $drift = Join-Path $testsPath 'Maester/Drift'; $null = New-Item -ItemType Directory -Path $drift
-        @'
-Describe 'Ordinary assessment fixture' { It 'runs' { 1 | Should -Be 1 } }
-'@ | Set-Content (Join-Path $testsPath 'Ordinary.Tests.ps1')
-        @'
-BeforeDiscovery {
-    [IO.File]::WriteAllText($env:DRIFT_TEST_MARKER, 'unapproved discovery')
-    throw 'Drift discovery must not run in the default assessment.'
-}
-Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
-'@ | Set-Content (Join-Path $drift 'MT1060Drift.tests.ps1')
-        $configStart = $script:runner.IndexOf('$pesterConfig = [PesterConfiguration]@{')
-        $configEnd = $script:runner.IndexOf('$maesterInvokeParameters =', $configStart)
-        if ($configStart -lt 0 -or $configEnd -lt $configStart) { throw 'Production Pester configuration was not found.' }
-        $configuration = $script:runner.Substring($configStart, $configEnd - $configStart)
-        $harness = @'
-param([string]$TestsPath)
-$ErrorActionPreference = 'Stop'
-Import-Module Pester -RequiredVersion 6.2.0 -Force
-$junitPath = Join-Path (Split-Path $TestsPath -Parent) 'discovery-results.xml'
-'@ + "`n" + $configuration + @'
-
-$pesterConfig.Run.Path = $TestsPath
-$pesterConfig.Run.PassThru = $true
-$pesterConfig.Output.Verbosity = 'None'
-$result = Invoke-Pester -Configuration $pesterConfig
-if ($result.TotalCount -ne 1 -or $result.PassedCount -ne 1 -or $result.FailedContainers.Count -ne 0) { exit 1 }
-'@
-        $path = Join-Path $TestDrive 'discovery-harness.ps1'; $harness | Set-Content $path
-        $env:DRIFT_TEST_MARKER = Join-Path $TestDrive 'discovery-marker'
-        $exe = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
-        $output = & $exe -NoProfile -File $path -TestsPath $testsPath 2>&1
-        $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
-        Test-Path $env:DRIFT_TEST_MARKER | Should -BeFalse
+    It 'excludes the locked native drift family from the production invocation' {
+        $tokens = $null
+        $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$tokens, [ref]$errors)
+        $errors.Count | Should -Be 0
+        $arguments = $ast.Find({ param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -ceq '$maesterInvokeParameters'
+        }, $true)
+        $arguments.Right.Extent.Text | Should -Match "ExcludeTestId\s*=\s*@\('MT\.1060'\)"
     }
 }

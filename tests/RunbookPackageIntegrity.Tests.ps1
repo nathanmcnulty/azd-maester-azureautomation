@@ -21,6 +21,7 @@ Describe 'Automation runbook package integrity' {
       $hash = $package.Groups['hash'].Value
       $runbookText | Should -Match "'$name' = @\{ Version = '$version'; Sha256 = '$hash' \}"
     }
+    $runbookText | Should -Match "'Pester' = @\{"
   }
 
   It 'imports a verified package and rejects changed bytes before module import' {

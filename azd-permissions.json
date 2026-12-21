@@ -18,8 +18,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -36,8 +36,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -54,8 +54,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -72,8 +72,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -90,8 +90,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -108,8 +108,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -126,8 +126,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -144,8 +144,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -162,8 +162,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -180,8 +180,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -198,8 +198,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -216,8 +216,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -234,8 +234,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -252,8 +252,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -270,8 +270,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -288,8 +288,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -306,8 +306,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -324,8 +324,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -342,8 +342,8 @@
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     },
@@ -428,16 +428,16 @@
       "feature": "email",
       "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "The hook requests Mail.Send when MAIL_RECIPIENT is configured; this is distinct from mailbox-scoped Exchange RBAC.",
+      "rationale": "The consent plan includes Mail.Send only when explicitly requested through IncludeMailSend. This is distinct from mailbox-scoped Exchange RBAC.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "ecdd7f21cc20e441f43635e8ab3336e26cfb935cbd790fbadb3082f898b35527"
+          "sha256": "8d56150be901847de28787e0121f8754283c7f410081dde06a6123d746005fbb"
         },
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "path": "scripts/Maester-GraphConsent.psm1",
+          "sha256": "6c00c00c8b3f571c671a165ab2669b9866007e0c2b00a1f2905a9a05d96c7b52"
         }
       ]
     }

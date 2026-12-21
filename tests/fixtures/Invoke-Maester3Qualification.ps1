@@ -15,8 +15,7 @@ if (Get-Module Maester, Microsoft.Graph.Authentication, Pester) {
 }
 $PackageDirectory = (Resolve-Path -LiteralPath $PackageDirectory).ProviderPath
 
-# Exercise the same byte verifier and extraction contract as the published runbook.
-# Read its lock as data and replace only the Maester entry for this process.
+# Exercise the exact byte verifier, lock, and native result validator from the maintained runbook.
 $runbook = Join-Path $PSScriptRoot '../../scripts/Invoke-MaesterAutomationRunbook.ps1'
 $tokens = $null
 $parseErrors = $null
@@ -26,12 +25,21 @@ $lock = $ast.Find({
     param($node)
     $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$runtimePackages'
   }, $true).Right.Expression.SafeGetValue()
-$lock.Maester = @{ Version = '3.0.0'; Sha256 = '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10' }
+if ($lock.Pester.Version -cne '6.2.0') { throw 'The candidate must pin Pester 6.2.0.' }
+if ($lock.Maester.Version -cne '3.0.0' -or
+    $lock.Maester.Sha256 -ine '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10') {
+  throw 'The maintained runbook does not pin the verified Maester 3.0.0 Gallery digest.'
+}
 $loader = $ast.Find({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Import-LockedRuntimeModule'
   }, $true)
+$validator = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterNativeAssessmentResult'
+  }, $true)
 . ([scriptblock]::Create($loader.Extent.Text))
+. ([scriptblock]::Create($validator.Extent.Text))
 
 function Invoke-NativeAssessment {
   param([hashtable]$Parameters, [string]$ReportDirectory)
@@ -40,8 +48,6 @@ function Invoke-NativeAssessment {
   $htmlPath = Join-Path $ReportDirectory 'TestResults.html'
   $jsonPath = Join-Path $ReportDirectory 'TestResults.json'
   $junitPath = Join-Path $ReportDirectory 'TestResults.xml'
-  # The library handles some internal probes itself. Capture errors it emits to
-  # the caller, then check native errors that it records only in the report.
   $output = @(Maester\Invoke-Maester @Parameters -NonInteractive -PassThru -OutputMode Plain -DisableTelemetry -SkipVersionCheck `
       -OutputHtmlFile $htmlPath -OutputJsonFile $jsonPath -Config @{ Output = @{ TestResult = @{ Path = $junitPath; Format = 'JUnitXml' } } } `
       -ErrorAction Continue 2>&1)
@@ -77,14 +83,13 @@ function Invoke-NativeAssessment {
   if ($differences) { throw 'Maester JSON rows disagree with the returned result.' }
 
   $junit = if (-not $Parameters.DryRun) { [xml](Get-Content -LiteralPath $junitPath -Raw) }
-  [pscustomobject]@{ Result = $result; JUnit = $junit }
-}
-
-function Assert-AssessmentCompleted {
-  param($Result)
-  if ($Result.ErrorCount -gt 0) { throw "Maester recorded $($Result.ErrorCount) test execution errors." }
-  if (($Result.PassedCount + $Result.FailedCount + $Result.InvestigateCount) -eq 0) {
-    throw 'Maester completed no assessment tests.'
+  [pscustomobject]@{
+    RawOutput = $output
+    Result    = $result
+    JUnit     = $junit
+    HtmlPath  = $htmlPath
+    JsonPath  = $jsonPath
+    JunitPath = $junitPath
   }
 }
 
@@ -105,12 +110,12 @@ $isolatedModulePath = "$moduleRoot$([IO.Path]::PathSeparator)$PSHOME/Modules"
 try {
   New-Item -ItemType Directory -Path $moduleRoot -Force | Out-Null
   $env:PSModulePath = $isolatedModulePath
-  foreach ($name in 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Maester') {
+  foreach ($name in 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester') {
     Import-LockedRuntimeModule -Name $name -PackageLock $lock -DestinationRoot $moduleRoot -PackageDirectory $PackageDirectory
   }
   # Az.Accounts can restore other search paths on import. Reset before discovery.
   $env:PSModulePath = $isolatedModulePath
-  if (Get-Module Pester -ListAvailable) { throw 'Qualification requires Pester to be absent.' }
+  if ((Get-Module Pester).Version -ne [version]'6.2.0') { throw 'The locked Pester version was not loaded.' }
 
   $empty = New-Item -ItemType Directory -Path (Join-Path $root empty)
   $builtIn = Invoke-NativeAssessment -Parameters @{ Path = $empty.FullName; DryRun = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root builtin)
@@ -139,57 +144,109 @@ function Test-Qualification$outcome {
     "Offline native qualification fixture for $outcome." | Set-Content -LiteralPath (Join-Path $custom.FullName "Test.QUAL.$outcome.md")
   }
   $valid = Invoke-NativeAssessment -Parameters @{ Path = $custom.FullName; SkipBuiltIn = $true; TestId = 'QUAL.Passed', 'QUAL.Failed' } -ReportDirectory (Join-Path $root valid)
-  Assert-AssessmentCompleted $valid.Result
+  $verifiedBytes = $null
+  $validated = Assert-MaesterNativeAssessmentResult -RawOutput $valid.RawOutput -OutputHtmlPath $valid.HtmlPath -OutputJsonPath $valid.JsonPath -OutputJunitPath $valid.JunitPath -RequestedTestIds @('QUAL.Passed', 'QUAL.Failed') -VerifiedReportBytes ([ref]$verifiedBytes)
+  if ($validated.Counts.PassedCount -ne 1 -or $validated.Counts.FailedCount -ne 1 -or $null -eq $verifiedBytes -or $verifiedBytes.Length -le 0) {
+    throw 'Production native validator returned unexpected counts or empty verified byte snapshot.'
+  }
+  $nonEntraRejected = try {
+    Assert-MaesterNativeAssessmentResult -RawOutput $valid.RawOutput -OutputHtmlPath $valid.HtmlPath -OutputJsonPath $valid.JsonPath -OutputJunitPath $valid.JunitPath | Out-Null
+    ''
+  } catch { $_.Exception.Message }
+  if ($nonEntraRejected -notlike "*Enabled workload 'Entra' completed zero assessment rows*") {
+    throw "Production gate unexpectedly allowed non-catalog custom rows to satisfy Entra workload gate: $nonEntraRejected"
+  }
+
+  # Verify real-package catalog provenance with the pinned Maester 3.0.0 module loaded:
+  # genuine MT.1068 provenance (Block='Entra ID', Format='Native', Source='Maester', Suite='Maester')
+  # satisfies Entra, while spoofed Source='Custom'/Suite='Custom' or Format=$null is rejected.
+  $maesterLoaded = Get-Module -Name Maester | Where-Object { $_.Version -eq [version]'3.0.0' } | Select-Object -First 1
+  foreach ($provCase in @(
+    @{ Name = 'genuine'; Format = 'Native'; Source = 'Maester'; Suite = 'Maester'; ShouldPass = $true }
+    @{ Name = 'spoof-custom'; Format = 'Native'; Source = 'Custom'; Suite = 'Custom'; ShouldPass = $false }
+    @{ Name = 'spoof-null-format'; Format = $null; Source = 'Maester'; Suite = 'Maester'; ShouldPass = $false }
+  )) {
+    $caseDir = New-Item -ItemType Directory -Path (Join-Path $root "prov-$($provCase.Name)") -Force
+    $caseHtml = Join-Path $caseDir.FullName 'TestResults.html'
+    $caseJson = Join-Path $caseDir.FullName 'TestResults.json'
+    $caseJunit = Join-Path $caseDir.FullName 'TestResults.xml'
+    $caseResult = [pscustomobject]@{
+      SchemaVersion    = '2.1'
+      CatalogVersion   = '3.0.0'
+      EndOfJson        = 'EndOfJson'
+      Result           = 'Passed'
+      TotalCount       = 1
+      PassedCount      = 1
+      FailedCount      = 0
+      ErrorCount       = 0
+      SkippedCount     = 0
+      NotRunCount      = 0
+      InvestigateCount = 0
+      Tests            = @(
+        [pscustomobject]@{
+          Id         = 'MT.1068'
+          Name       = 'MT.1068: Tenant creation should be restricted'
+          Block      = 'Entra ID'
+          Format     = $provCase.Format
+          Source     = $provCase.Source
+          Suite      = $provCase.Suite
+          Result     = 'Passed'
+          ReasonCode = $null
+          ReasonDetail = $null
+          Duration   = '00:00:00.0100000'
+        }
+      )
+    }
+    ($caseResult | ConvertTo-Json -Depth 5 -WarningAction SilentlyContinue) | Out-File -FilePath $caseJson -Encoding utf8
+    (Maester\Get-MtHtmlReport -MaesterResults $caseResult -RedactUserIdentity None) | Out-File -FilePath $caseHtml -Encoding utf8
+    & $maesterLoaded { param($r, $p) Export-MtTestResultXml -MaesterResults $r -Path $p -Format JUnitXml -ErrorAction Stop } $caseResult $caseJunit
+    if ($provCase.ShouldPass) {
+      $provValidated = Assert-MaesterNativeAssessmentResult -RawOutput @($caseResult) -OutputHtmlPath $caseHtml -OutputJsonPath $caseJson -OutputJunitPath $caseJunit -EnabledWorkloads @('Entra') -WorkloadConnections @{ Entra = $true }
+      if ($provValidated.Workloads['Entra'].CompletedCount -ne 1) {
+        throw 'Production gate did not credit genuine pinned-catalog MT.1068 to Entra.'
+      }
+    }
+    else {
+      $spoofRejected = try {
+        Assert-MaesterNativeAssessmentResult -RawOutput @($caseResult) -OutputHtmlPath $caseHtml -OutputJsonPath $caseJson -OutputJunitPath $caseJunit -EnabledWorkloads @('Entra') -WorkloadConnections @{ Entra = $true } | Out-Null
+        ''
+      } catch { $_.Exception.Message }
+      if ($spoofRejected -notlike "*Enabled workload 'Entra' completed zero assessment rows*") {
+        throw "Production gate unexpectedly accepted $($provCase.Name) MT.1068 for Entra workload gate: $spoofRejected"
+      }
+    }
+  }
   $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
   $failed = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
   $null = Get-ExpectedQualificationRow -Result $valid.Result -Id 'QUAL.Error' -Outcome 'NotRun'
   $junitFailures = $valid.JUnit.SelectNodes('//testcase[failure]')
-  # The native exporter uses Block as classname and Block.Name as the testcase name.
   if ($valid.Result.TotalCount -ne 3 -or $junitFailures.Count -ne 1 -or
       $junitFailures[0].GetAttribute('classname') -cne $failed.Block -or
       $junitFailures[0].GetAttribute('name') -cne "$($failed.Block).$($failed.Name)") {
     throw 'Expected three synthetic rows and the sole JUnit failure to match QUAL.Failed.'
   }
 
-  @'
-Describe 'Offline legacy fixture' {
-    It 'QUAL.1001: Legacy must never execute' { throw 'Pester was unexpectedly run.' }
-}
-'@ | Set-Content -LiteralPath (Join-Path $custom.FullName 'Legacy.Tests.ps1')
-  $invalid = Invoke-NativeAssessment -Parameters @{ Path = $custom.Parent.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root invalid)
-  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
-  $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Failed' -Outcome 'Failed'
-  $native = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Error' -Outcome 'Error'
-  if ($invalid.Result.TotalCount -ne 4 -or $invalid.Result.ErrorCount -ne 2) {
-    throw 'Expected native results and separate errors for the native exception and unavailable Pester.'
-  }
-  $legacy = @($invalid.Result.Tests | Where-Object ReasonCode -EQ 'PesterNotAvailable')
-  $nativeXml = @($invalid.JUnit.SelectNodes('//testcase[skipped]') | Where-Object {
-      $_.GetAttribute('classname') -ceq $native.Block -and $_.GetAttribute('name') -ceq "$($native.Block).$($native.Name)"
-    })
-  if ($native.ReasonDetail -notlike '*Synthetic native error*' -or
-      $legacy.Count -ne 1 -or $legacy[0].Result -cne 'Error' -or $nativeXml.Count -ne 1) {
-    throw 'Expected the native exception and missing Pester as separate errors, with the native exception skipped in JUnit.'
-  }
-  $rejection = try { Assert-AssessmentCompleted $invalid.Result } catch { $_.Exception.Message }
-  if ($rejection -ne 'Maester recorded 2 test execution errors.') { throw 'Assessment gate did not reject test execution errors.' }
-  if (Get-Module Pester) { throw 'Pester loaded during native qualification.' }
+  $nativeOnly = Invoke-NativeAssessment -Parameters @{ Path = $custom.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true; TestId = 'QUAL.Passed', 'QUAL.Error' } -ReportDirectory (Join-Path $root nativeonly)
+  $nativeRejection = try {
+    Assert-MaesterNativeAssessmentResult -RawOutput $nativeOnly.RawOutput -OutputHtmlPath $nativeOnly.HtmlPath -OutputJsonPath $nativeOnly.JsonPath -OutputJunitPath $nativeOnly.JunitPath
+  } catch { $_.Exception.Message }
+  if ($nativeRejection -ne 'Maester recorded 1 test execution errors.') { throw "Production gate did not reject native execution error: $nativeRejection" }
 
   [pscustomobject]@{
-    PowerShell = $PSVersionTable.PSVersion.ToString()
-    DotNet = [Environment]::Version.ToString()
-    MaesterSha256 = $lock.Maester.Sha256
-    BuiltInRows = $builtIn.Result.TotalCount
-    BuiltInPlanned = $readyCount
-    ExplicitPack = 'ZTA'
-    Passed = $invalid.Result.PassedCount
-    Failed = $invalid.Result.FailedCount
-    Errors = $invalid.Result.ErrorCount
+    PowerShell       = $PSVersionTable.PSVersion.ToString()
+    DotNet           = [Environment]::Version.ToString()
+    MaesterSha256    = $lock.Maester.Sha256.ToLowerInvariant()
+    BuiltInRows      = $builtIn.Result.TotalCount
+    BuiltInPlanned   = $readyCount
+    ExplicitPack     = 'ZTA'
+    Passed           = $nativeOnly.Result.PassedCount
+    Failed           = $nativeOnly.Result.FailedCount
+    Errors           = $nativeOnly.Result.ErrorCount
     NativeErrorJUnit = 'Skipped'
   }
 }
 finally {
-  Remove-Module Maester, Microsoft.Graph.Authentication, Az.Accounts -Force -ErrorAction SilentlyContinue
+  Remove-Module Maester, Pester, Microsoft.Graph.Authentication, Az.Accounts -Force -ErrorAction SilentlyContinue
   $env:PSModulePath = $previousModulePath
   if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
