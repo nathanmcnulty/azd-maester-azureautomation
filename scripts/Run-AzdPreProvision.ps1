@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $EnvironmentName = if ($env:AZURE_ENV_NAME) { $env:AZURE_ENV_NAME } else { '' }
 if ([string]::IsNullOrWhiteSpace($EnvironmentName)) { throw 'AZURE_ENV_NAME must identify the selected azd environment.' }
 $ambientValues = Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName
+Assert-MaesterViewerSelection -EnvironmentValues $ambientValues
 if (($SubscriptionId -and $ambientValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) -or
     ($env:AZURE_SUBSCRIPTION_ID -and $ambientValues['AZURE_SUBSCRIPTION_ID'] -ine $env:AZURE_SUBSCRIPTION_ID) -or
     ($TenantId -and $ambientValues['AZURE_TENANT_ID'] -ine $TenantId) -or
@@ -49,6 +50,7 @@ if (($env:AZURE_SUBSCRIPTION_ID -and $selectedValues['AZURE_SUBSCRIPTION_ID'] -i
     ($TenantId -and $selectedValues['AZURE_TENANT_ID'] -ine $TenantId)) {
   throw 'The preprovision wizard selected a different Azure target.'
 }
+Assert-MaesterViewerSelection -EnvironmentValues $selectedValues
 if (-not $SubscriptionId) { $SubscriptionId = [string]$selectedValues['AZURE_SUBSCRIPTION_ID'] }
 $rgName = [string]$selectedValues['AZURE_RESOURCE_GROUP']
 if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $selectedValues['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId) {
@@ -163,6 +165,20 @@ if ($account) {
 $verifiedResources = Assert-MaesterExistingAutomationResources -ExpectedAccountId $expectedAccountId `
   -Account $account -JobSchedules $jobSchedules -Schedules $schedules -Runbooks $runbooks `
   -Ownership $ownership -RequireExisting:$preserveUpgradeAccess
+if ($verifiedResources.Existing) {
+  $detailUri = "https://management.azure.com$expectedAccountId/jobSchedules/$($ownership.OwnedJobScheduleId)?api-version=2023-11-01"
+  $detailJson = & az rest --method GET --uri $detailUri --subscription $SubscriptionId -o json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($detailJson)) {
+    throw 'Could not inspect the exact Automation jobSchedule.'
+  }
+  $association = ConvertFrom-Json -InputObject ($detailJson -join "`n") -NoEnumerate -ErrorAction Stop
+  Assert-MaesterOwnershipReceiptTarget -ExpectedAccountId $expectedAccountId -ExpectedPrincipalId $account.identity.principalId `
+    -ExpectedJobScheduleId $ownership.OwnedJobScheduleId -Account $account -JobSchedule $association
+  if (-not (Test-MaesterJobScheduleProjection -ListedProperties $verifiedResources.JobSchedule.properties `
+        -ExactProperties $association.properties)) {
+    throw 'The existing Automation association properties changed or disagree with the inventory.'
+  }
+}
 if ($preserveUpgradeAccess) {
   # The bounded mode leaves non-runtime infrastructure untouched. Its existing
   # outputs must still resolve to the exact deployed resources before ARM runs.
@@ -199,7 +215,7 @@ if ($preserveUpgradeAccess) {
     $publishedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($publishedContent)))
     $localHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($localContent)))
     Write-Host "Published/local normalized runbook SHA-256 before upgrade: $publishedHash / $localHash"
-    if ($publishedContent -cne $localContent) {
+    if (-not [string]::Equals($publishedContent, $localContent, [StringComparison]::Ordinal)) {
       throw 'Runtime-only upgrade requires matching published/local runbook content; review and separately authorize any script replacement before retrying.'
     }
   }
