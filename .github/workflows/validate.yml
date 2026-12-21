@@ -41,7 +41,7 @@ jobs:
           Write-Host "Validation Pester: $((Get-Module Pester).Version)"
           $config = New-PesterConfiguration
           $config.Run.Path = './tests'
-          $config.Run.ExcludePath = './tests/windows/CustomStaging.Tests.ps1'
+          $config.Run.ExcludePath = (Resolve-Path -LiteralPath './tests/windows/CustomStaging.Tests.ps1').ProviderPath
           $config.Run.PassThru = $true
           $config.TestResult.Enabled = $true
           $result = Invoke-Pester -Configuration $config
