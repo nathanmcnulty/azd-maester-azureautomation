@@ -122,6 +122,8 @@ Defaults:
 
 The generated setup summary in `outputs/<env>-setup-summary.md` includes tracked assignment IDs used for cleanup.
 
+If a tracked Azure RBAC, Teams Reader, or Exchange app-role deletion fails, the hook keeps the warning, finishes the remaining cleanup attempts, and returns an error to stop `azd down`. Verify the affected assignment IDs in Azure or Entra before continuing. Other best-effort warnings retain their existing behavior. The hook reports command outcomes. Establish absence through provider readback.
+
 Select the target as the default azd environment before using legacy predown. Keep that selection and its environment values stable throughout `azd down` because legacy cleanup reads the environment again after preflight. If the selected environment has managed ownership receipts, a setup journal, generation checkpoints, or managed ownership outputs, the legacy hook stops before cleanup. Preserve the evidence for ownership review.
 
 ## Script map

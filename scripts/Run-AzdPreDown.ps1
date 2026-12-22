@@ -41,5 +41,12 @@ try {
   }
 
   Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1') -Force
-  Invoke-MaesterStandardPreDownCleanup -ManagedIdentityPrincipalEnvName 'AUTOMATION_MI_PRINCIPAL_ID'
+  # Keep the pinned helper's cleanup attempts and warnings, then fail the azd hook if a tracked deletion failed.
+  Invoke-MaesterStandardPreDownCleanup -ManagedIdentityPrincipalEnvName 'AUTOMATION_MI_PRINCIPAL_ID' -WarningVariable cleanupWarnings
+  $failedRoleDeletion = $cleanupWarnings | Where-Object {
+    $_.Message -cmatch "\AFailed to remove (Azure RBAC role assignment|Teams Reader role assignment|Exchange appRoleAssignment) id '"
+  } | Select-Object -First 1
+  if ($failedRoleDeletion) {
+    throw 'Predown role assignment deletion was unconfirmed. Verify the listed assignment IDs in Azure or Entra and resolve any remaining assignments before continuing teardown.'
+  }
 } finally { Pop-Location }

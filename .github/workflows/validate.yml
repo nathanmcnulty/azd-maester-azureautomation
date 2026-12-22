@@ -54,7 +54,7 @@ jobs:
           Write-Host "Validation Pester: $((Get-Module Pester).Version)"
           $config = New-PesterConfiguration
           $config.Run.Path = './tests'
-          $config.Run.ExcludePath = (Resolve-Path -LiteralPath './tests/windows/CustomStaging.Tests.ps1').ProviderPath
+          $config.Run.ExcludePath = @('./tests/windows/CustomStaging.Tests.ps1', './tests/PreDownRoleDeletion.Tests.ps1' | Resolve-Path).ProviderPath
           $config.Run.PassThru = $true
           $config.TestResult.Enabled = $true
           $result = Invoke-Pester -Configuration $config
@@ -63,6 +63,21 @@ jobs:
               $result.InconclusiveCount -gt 0 -or $result.SkippedCount -gt 0 -or $result.NotRunCount -gt 0) {
             throw 'Automation validation requires passing tests and no failed, inconclusive, skipped, or unexecuted tests.'
           }
+      - name: Verify predown caller behavior without provider connectivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh_path="$(command -v pwsh)"
+          pester_path="$("$pwsh_path" -NoProfile -Command '(Get-Module -ListAvailable Pester | Where-Object Version -eq "6.2.0" | Select-Object -First 1).Path')"
+          test -f "$pester_path"
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            "$pwsh_path" -NoLogo -NoProfile -NonInteractive -CommandWithArgs '
+              Import-Module -Name $args[0] -ErrorAction Stop
+              $result = Invoke-Pester -Path tests/PreDownRoleDeletion.Tests.ps1 -PassThru
+              if ($result.Result -ne "Passed" -or $result.PassedCount -le 0 -or $result.PassedCount -ne $result.TotalCount) {
+                throw "Every offline predown case must run and pass."
+              }
+            ' "$pester_path"
       - name: Verify Automation runbook paths with locked Maester 2.2.0
         run: |
           $scratch = [IO.Directory]::CreateTempSubdirectory('automation-drift-fixture-').FullName
@@ -115,4 +130,11 @@ jobs:
           $result = Invoke-Pester -Configuration $config
           if ($result.Result -ne 'Passed' -or $result.PassedCount -ne 1 -or $result.SkippedCount -ne 0) {
             throw 'The Windows custom staging regression did not pass exactly once.'
+          }
+      - name: Verify legacy predown process results on Windows
+        run: |
+          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          $result = Invoke-Pester -Path './tests/PreDownRoleDeletion.Tests.ps1' -PassThru
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or $result.PassedCount -ne $result.TotalCount) {
+            throw 'Every Windows predown case must run and pass.'
           }
