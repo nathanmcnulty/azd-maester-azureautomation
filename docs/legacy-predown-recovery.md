@@ -7,10 +7,10 @@ teardown record.
 
 1. From the Automation project directory, confirm that the same azd
    environment is selected as the default by checking `azd env list`. Verify its
-   tenant, subscription,
-   resource group, and managed identity against the setup record. Keep the
-   selection and values stable during each teardown invocation. The legacy
-   helper reads the environment again after the host preflight.
+   tenant, subscription, resource group, and managed identity against the
+   setup record. Legacy predown uses the same environment values for preflight
+   and cleanup. Keep the selected environment stable for the rest of
+   `azd down`.
 2. Using authorized read-only Azure or Entra access, verify the exact IDs in the
    affected lists, including any already removed in the partial pass. Record
    the provider readback privately. Bind Azure RBAC to the full assignment ID
