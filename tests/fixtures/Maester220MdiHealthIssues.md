@@ -1,0 +1,1 @@
+Unchanged Maester 2.2.0 `maester-tests/Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1` for the private-copy fixture. The upstream MIT license is in [Maester220Recommendations.LICENSE](Maester220Recommendations.LICENSE). Preserve its original CRLF bytes.

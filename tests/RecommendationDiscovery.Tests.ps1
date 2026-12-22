@@ -2,7 +2,7 @@ Describe 'Locked Maester 2.2 recommendation discovery' {
   BeforeAll {
     $runner = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAutomationRunbook.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
-    foreach ($name in 'Repair-MaesterRecommendationDiscovery', 'Copy-MaesterRecommendationSuite') {
+    foreach ($name in 'Repair-MaesterRecommendationDiscovery', 'Repair-Maester22MdiDiscovery', 'Copy-MaesterRecommendationSuite') {
       $definition = $ast.Find({
         param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
       }, $true)
@@ -13,6 +13,9 @@ Describe 'Locked Maester 2.2 recommendation discovery' {
     $sourceFile = Join-Path $sourceRoot $relativePath
     $null = New-Item -ItemType Directory -Path (Split-Path $sourceFile) -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220Recommendations.ps1') -Destination $sourceFile
+    $mdi = Join-Path $sourceRoot 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
+    $null = New-Item -ItemType Directory -Path (Split-Path $mdi) -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220MdiHealthIssues.ps1') -Destination $mdi
     $stageRoot = Join-Path $TestDrive 'stage'
     $null = New-Item -ItemType Directory -Path $stageRoot
     $privateFile = Join-Path (Copy-MaesterRecommendationSuite -SourcePath $sourceRoot -StageRoot $stageRoot) $relativePath

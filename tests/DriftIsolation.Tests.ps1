@@ -17,6 +17,7 @@ BeforeAll {
         [Environment]::SetEnvironmentVariable($Name, $valueToRestore, 'Process')
     }
     function Copy-MaesterRecommendationSuite { param($SourcePath, $StageRoot); $SourcePath }
+    function Assert-Maester22EntitlementReads { param($TestsPath,$MaesterModuleBase,$InvocationErrors) }
     function Invoke-Maester {
         param($Path, $OutputFolder, $OutputFolderFileName, [switch]$NonInteractive, [switch]$DisableTelemetry, [switch]$PassThru, $PesterConfiguration)
         $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')

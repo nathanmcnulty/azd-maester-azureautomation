@@ -19,6 +19,7 @@ $maesterInvokeParameters = @{}
 $tempRoot = $env:RUNNER_TEST_TEMP_ROOT
 $testsPath = $tempRoot
 function Copy-MaesterRecommendationSuite { param($SourcePath,$StageRoot); $SourcePath }
+function Assert-Maester22EntitlementReads { param($TestsPath,$MaesterModuleBase,$InvocationErrors) }
 $StorageAccountName = $env:RUNNER_TEST_STORAGE
 $ExportContainer = 'archive'
 $DashboardContainer = 'latest'
