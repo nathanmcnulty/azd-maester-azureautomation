@@ -159,6 +159,5 @@ This solution is reasonably secure, but there are additional controls you may ch
 - Manage azd environment variables: https://learn.microsoft.com/azure/developer/azure-developer-cli/manage-environment-variables
 - App Service custom domain: https://learn.microsoft.com/azure/app-service/app-service-web-tutorial-custom-domain
 
-Configuration drift remains disabled: the runner isolates inherited drift input
-from the ordinary assessment. See [drift isolation and remaining gates](docs/drift-isolation.md)
-(MAUTO-009 and MAUTO-010).
+Ordinary assessments exclude drift before discovery. To qualify an explicitly
+approved comparison in a separate job, see the [Approved drift comparison runbook](docs/approved-drift-runbook.md)

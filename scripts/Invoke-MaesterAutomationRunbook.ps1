@@ -18,6 +18,9 @@ param(
   [Parameter(Mandatory = $false)]
   [string]$DashboardContainer = 'latest',
 
+  [Parameter(Mandatory = $false)]
+  [string]$ApprovedDriftValidationId,
+
   [string]$ApprovedCustomManifestSha256,
 
   # Boolean is supported by Automation job parameters; opt in explicitly.
@@ -25,13 +28,34 @@ param(
   [bool]$RuntimeValidationOnly = $false
 )
 
-$ErrorActionPreference = 'Stop'
-$ConfirmPreference = 'None'
-
 # Also enforce at runtime: Automation hosts may not honor #Requires.
 if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
     [Environment]::Version.Major -lt 10) {
   throw ('The maintained runbook requires PowerShell 7.6+ Core on .NET 10+. Observed PowerShell={0}; PSEdition={1}; EnvironmentVersion={2}; EnvironmentVersionMajor={3}.' -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, [Environment]::Version, [Environment]::Version.Major)
+}
+
+# Azure Automation can share a process between runbook jobs. Keep the ordinary
+# and approved paths under the same gate while they use process-wide settings.
+$runtimeGate = [Threading.Mutex]::new($false, "AzdMaesterAutomationRunbook-$([Environment]::ProcessId)")
+$runtimeGateHeld = $false
+$runtimeModulePath = $null
+$runtimePathCaptured = $false
+try {
+  try { $runtimeGateHeld = $runtimeGate.WaitOne([timespan]::FromMinutes(5)) }
+  catch [Threading.AbandonedMutexException] {
+    $runtimeGateHeld = $true
+    throw 'drift.runtimeGateAbandoned'
+  }
+  if (-not $runtimeGateHeld) { throw 'drift.runtimeGateBusy' }
+  $runtimeModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  $runtimePathCaptured = $true
+
+$ErrorActionPreference = 'Stop'
+$ConfirmPreference = 'None'
+
+if ($PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256') -and
+    $PSBoundParameters.ContainsKey('ApprovedDriftValidationId')) {
+  throw 'assessment.conflictingApprovedInputs'
 }
 
 # The offline renderer replaces this one assignment in a private copy of the runbook.
@@ -82,6 +106,33 @@ $runtimePackages = @{
   'Microsoft.Graph.Authentication' = @{ Version = '2.41.0'; Sha256 = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD' }
   'ExchangeOnlineManagement' = @{ Version = '3.10.1'; Sha256 = '545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3' }
   'MicrosoftTeams' = @{ Version = '8.0.0'; Sha256 = '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
+}
+
+function Assert-LockedGraphRuntimeFiles {
+  param([string]$ArchivePath, [string]$Root)
+
+  $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    $expectedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $archive.Entries) {
+      if (-not $entry.Name) { continue }
+      if (-not $expectedPaths.Add($entry.FullName)) { throw 'drift.graphRuntimeCacheInventory' }
+    }
+    $paths = @(Get-Item -LiteralPath $Root -Force -ErrorAction Stop)
+    $paths += @(Get-ChildItem -LiteralPath $Root -Recurse -Force -ErrorAction Stop)
+    foreach ($path in $paths) {
+      if ($path.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'drift.graphRuntimeCacheInventory' }
+      if ($path.PSIsContainer) { continue }
+      $relative = [IO.Path]::GetRelativePath($Root, $path.FullName).Replace([IO.Path]::DirectorySeparatorChar, '/')
+      if (-not $expectedPaths.Remove($relative)) { throw 'drift.graphRuntimeCacheInventory' }
+      $stream = $archive.GetEntry($relative).Open()
+      try { $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+      finally { $stream.Dispose() }
+      if ((Get-FileHash -LiteralPath $path.FullName -Algorithm SHA256).Hash -cne $expectedHash) { throw 'drift.graphRuntimeCacheDigest' }
+    }
+    if ($expectedPaths.Count) { throw 'drift.graphRuntimeCacheInventory' }
+  }
+  finally { $archive.Dispose() }
 }
 
 function Repair-MaesterRecommendationDiscovery {
@@ -189,32 +240,133 @@ function Import-LockedRuntimeModule {
   if ($Name -notmatch '^[A-Za-z][A-Za-z0-9.-]*$' -or $version -notmatch '^\d+(\.\d+){1,3}$' -or
       $expectedHash -notmatch '^[A-Fa-f0-9]{64}$') { throw "Invalid runtime package lock for '$Name'." }
 
-  $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
-    else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
-  if (-not $PackageDirectory) {
-    Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
-  }
-  if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
-  if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
-    throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
+  # Graph keeps its assembly resolver for the lifetime of the sandbox.
+  # Keep only the verified SDK code at a stable path across runbook jobs.
+  $sharedKey = $null
+  $existing = $false
+  $importStarted = $false
+  if ($Name -ceq 'Microsoft.Graph.Authentication' -and -not $PackageDirectory) {
+    $sharedKey = "AzdMaesterGraphRuntime:${version}:$expectedHash"
+    $cachedRuntime = [AppDomain]::CurrentDomain.GetData($sharedKey)
+    if ($cachedRuntime) {
+      if (-not $cachedRuntime.Ready) { throw 'drift.graphRuntimeCacheImportFailed' }
+      $DestinationRoot = $cachedRuntime.Root
+      $existing = $true
+    }
+    else {
+      $DestinationRoot = [IO.Directory]::CreateTempSubdirectory('maester-verified-graph-').FullName
+    }
   }
 
   $target = Join-Path (Join-Path $DestinationRoot $Name) $version
-  New-Item -ItemType Directory -Path $target -Force | Out-Null
   try {
-    [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    if ($sharedKey -and -not $existing) {
+      if ($IsWindows) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $DestinationRoot -AclObject $acl -ErrorAction Stop
+      }
+      else {
+        [IO.File]::SetUnixFileMode($DestinationRoot, [IO.UnixFileMode]448)
+      }
+    }
+    $packagePath = if ($PackageDirectory) { Join-Path $PackageDirectory "$Name.$version.nupkg" }
+      else { Join-Path $DestinationRoot "$Name.$version.nupkg" }
+    if (-not $PackageDirectory -and -not $existing) {
+      Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name/$version" -OutFile $packagePath -ErrorAction Stop
+    }
+    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Locked runtime package '$Name/$version' is missing." }
+    if ((Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash -ne $expectedHash) {
+      throw "Locked runtime package '$Name/$version' failed SHA-256 verification."
+    }
+    if (-not $existing) {
+      New-Item -ItemType Directory -Path $target -Force | Out-Null
+      [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
+    }
+    if ($sharedKey) {
+      foreach ($itemPath in @($DestinationRoot, (Split-Path -Parent $target), $packagePath)) {
+        if ((Get-Item -LiteralPath $itemPath -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          throw 'drift.graphRuntimeCacheInventory'
+        }
+      }
+      Assert-LockedGraphRuntimeFiles -ArchivePath $packagePath -Root $target
+    }
     $manifest = Join-Path $target "$Name.psd1"
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Locked runtime package '$Name/$version' has no manifest." }
+    $importStarted = $true
+    if ($sharedKey -and -not $existing) {
+      [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$false})
+    }
     $imported = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop |
       Where-Object { $_.Name -eq $Name -and $_.ModuleBase -eq $target -and $_.Version -eq [version]$version }
     if (-not $imported) { throw "Locked runtime package '$Name/$version' was not imported from its verified path." }
   }
   catch {
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    if ($sharedKey -and -not $existing -and -not $importStarted) {
+      Remove-Item -LiteralPath $DestinationRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    elseif (-not $sharedKey -and (Test-Path -LiteralPath $target)) {
+      Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
     throw
   }
-  if (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
+  if ($sharedKey) { [AppDomain]::CurrentDomain.SetData($sharedKey, @{Root=$DestinationRoot; Ready=$true}) }
+  elseif (-not $PackageDirectory) { Remove-Item -LiteralPath $packagePath -Force }
   if ($PassThru) { $imported }
+}
+
+# The drift renderer fills only this definition marker in its separate runbook.
+$approvedDriftDefinition = $null
+if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $approvedDriftDefinition) {
+  if ($RuntimeValidationOnly) { throw 'drift.runtimeValidationConflict' }
+  if ($null -eq $approvedDriftDefinition -or
+      $ApprovedDriftValidationId -cne $approvedDriftDefinition.ValidationId) {
+    throw 'drift.explicitApprovedRequestRequired'
+  }
+  $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
+  $jobId = if ($metadata -and $metadata.JobId) { [string]$metadata.JobId.Guid } else { '' }
+  if ($jobId -cne $approvedDriftDefinition.JobId) { throw 'drift.jobTargetMismatch' }
+
+  $previousModulePath = $env:PSModulePath
+  $private = [IO.Directory]::CreateTempSubdirectory('maester-approved-automation-job-').FullName
+  try {
+    if ($IsWindows) {
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($sid)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      Set-Acl -LiteralPath $private -AclObject $acl -ErrorAction Stop
+    }
+    else {
+      [IO.File]::SetUnixFileMode($private, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
+    }
+    $driftModules = Join-Path $private 'runtime'
+    $null = [IO.Directory]::CreateDirectory($driftModules)
+    $env:PSModulePath = "$driftModules$([IO.Path]::PathSeparator)$previousModulePath"
+    foreach ($name in @('Maester.DriftInputs.psm1','Maester.DriftRun.psm1','Maester.AutomationDrift.psm1','Maester.AutomationDriftJob.ps1')) {
+      $encoded = $approvedDriftDefinition.Sources[$name]
+      [IO.File]::WriteAllBytes((Join-Path $private $name), [Convert]::FromBase64String($encoded))
+    }
+    foreach ($name in @('Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')) {
+      Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $driftModules
+    }
+    Import-Module (Join-Path $private 'Maester.DriftRun.psm1') -Scope Local -ErrorAction Stop
+    Import-Module (Join-Path $private 'Maester.AutomationDrift.psm1') -Scope Local -ErrorAction Stop
+    . (Join-Path $private 'Maester.AutomationDriftJob.ps1')
+    Invoke-VerifiedAutomationDriftJob -Definition $approvedDriftDefinition -JobId $jobId -PrivateRoot $private -VerifiedModules $driftModules
+  }
+  finally {
+    $env:PSModulePath = $previousModulePath
+    foreach ($module in @(Get-Module | Where-Object { $_.Path -and $_.Path.StartsWith($private + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal) })) {
+      Remove-Module -ModuleInfo $module -Force -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $private -Recurse -Force -ErrorAction Stop
+  }
+  return
 }
 
 $verifiedModuleRoot = Join-Path ([IO.Path]::GetTempPath()) "maester-verified-$([guid]::NewGuid().ToString('N'))"
@@ -888,5 +1040,19 @@ finally {
     finally {
       if ($approvedPackageModule) { Remove-Module -ModuleInfo $approvedPackageModule -Force }
     }
+  }
+}
+
+}
+finally {
+  try {
+    if ($runtimePathCaptured) {
+      $restorePath = if ($null -eq $runtimeModulePath) { [Management.Automation.Language.NullString]::Value } else { $runtimeModulePath }
+      [Environment]::SetEnvironmentVariable('PSModulePath', $restorePath, 'Process')
+    }
+  }
+  finally {
+    if ($runtimeGateHeld) { $runtimeGate.ReleaseMutex() }
+    $runtimeGate.Dispose()
   }
 }

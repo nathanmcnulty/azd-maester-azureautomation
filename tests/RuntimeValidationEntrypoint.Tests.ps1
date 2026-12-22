@@ -84,6 +84,17 @@ function Get-FileHash {
     throw 'Hash verifier was called without an existing SHA-256 package.'
   }
   $download = @($global:runtimeProbe_trace | Where-Object { $_.Kind -eq 'Download' -and $_.Path -eq $LiteralPath })
+  if ($download.Count -eq 0) {
+    $graphArchive = @($global:runtimeProbe_trace | Where-Object { $_.Kind -eq 'Download' -and $_.Name -eq 'Microsoft.Graph.Authentication' })
+    if ($graphArchive.Count -eq 1) {
+      $version = $global:runtimeProbe_locks['Microsoft.Graph.Authentication'].Version
+      $graphRoot = Join-Path (Split-Path $graphArchive[0].Path -Parent) "Microsoft.Graph.Authentication/$version"
+      $relative = [IO.Path]::GetRelativePath($graphRoot, $LiteralPath)
+      if ($relative -in @('Microsoft.Graph.Authentication.psd1', 'Microsoft.Graph.Authentication.psm1')) {
+        return Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256
+      }
+    }
+  }
   if ($download.Count -ne 1) { throw 'Hash verifier received an unexpected package path.' }
   $name = $download[0].Name
   Add-Trace 'Hash' $name $LiteralPath
