@@ -1071,12 +1071,6 @@ $maesterInvokeParameters = @{
   PesterConfiguration = $pesterConfig
 }
 
-if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  $maesterInvokeParameters['MailRecipient'] = $MailRecipient
-  $maesterInvokeParameters['MailUserId'] = $MailRecipient
-  Write-Output "Email notifications enabled for recipient: $MailRecipient"
-}
-
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 $assessmentInvocationErrors = @()
 $recommendationStage = $null
@@ -1258,6 +1252,19 @@ if ($RequireNoMail) {
     JunitSha256 = (Get-FileHash -LiteralPath $junitPath -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
+  # Keep Maester's sender and envelope, but submit only after assessment validation.
+  try {
+    $mailOutput = @(Send-MtMail -MaesterResults $assessment -Recipient $MailRecipient -UserId $MailRecipient -ErrorAction Stop 2>&1)
+  }
+  catch {
+    throw 'assessment.mailDispatchFailed'
+  }
+  if ($mailOutput.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
+    throw 'assessment.mailDispatchFailed'
+  }
 }
 
 Write-Output 'Invoke-Maester execution completed.'

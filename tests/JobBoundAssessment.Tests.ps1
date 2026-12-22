@@ -101,14 +101,17 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
   }
   It 'preserves scheduled ordinary execution without validation metadata' {
     $r = Invoke-OfflineAssessment
+    $r.MailCalls | Should -Be 0
     $r.ExitCode | Should -Be 0 -Because $r.Error
     ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
   }
-  It 'preserves ordinary inline mail with <_> configuration' -ForEach @('mail','explicit-mail') {
+  It 'dispatches verified ordinary mail once with <_> configuration' -ForEach @('mail','explicit-mail') {
     $r = Invoke-OfflineAssessment -Mode $_
     $r.ExitCode | Should -Be 0 -Because $r.Error
     $r.Mail | Should -BeExactly 'private-recipient@example.invalid'
     $r.MailUser | Should -BeExactly $r.Mail
+    $r.MailCalls | Should -Be 1
+    $r.InlineMail | Should -BeFalse
     $r.Uploads.Count | Should -Be 2
     ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
   }
@@ -118,6 +121,20 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r.Error | Should -BeExactly 'assessment.mailMustBeDisabled'
     $r.Invokes | Should -Be 0
     $r.Uploads.Count | Should -Be 0
+  }
+  It 'suppresses mail on an unhealthy assessment with mail configured' {
+    $r = Invoke-OfflineAssessment -Mode mail-runtime-error
+    $r.Error | Should -BeExactly 'assessment.unclassifiedFailure'
+    $r.MailCalls | Should -Be 0
+    $r.InlineMail | Should -BeFalse
+    $r.Uploads.Count | Should -Be 0
+  }
+  It 'does not call the sender again after <_>' -ForEach @('mail-send-failure','mail-emitted-error') {
+    $r = Invoke-OfflineAssessment -Mode $_
+    $r.Error | Should -BeExactly 'assessment.mailDispatchFailed'
+    $r.MailCalls | Should -Be 1
+    $r.Uploads.Count | Should -Be 0
+    $r.Latest | Should -BeExactly '<html>last good assessment</html>'
   }
   It 'rejects qualification without job correlation before importing' {
     $r = Invoke-OfflineAssessment -RequireNoMail -NoCorrelation
