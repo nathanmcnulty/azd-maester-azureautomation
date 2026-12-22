@@ -56,7 +56,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       DisableTargetAfterArmToken = $false; SourceFault = ''; EvidenceFault = ''
       ReceiptTemplate = New-TestAutomationReceipt
       RunbookContent = Get-Content (Join-Path $script:guardRepo 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
-      JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
+      StreamMode = ''; JobBodies = [Collections.Generic.List[string]]::new(); JobStatus = 'Completed'; JobException = ''; Roles = 0; MetadataFailure = $false; TokenFailure = $false; AllowValidation = $false; AllowGroupCreate = $false; AllowSetup = $false; GraphGrants = 0; ExoTokenFault = ''; ServicePrincipals = 0
     }
     function global:az {
       $f = $global:targetGuard
@@ -165,7 +165,46 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         if ($f.SourceFault -eq 'ordinal job drift') { return $f.RunbookContent.Insert(10, [string][char]0x00AD) }
         return $f.RunbookContent
       }
-      if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') { return [pscustomobject]@{ value = @() } }
+      if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams/fixture_stream\?') {
+        if ($MaximumRedirection -ne 0 -or $null -eq $MaximumRedirection) { throw 'Offline detail redirect tripwire' }
+        $id = ([uri]$Uri).AbsolutePath
+        $detailStreamId = 'fixture_stream'
+        switch ($f.StreamMode) {
+          'foreign-detail' { $id = $id -replace '/jobs/[^/]+/', '/jobs/fixture-other/' }
+          'foreign-detail-child' { $detailStreamId = 'other-child' }
+          'summary-only' { return [pscustomobject]@{ properties = @{ summary = 'Unbound stream' } } }
+        }
+        return [pscustomobject]@{ id = $id; properties = [pscustomobject]@{ jobStreamId = $detailStreamId; summary = 'Fixture stream' } }
+      }
+      if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+/streams\?') {
+        if ($f.StreamMode -and ($MaximumRedirection -ne 0 -or $null -eq $MaximumRedirection)) { throw 'Offline list redirect tripwire' }
+        if (-not $f.StreamMode -or $Uri -match 'fixturePage=2' -or @($f.Reads | Where-Object { $_ -ceq $Uri }).Count -gt 1) { return [pscustomobject]@{ value = @() } }
+        $path = ([uri]$Uri).AbsolutePath
+        $next = switch ($f.StreamMode) {
+          'empty-page' { "${path}?fixturePage=2" }
+          'relative' { "${path}?fixturePage=2" }
+          'absolute' { "https://management.azure.com${path}?fixturePage=2" }
+          'wrong-job' { $path -replace '/jobs/[^/]+/', '/jobs/fixture-other/' }
+          'wrong-host' { "https://example.invalid${path}?fixturePage=2" }
+          'repeated' { $Uri }
+        }
+        $rowId = "$path/fixture_stream"
+        $properties = [pscustomobject]@{ streamType = 'Output'; jobStreamId = 'fixture_stream' }
+        switch ($f.StreamMode) {
+          'malformed-id' { $properties.jobStreamId = '../fixture-other' }
+          'id-only' { $properties.PSObject.Properties.Remove('jobStreamId') }
+          'foreign-row' { $rowId = $rowId -replace '/jobs/[^/]+/', '/jobs/fixture-other/' }
+          'foreign-fallback-row' {
+            $rowId = $rowId -replace '/jobs/[^/]+/', '/jobs/fixture-other/'
+            $properties.PSObject.Properties.Remove('jobStreamId')
+          }
+          'foreign-row-child' { $properties.jobStreamId = 'other-child' }
+        }
+        return [pscustomobject]@{
+          value = @(if ($f.StreamMode -ne 'empty-page') { [pscustomobject]@{ id = $rowId; properties = $properties } })
+          nextLink = $next
+        }
+      }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+\?') { return [pscustomobject]@{ properties = @{ status = $f.JobStatus; exception = $f.JobException } } }
       throw "Offline read tripwire: $Method $Uri"
     }
@@ -252,6 +291,56 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     { Invoke-GuardEntrypoint -Name $Entry -WithoutTenant } | Should -Throw '*TenantId*required*'
     Assert-GuardNoWrites
     $global:targetGuard.Cli.Count | Should -Be 0
+  }
+
+  It 'keeps <_> stream continuations bound to the submitted job' -ForEach @('relative','absolute','empty-page') {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = $_
+    $result = Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1'
+    $result.ValidationPassed | Should -BeTrue
+    @($f.Reads | Where-Object { $_ -like "https://management.azure.com*/jobs/$($result.JobId)/streams?fixturePage=2" }).Count | Should -Be 1
+  }
+
+  It 'rejects <_> stream continuations before following them' -ForEach @('wrong-job','wrong-host','repeated') {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = $_
+    { Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1' } | Should -Throw '*validation.streamContinuationInvalid*'
+    @($f.Reads | Where-Object { $_ -match '/streams\?' }).Count | Should -Be 1
+  }
+
+  It 'rejects malformed stream IDs before reading a detail' {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = 'malformed-id'
+    { Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1' } | Should -Throw '*validation.streamIdInvalid*'
+    @($f.Reads | Where-Object { $_ -match '/streams/' }).Count | Should -Be 0
+  }
+
+  It 'supports the full stream resource ID when jobStreamId is absent' {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = 'id-only'
+    $result = Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1'
+    $result.ValidationPassed | Should -BeTrue
+    @($f.Reads | Where-Object { $_ -like "*/jobs/$($result.JobId)/streams/fixture_stream?api-version=*" }).Count | Should -Be 1
+  }
+
+  It 'rejects <_> list records before any stream detail is read' -ForEach @('foreign-row','foreign-fallback-row','foreign-row-child') {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = $_
+    { Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1' } | Should -Throw '*validation.streamListIdentityInvalid*'
+    @($f.Reads | Where-Object { $_ -match '/streams/' }).Count | Should -Be 0
+  }
+
+  It 'rejects <_> detail records before using their summary' -ForEach @('foreign-detail','foreign-detail-child','summary-only') {
+    $f = $global:targetGuard
+    $f.AllowValidation = $true
+    $f.StreamMode = $_
+    { Invoke-GuardEntrypoint 'Invoke-RunbookValidation.ps1' } | Should -Throw '*validation.streamDetailIdentityInvalid*'
+    @($f.Reads | Where-Object { $_ -match '/streams/' }).Count | Should -Be 1
   }
 
   It 'runs the actual direct validation job with a valid explicit target despite an unrelated default' {

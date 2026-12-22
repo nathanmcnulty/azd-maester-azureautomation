@@ -130,42 +130,61 @@ if ($RequireNoMail) {
 }
 else {
   $streams = @()
-  $streamsUrl = "https://management.azure.com$basePath/jobs/${jobId}/streams?api-version=$apiVersion"
+  $streamsPath = "$basePath/jobs/${jobId}/streams"
+  $armOrigin = [uri]'https://management.azure.com'
+  $streamsUrl = [uri]::new($armOrigin, "${streamsPath}?api-version=$apiVersion")
+  $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   do {
-    $streamsPayload = Invoke-RestMethod -Method GET -Uri $streamsUrl -Headers $armHeaders
-    $hasValueProperty = $false
-    $hasNextLinkProperty = $false
-    if ($streamsPayload -and $streamsPayload.PSObject) {
-      $hasValueProperty = $streamsPayload.PSObject.Properties.Match('value').Count -gt 0
-      $hasNextLinkProperty = $streamsPayload.PSObject.Properties.Match('nextLink').Count -gt 0
+    if (-not $visited.Add($streamsUrl.AbsoluteUri)) { throw 'validation.streamContinuationInvalid' }
+    $streamsPayload = Invoke-RestMethod -Method GET -Uri $streamsUrl.AbsoluteUri -Headers $armHeaders -MaximumRedirection 0
+    $nextLink = $null
+    if ($streamsPayload -is [array]) {
+      $streams += $streamsPayload
+    }
+    elseif ($null -ne $streamsPayload) {
+      $value = $streamsPayload.PSObject.Properties['value']
+      if ($value -and $null -ne $value.Value) { $streams += $value.Value }
+      $nextLink = $streamsPayload.PSObject.Properties['nextLink']?.Value
     }
 
-    if ($streamsPayload -is [System.Array]) {
-      $streams += $streamsPayload
-      $nextLink = $null
-    }
-    elseif ($hasValueProperty -and $streamsPayload.value) {
-      $streams += $streamsPayload.value
-      $nextLink = if ($hasNextLinkProperty) { $streamsPayload.nextLink } else { $null }
-    }
-    else {
-      $nextLink = $null
-    }
-    if ($nextLink) {
-      $streamsUrl = if ($nextLink -like 'https://*') {
-        $nextLink
+    if ($null -ne $nextLink -and -not ($nextLink -is [string] -and $nextLink.Length -eq 0)) {
+      $nextUri = $null
+      if ($nextLink -isnot [string] -or [string]::IsNullOrWhiteSpace($nextLink) -or
+          -not [uri]::TryCreate($armOrigin, $nextLink, [ref]$nextUri) -or
+          -not [string]::Equals($nextUri.Scheme, $armOrigin.Scheme, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($nextUri.Authority, $armOrigin.Authority, [StringComparison]::OrdinalIgnoreCase) -or
+          $nextUri.UserInfo -or $nextUri.Fragment -or
+          -not [string]::Equals($nextUri.AbsolutePath, $streamsPath, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'validation.streamContinuationInvalid'
       }
-      else {
-        "https://management.azure.com$nextLink"
-      }
+      $streamsUrl = $nextUri
     }
   } while ($nextLink)
 
   foreach ($stream in $streams) {
-    $streamType = $stream.properties.streamType
-    $streamId = if ($stream.properties.jobStreamId) { $stream.properties.jobStreamId } else { ($stream.id -split '/')[-1] }
-    $detail = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/streams/${streamId}?api-version=$apiVersion" -Headers $armHeaders
-    Write-Host "[$streamType] $($detail.properties.summary)"
+    if ($stream -isnot [pscustomobject] -or $stream.PSObject.Properties['id']?.Value -isnot [string]) {
+      throw 'validation.streamListIdentityInvalid'
+    }
+    $streamId = $stream.properties.PSObject.Properties['jobStreamId']?.Value
+    if ($null -eq $streamId) { $streamId = ($stream.id -split '/')[-1] }
+    if ($streamId -isnot [string] -or $streamId -cnotmatch '\A[A-Za-z0-9_.-]{1,256}\z' -or $streamId -cin '.', '..') {
+      throw 'validation.streamIdInvalid'
+    }
+    $streamPath = "$streamsPath/$streamId"
+    if (-not [string]::Equals($stream.id, $streamPath, [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'validation.streamListIdentityInvalid'
+    }
+    $detail = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${streamPath}?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0
+    if ($detail -isnot [pscustomobject] -or $detail.PSObject.Properties['id']?.Value -isnot [string] -or
+        -not [string]::Equals($detail.id, $streamPath, [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'validation.streamDetailIdentityInvalid'
+    }
+    $detailStreamId = $detail.properties.PSObject.Properties['jobStreamId']?.Value
+    if ($null -ne $detailStreamId -and ($detailStreamId -isnot [string] -or
+        -not [string]::Equals($detailStreamId, $streamId, [StringComparison]::OrdinalIgnoreCase))) {
+      throw 'validation.streamDetailIdentityInvalid'
+    }
+    Write-Host "[$($stream.properties.streamType)] $($detail.properties.summary)"
   }
 
   if ($status -ne 'Completed') {

@@ -81,13 +81,13 @@ BeforeAll {
   }
 
   function Invoke-UpgradePreProvision {
-    param([hashtable]$Scenario)
+    param([hashtable]$Scenario, [string]$ProcessLocation = 'westus')
     $names = @('AZURE_ENV_NAME', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_LOCATION')
     $saved = @{}
     foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
     try {
       $env:AZURE_ENV_NAME = 'test'; $env:AZURE_SUBSCRIPTION_ID = 'sub-test'
-      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = 'westus'
+      $env:AZURE_TENANT_ID = 'tenant-test'; $env:AZURE_LOCATION = $ProcessLocation
       $global:maesterUpgradeScenario = $Scenario.Clone()
       $global:maesterUpgradeScenario.QuotaUri = $script:quotaUri
       $global:maesterUpgradeScenario.QuotaNextLink = $script:quotaNextLink
@@ -482,8 +482,8 @@ Describe 'Default preprovision Automation account quota inventory' {
     $scenario.QuotaNextPage = @'
 {"value":[{"id":"/subscriptions/sub-test/resourceGroups/rg-other/providers/Microsoft.Automation/automationAccounts/aa-other","type":"Microsoft.Automation/automationAccounts","location":"WestUS"}]}
 '@
-    $output = Invoke-UpgradePreProvision -Scenario $scenario 6>&1 | Out-String
-    $output | Should -Match 'Found 2 existing Automation Account'
+    $output = Invoke-UpgradePreProvision -Scenario $scenario -ProcessLocation 'eastus' 6>&1 | Out-String
+    $output | Should -Match "Found 2 existing Automation Account\(s\) in 'westus'"
     $global:maesterUpgradeCalls | Should -Contain 'az group exists --name rg-test --subscription sub-test -o tsv'
     $global:maesterUpgradeCalls | Should -Contain "az rest --method GET --uri $script:quotaUri --subscription sub-test -o json --only-show-errors"
     $global:maesterUpgradeCalls | Should -Contain "az rest --method GET --uri $script:quotaNextLink --subscription sub-test -o json --only-show-errors"
