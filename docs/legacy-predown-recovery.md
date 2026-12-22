@@ -29,7 +29,8 @@ teardown record.
    key back and confirm only the reviewed entries changed.
 4. Resolve any uncertainty before retrying teardown in the same environment.
    Still-present IDs stay tracked for the existing teardown path. Predown
-   itself makes no edits to the lists. A successful retry reports the
+   itself makes no edits to the lists. A new invocation checks a fresh snapshot
+   of the selected environment. A successful retry reports the
    outcome of that invocation. Use provider readback to establish absence.
 
 [Azure Developer CLI reference](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/reference)
