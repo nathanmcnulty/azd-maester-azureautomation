@@ -31,6 +31,31 @@ function Test-OrdinalScalar {
   $Actual -is [string] -and [string]::Equals($Actual, $Expected, $comparison)
 }
 
+function ConvertFrom-PublisherObject {
+  param([string]$Json)
+  $document = [Text.Json.JsonDocument]::Parse($Json)
+  try {
+    if ($document.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected a single object.' }
+    $pending = [Collections.Generic.Stack[Text.Json.JsonElement]]::new()
+    $pending.Push($document.RootElement)
+    while ($pending.Count) {
+      $element = $pending.Pop()
+      if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $element.EnumerateObject()) {
+          if (-not $keys.Add($property.Name)) { throw 'Duplicate JSON member.' }
+          $pending.Push($property.Value)
+        }
+      }
+      elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($member in $element.EnumerateArray()) { $pending.Push($member) }
+      }
+    }
+  }
+  finally { $document.Dispose() }
+  ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate -ErrorAction Stop
+}
+
 function Confirm-PublisherToken {
   param($Token, [string[]]$Audiences)
   if ($Token -is [array] -or -not (Test-OrdinalScalar $Token.TenantId $tenant -IgnoreCase) -or
@@ -43,7 +68,7 @@ function Confirm-PublisherToken {
     if ($segments.Length -ne 3 -or $segments[1] -cnotmatch '\A[A-Za-z0-9_-]{1,16384}\z') { throw 'shape' }
     $payload = $segments[1].Replace('-','+').Replace('_','/')
     $payload = $payload.PadRight($payload.Length + ((4 - ($payload.Length % 4)) % 4), '=')
-    $claims = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($payload))) -AsHashtable -NoEnumerate
+    $claims = ConvertFrom-PublisherObject ([Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($payload)))
     if ($claims -isnot [Collections.IDictionary] -or -not (Test-OrdinalScalar $claims['oid'] $principal -IgnoreCase) -or
         -not (Test-OrdinalScalar $claims['tid'] $tenant -IgnoreCase) -or
         $claims['aud'] -isnot [string] -or [array]::IndexOf($Audiences, $claims['aud']) -lt 0) { throw 'claims' }
@@ -70,14 +95,19 @@ $containerId = "$StorageAccountResourceId/blobServices/default/containers/$conta
 
 function Read-PublisherArm {
   param([string]$Path)
-  $item = Invoke-RestMethod -Method Get -Uri "https://management.azure.com$Path" -Headers $armHeaders -MaximumRedirection 0
-  if ($null -eq $item -or $item -is [array]) { throw 'The publisher ARM response must be a single object.' }
-  $item
+  $response = Invoke-WebRequest -Method Get -Uri "https://management.azure.com$Path" -Headers $armHeaders -MaximumRedirection 0
+  try {
+    if ($response.StatusCode -ne 200 -or $response.Content -isnot [string]) { throw 'Invalid response.' }
+    ConvertFrom-PublisherObject $response.Content
+  }
+  catch { throw 'The publisher ARM response must be an unambiguous JSON object.' }
 }
 
 function Assert-PublisherBinding {
-  $selection = Read-PublisherArm "/subscriptions/$SubscriptionId`?api-version=2022-12-01"
-  if (-not (Test-OrdinalScalar $selection.subscriptionId $SubscriptionId.ToString() -IgnoreCase) -or
+  $subscriptionIdPath = "/subscriptions/$SubscriptionId"
+  $selection = Read-PublisherArm "${subscriptionIdPath}?api-version=2022-12-01"
+  if (-not (Test-OrdinalScalar $selection.id $subscriptionIdPath -IgnoreCase) -or
+      -not (Test-OrdinalScalar $selection.subscriptionId $SubscriptionId.ToString() -IgnoreCase) -or
       -not (Test-OrdinalScalar $selection.tenantId $tenant -IgnoreCase) -or
       -not (Test-OrdinalScalar $selection.state 'Enabled')) {
     throw 'The Caddy projection subscription did not match the approved Enabled target.'
@@ -93,10 +123,14 @@ function Assert-PublisherBinding {
   }
 
   $variable = Read-PublisherArm "${variableId}?api-version=2023-11-01"
+  $boundStorage = $null
+  if ($variable.properties.isEncrypted -is [bool] -and -not $variable.properties.isEncrypted -and
+      $variable.properties.value -is [string]) {
+    try { $boundStorage = ConvertFrom-Json -InputObject $variable.properties.value -NoEnumerate -ErrorAction Stop }
+    catch { throw 'The Automation publisher must have a literal StorageAccountName matching the selected account.' }
+  }
   if (-not (Test-OrdinalScalar $variable.id $variableId -IgnoreCase) -or
-      $variable.properties.isEncrypted -isnot [bool] -or $variable.properties.isEncrypted -or
-      $variable.properties.value -isnot [string] -or
-      -not (Test-OrdinalScalar (ConvertFrom-Json -InputObject $variable.properties.value -NoEnumerate) $accountName)) {
+      -not (Test-OrdinalScalar $boundStorage $accountName)) {
     throw 'The Automation publisher must have a literal StorageAccountName matching the selected account.'
   }
 
