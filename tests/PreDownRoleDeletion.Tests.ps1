@@ -61,6 +61,18 @@ function global:Invoke-RestMethod {
   $fixture = Get-Content -LiteralPath $env:TEST_PREDOWN_FIXTURE -Raw | ConvertFrom-Json
   $trace = "$Method $Uri"
   Add-Content -LiteralPath $env:TEST_PREDOWN_TRACE -Value $trace
+  if ($env:TEST_PREDOWN_MODE -clike 'resume-*' -and $Method -ceq 'DELETE') {
+    if ($trace -ceq $fixture.calls.directory[1]) {
+      if (Test-Path -LiteralPath $env:TEST_PREDOWN_STATE) {
+        throw [Net.Http.HttpRequestException]::new('Offline stale assignment', $null, [Net.HttpStatusCode]::NotFound)
+      }
+      Set-Content -LiteralPath $env:TEST_PREDOWN_STATE -Value 'directory-first absent'
+      return
+    }
+    if ($trace -cin $fixture.calls.directory[2], $fixture.calls.exchange[1] -and $env:TEST_PREDOWN_MODE -cne 'resume-reconciled') {
+      throw [Net.Http.HttpRequestException]::new('Offline denial', $null, [Net.HttpStatusCode]::Forbidden)
+    }
+  }
   if ($Method -ceq 'DELETE' -and $Headers.Authorization -ceq 'Bearer offline-graph-token') {
     switch -CaseSensitive ($trace) {
       ($fixture.calls.directory[1]) {
@@ -96,22 +108,12 @@ exit /b %ERRORLEVEL%
       & chmod +x $launcher
     }
   }
-}
-
-Describe 'Registered Automation predown process' {
-  It 'returns the expected process result with unchanged attempts for <Mode>' -ForEach @(
-    @{ Mode = 'azure'; ExitCode = 1; WarningPattern = 'Failed to remove Azure RBAC role assignment id' }
-    @{ Mode = 'teams'; ExitCode = 1; WarningPattern = 'Failed to remove Teams Reader role assignment id' }
-    @{ Mode = 'exchange'; ExitCode = 1; WarningPattern = 'Failed to remove Exchange appRoleAssignment id' }
-    @{ Mode = 'success'; ExitCode = 0; WarningPattern = $null }
-    @{ Mode = 'unrelated'; ExitCode = 0; WarningPattern = 'Unable to list Web Apps' }
-    @{ Mode = 'managed'; ExitCode = 1; WarningPattern = $null }
-    @{ Mode = 'wrong-default'; ExitCode = 1; WarningPattern = $null }
-  ) {
+  function Invoke-PreDownProcess {
+    param([string]$Mode, [string]$FixturePath, [string]$StatePath)
     $trace = Join-Path $TestDrive "$Mode.trace"
     $overrides = @{
       PATH = "$bin$([IO.Path]::PathSeparator)$env:PATH"; AZURE_ENV_NAME = 'cleanup-test'
-      TEST_PREDOWN_MODE = $Mode; TEST_PREDOWN_TRACE = $trace; TEST_PREDOWN_FIXTURE = $fixtures
+      TEST_PREDOWN_MODE = $Mode; TEST_PREDOWN_TRACE = $trace; TEST_PREDOWN_FIXTURE = $FixturePath; TEST_PREDOWN_STATE = $StatePath
       MAESTER_INFRASTRUCTURE_OWNERSHIP_ID = $null; MAESTER_OWNED_RESOURCE_IDS = $null; MAESTER_OWNED_LOCK_IDS = $null
     }
     $prior = @{}
@@ -130,6 +132,25 @@ Describe 'Registered Automation predown process' {
         else { Set-Item -LiteralPath "env:$name" -Value $prior[$name] }
       }
     }
+    return @{ Trace = $trace; Output = $output; ExitCode = $exit }
+  }
+
+}
+
+Describe 'Registered Automation predown process' {
+  It 'returns the expected process result with unchanged attempts for <Mode>' -ForEach @(
+    @{ Mode = 'azure'; ExitCode = 1; WarningPattern = 'Failed to remove Azure RBAC role assignment id' }
+    @{ Mode = 'teams'; ExitCode = 1; WarningPattern = 'Failed to remove Teams Reader role assignment id' }
+    @{ Mode = 'exchange'; ExitCode = 1; WarningPattern = 'Failed to remove Exchange appRoleAssignment id' }
+    @{ Mode = 'success'; ExitCode = 0; WarningPattern = $null }
+    @{ Mode = 'unrelated'; ExitCode = 0; WarningPattern = 'Unable to list Web Apps' }
+    @{ Mode = 'managed'; ExitCode = 1; WarningPattern = $null }
+    @{ Mode = 'wrong-default'; ExitCode = 1; WarningPattern = $null }
+  ) {
+    $outcome = Invoke-PreDownProcess -Mode $Mode -FixturePath $fixtures
+    $trace = $outcome.Trace
+    $output = $outcome.Output
+    $exit = $outcome.ExitCode
     $allOutput = $output -join "`n"
     if ($Mode -in 'managed', 'wrong-default') {
       (Get-Content -LiteralPath $trace) -join "`n" | Should -BeExactly $tools.azdRead
@@ -148,4 +169,45 @@ Describe 'Registered Automation predown process' {
     }
     if ($Mode -in 'managed', 'wrong-default') { $exit | Should -Be $ExitCode -Because $allOutput }
   }
+  It 'continues only after manual reconciliation of a verified stale ID in the same environment' {
+    $state = Join-Path $TestDrive 'provider-state'
+    $selected = Join-Path $TestDrive 'selected-fixture.json'
+    $wrong = Join-Path $TestDrive 'other-default-fixture.json'
+    $fixture = Get-Content -LiteralPath $fixtures -Raw | ConvertFrom-Json -AsHashtable
+    $fixture.selected.TEAMS_READER_ROLE_ASSIGNMENT_IDS = '["directory-first","directory-second"]'
+    $fixture.selected.AZURE_ROLE_ASSIGNMENT_IDS = '[]'
+    $fixture.selected.EXO_APPROLE_ASSIGNMENT_IDS = '["exchange-first"]'
+    $fixture | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $selected
+    $before = (Get-FileHash -LiteralPath $selected).Hash
+    $calls = @($tools.azdRead, $tools.azdRead) + $tools.directory + $tools.exchange[0..1] + $tools.later
+    $first = Invoke-PreDownProcess -Mode 'resume-partial' -FixturePath $selected -StatePath $state
+    $first.ExitCode | Should -Be 1
+    ($first.Output -join "`n") | Should -Match "'exchange-first'"
+    (Get-Content -LiteralPath $first.Trace) -join "`n" | Should -BeExactly ($calls -join "`n")
+
+    $stale = Invoke-PreDownProcess -Mode 'resume-stale' -FixturePath $selected -StatePath $state
+    $stale.ExitCode | Should -Be 1
+    ($stale.Output -join "`n") | Should -Match "'directory-first'"
+    (Get-Content -LiteralPath $stale.Trace) -join "`n" | Should -BeExactly ($calls -join "`n")
+    (Get-FileHash -LiteralPath $selected).Hash | Should -BeExactly $before
+
+    # Simulated authorized provider readback, then operator edits only the verified absent ID.
+    Get-Content -LiteralPath $state | Should -BeExactly 'directory-first absent'
+    $fixture.selected.TEAMS_READER_ROLE_ASSIGNMENT_IDS = '["directory-second"]'
+    $fixture | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $selected
+    $reconciledHash = (Get-FileHash -LiteralPath $selected).Hash
+    $fixture.selected.AZURE_ENV_NAME = 'other-test'
+    $fixture | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $wrong
+    $differentDefault = Invoke-PreDownProcess -Mode 'resume-other-default' -FixturePath $wrong -StatePath $state
+    $differentDefault.ExitCode | Should -Be 1
+    (Get-Content -LiteralPath $differentDefault.Trace) | Should -BeExactly $tools.azdRead
+
+    $reconciled = Invoke-PreDownProcess -Mode 'resume-reconciled' -FixturePath $selected -StatePath $state
+    $reconciled.ExitCode | Should -Be 0
+    $expected = $calls | Where-Object { $_ -cne $tools.directory[1] }
+    (Get-Content -LiteralPath $reconciled.Trace) -join "`n" | Should -BeExactly ($expected -join "`n")
+    (Get-FileHash -LiteralPath $selected).Hash | Should -BeExactly $reconciledHash
+    ($first.Output -join "`n") | Should -Match 'docs/legacy-predown-recovery.md'
+  }
+
 }
