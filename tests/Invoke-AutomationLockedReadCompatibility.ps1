@@ -63,10 +63,11 @@ try {
       'objects-not-found' { if ($path -cin '/beta/servicePrincipals/fixture-sp', '/beta/groups/fixture-group') { 404 } }
       'policies-second-page' { if ($path.EndsWith('/accessPackageAssignmentPolicies') -and $Uri.Query -ceq '?page=2') { 403 } }
       'resources-second-page' { if ($path.EndsWith('/accessPackageResourceRoleScopes') -and $Uri.Query -ceq '?page=2') { 404 } }
+      'approvers-second-page' { if ($path.EndsWith('/accessPackageAssignmentPolicies') -and $Uri.Query -ceq '?page=2&test=approvers') { 404 } }
     }
     if ($status) {
       $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$status)
-      throw [Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException]::new('Synthetic Graph status', $response)
+      throw [Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException]::new("Synthetic Graph status $status", $response)
     }
 
     if ($path -ceq '/beta/directory/recommendations') { return @{ value = @() } }
@@ -77,6 +78,8 @@ try {
           else { '{"value":[{"displayName":"Synthetic issue","status":"open","severity":"medium","domainNames":["example.invalid"],"sensorDNSNames":["sensor.example.invalid"],"recommendations":["Synthetic action"],"createdDateTime":"2026-01-01T00:00:00Z"}]}' }
         }
         'mdi-malformed' { '{"value":null}' }
+        'mdi-alias-next' { '{"value":[],"@odata.NextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
+        'mdi-alias-error' { '{"value":[],"Error":{"code":"SyntheticFailure"}}' }
         default { '{"value":[]}' }
       }
       if ($OutputType -eq 'Hashtable') { return (ConvertFrom-Json $json -AsHashtable) }
@@ -110,6 +113,15 @@ try {
       "$base/accessPackageAssignmentPolicies" {
         $page = @{ value = @(@{ id = 'fixture-policy'; displayName = 'Synthetic policy'; requestorSettings = @{ acceptRequests = $false } }) }
         if ($case -ceq 'policies-second-page') { $page['@odata.nextLink'] = "https://graph.microsoft.com${path}?page=2" }
+        if ($Uri.Query -match 'filter') {
+          if ($case -ceq 'approvers-second-page') { $page['@odata.nextLink'] = "https://graph.microsoft.com${path}?page=2&test=approvers" }
+          if ($case -cin 'ordinary', 'objects-not-found') {
+            $page.value[0].requestApprovalSettings = @{
+              isApprovalRequired = $true
+              approvalStages = @(@{ primaryApprovers = @(@{ '@odata.type' = '#microsoft.graph.groupMembers'; groupId = 'fixture-group' }) })
+            }
+          }
+        }
         return [pscustomobject]$page
       }
       "$base/accessPackages/fixture-package/accessPackageResourceRoleScopes" {
@@ -119,14 +131,15 @@ try {
       }
       '/beta/servicePrincipals/fixture-sp' { return [pscustomobject]@{ id = 'fixture-sp'; appRoles = @() } }
       '/beta/groups/fixture-group' { return [pscustomobject]@{ id = 'fixture-group' } }
+      '/beta/groups/fixture-group/members' { return [pscustomobject]@{ value = @(@{ id = 'fixture-member' }) } }
       default { throw 'Unexpected synthetic Graph route.' }
     }
   }
 
 
-  $names = if ($Baseline) { 'mdi-empty','resources-second-page' } else {
-    'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','ordinary','no-license','objects-not-found',
-    'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page'
+  $names = if ($Baseline) { 'mdi-empty','resources-second-page','approvers-second-page' } else {
+    'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','ordinary','no-license','objects-not-found',
+    'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
   foreach ($case in $names) {
     $global:EntitlementReadCase = $case
@@ -137,7 +150,7 @@ try {
     $relative = @('Maester/Entra/Test-EntraRecommendations.Tests.ps1')
     if ($case.StartsWith('mdi-') -or -not $Baseline) { $relative += 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1' }
     if (-not $case.StartsWith('mdi-')) {
-      $relative += foreach ($name in 'ValidResourceRoles','DeletedGroups','InactivePolicies','OrphanedResources') {
+      $relative += foreach ($name in 'ValidResourceRoles','DeletedGroups','InactivePolicies','OrphanedResources','ValidApprovers') {
         "Maester/Entra/Test-MtEntitlementManagement$name.Tests.ps1"
       }
     }
@@ -153,12 +166,13 @@ try {
     $maesterOutput = @(); $decision = 'accepted'
     try { . $invoke | Out-Null } catch { $decision = $_.Exception.Message }
     $rows = @($maesterOutput | Where-Object { $_.PSObject.Properties['Tests'] } | ForEach-Object { $_.Tests } | ForEach-Object { "$($_.Id)=$($_.Result)" })
-    $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2$')
+    $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2(?:&|$)')
     [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation } | ConvertTo-Json -Compress
     $expected = switch -Wildcard ($case) {
       'mdi-empty' { if ($Baseline) { 'assessment.junitErrors' } else { 'accepted' }; break }
       'mdi-open' { 'accepted'; break }
       'mdi-*' { 'assessment.junitErrors' }
+      'approvers-second-page' { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
       'resources-second-page' { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
       'policies-second-page' { 'assessment.entitlementAuthorizationFailed' }
       'service-forbidden' { 'assessment.entitlementAuthorizationFailed' }
@@ -172,7 +186,7 @@ try {
     }
     if ($case -ceq 'mdi-empty' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
     if ($case -ceq 'mdi-open' -and -not ($rows -cmatch '^MT\.1059\..+=Failed$')) { throw 'Missing populated policy finding' }
-    if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
+    if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows -or 'MT.1109=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
     if ($case -ceq 'no-license' -and ($global:EntitlementReadRequests -match '/entitlementManagement/')) {
       throw 'The no-license case unexpectedly made an entitlement read.'
     }

@@ -238,7 +238,7 @@ function Assert-Maester22EntitlementReads {
   $modulePath = [regex]::Escape((Join-Path $MaesterModuleBase 'Maester.psm1'))
   $suitePrefix = [regex]::Escape($suitePath + [IO.Path]::DirectorySeparatorChar)
   $pathOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
-  $testName = 'Test-MtEntitlementManagement(?:ValidResourceRoles|DeletedGroups|InactivePolicies|OrphanedResources)'
+  $testName = 'Test-MtEntitlementManagement(?:ValidResourceRoles|DeletedGroups|InactivePolicies|OrphanedResources|ValidApprovers)'
   $wrapperFrame = "$pathOptions^at <ScriptBlock>, $suitePrefix(?<test>$testName)\.Tests\.ps1: line 3\r?$"
   $requestFrame = "$pathOptions^at (?:Invoke-MtGraphRequestCache|Invoke-MtGraphRequest), ${modulePath}: line \d+\r?$"
   $pagingFrame = "$pathOptions^at Complete-Result, ${modulePath}: line \d+\r?$"
@@ -247,6 +247,7 @@ function Assert-Maester22EntitlementReads {
   $missingObjectLines = @{
     'Test-MtEntitlementManagementValidResourceRoles' = @(57939, 58018)
     'Test-MtEntitlementManagementDeletedGroups' = @(56733, 56786, 56793, 56854, 56860)
+    'Test-MtEntitlementManagementValidApprovers' = @(57616, 57670)
   }
 
   foreach ($record in $InvocationErrors) {
@@ -273,7 +274,7 @@ function Repair-Maester22MdiDiscovery {
   # Patch only the reviewed Maester 2.2.0 test in the invocation-owned copy.
   $mdi = 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
   $original = '178842316bd94c8ef400a0a7f3a64ad8f04664c84085bdd46ae49ec8d8983395'
-  $effective = '525b8d020ce39a3cf027bd27feca3013fd54fd42e5fada467106718b99e4db9a'
+  $effective = 'bae8376b8df6dd0f10e44acfcdc393b8808722500a1d2d68c96201b66a4eaad1'
   $mdiPath = Join-Path $TestsPath $mdi
   $file = Get-Item -LiteralPath $mdiPath
   if ($file -isnot [IO.FileInfo] -or $file.LinkType -or $file.Length -gt 1MB) { throw 'assessment.mdiSourceInvalid' }
@@ -361,8 +362,15 @@ BeforeDiscovery {
         } finally {
             if ($response -is [System.Net.Http.HttpResponseMessage]) { $response.Dispose() }
         }
-        if ($page -isnot [System.Collections.IDictionary] -or $page.Contains('error') -or $page['value'] -isnot [array]) {
+        if ($page -isnot [System.Collections.IDictionary] -or $page['value'] -isnot [array]) {
             Stop-MdiDiscovery 'invalidCollection'
+        }
+        foreach ($key in $page.Keys) {
+            if ([string]::Equals($key, 'error', [StringComparison]::OrdinalIgnoreCase) -or
+                ([string]::Equals($key, '@odata.nextLink', [StringComparison]::OrdinalIgnoreCase) -and
+                 -not [string]::Equals($key, '@odata.nextLink', [StringComparison]::Ordinal))) {
+                Stop-MdiDiscovery 'invalidCollection'
+            }
         }
         foreach ($issue in $page['value']) {
             if ($issue -isnot [System.Collections.IDictionary] -or
