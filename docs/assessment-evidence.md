@@ -2,6 +2,11 @@
 
 Ordinary jobs continue to use the existing Maester 2.2.0 and Pester 6.2.0 health checks. Policy assertion failures can still produce reports. Configured mail still uses the Maester sender and existing recipient after the assessment and its report evidence pass validation. A sender error fails the run before host report upload. The runbook makes one sender call per healthy invocation and does not retry it. Graph SDK retries and mailbox delivery are outside this evidence.
 
+If the sender returns an error after submission, delivery may be unknown.
+Review the original job and any available delivery evidence before rerunning it.
+The assessment receipt and the last-good report do not track prior mail attempts.
+
+
 ## Explicit qualification
 
 After approval for the exact native target and after independently verifying mail is disabled on that target, use:
