@@ -5,7 +5,8 @@ param(
   [string]$RunnerPath = (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1'),
   [switch]$Baseline,
   [switch]$ConfiguredMail,
-  [switch]$ExpectInlineMail
+  [switch]$ExpectInlineMail,
+  [switch]$WhatIfBaseline
 )
 $ErrorActionPreference = 'Stop'
 $PSDefaultParameterValues["Invoke-Maester:SkipVersionCheck"] = $true
@@ -26,10 +27,10 @@ try {
   $maesterModule = Get-Module Maester
   $lockedTests = Join-Path $maesterModule.ModuleBase 'maester-tests'
   $ast = [Management.Automation.Language.Parser]::ParseFile($RunnerPath, [ref]$null, [ref]$null)
-  foreach ($name in 'Repair-MaesterRecommendationDiscovery','Repair-Maester22MdiDiscovery','Assert-Maester22EntitlementReads','Copy-MaesterRecommendationSuite') {
+  foreach ($name in 'Repair-MaesterRecommendationDiscovery','Repair-Maester22MdiDiscovery','Repair-Maester22WhatIfDiscovery','Assert-Maester22EntitlementReads','Copy-MaesterRecommendationSuite') {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name }, $true)
     if ($definition) { . ([scriptblock]::Create($definition.Extent.Text)) }
-    elseif (-not $Baseline) { throw "Production function $name missing" }
+    elseif (-not ($Baseline -or $WhatIfBaseline)) { throw "Production function $name missing" }
   }
   $runner = Get-Content $RunnerPath -Raw
   $start = $runner.IndexOf('Write-Output "Running Invoke-Maester')
@@ -50,6 +51,8 @@ try {
   function global:Get-MgContext {
     @{ Environment = 'Global'; AuthType = 'ManagedIdentity'; Scopes = $global:LockedAutomationScopes; TenantId = '11111111-1111-4111-8111-111111111111' }
   }
+  $global:WhatIfMemberId = '11111111-1111-4111-8111-111111111112'
+  $global:WhatIfEmergencyId = '11111111-1111-4111-8111-111111111113'
   function global:Get-MgEnvironment { param($Name) @{ GraphEndpoint = 'https://graph.microsoft.com' } }
   function global:Invoke-MgGraphRequest {
     [CmdletBinding()]
@@ -63,6 +66,21 @@ try {
         throw [Net.Http.HttpRequestException]::new('Synthetic response lost')
       }
       return
+    }
+    if ($Method -ceq 'POST' -and $Uri.AbsoluteUri -ceq 'https://graph.microsoft.com/beta/identity/conditionalAccess/evaluate') {
+      $request = $Body | ConvertFrom-Json
+      $id = $request.signInIdentity.userId
+      if ($global:EntitlementReadCase -cne 'whatif-single' -or
+          $id -cnotin $global:WhatIfMemberId,$global:WhatIfEmergencyId -or
+          $request.signInConditions.clientAppType -cne 'exchangeActiveSync' -or
+          $request.signInContext.includeApplications -cne '00000002-0000-0ff1-ce00-000000000000') {
+        throw 'Unexpected locked What-If evaluation request.'
+      }
+      $global:WhatIfEvaluations.Add($id)
+      if ($id -ceq $global:WhatIfMemberId) {
+        return [pscustomobject]@{ value = @([pscustomobject]@{ policyApplies = $true; id = 'fixture-policy'; displayName = 'Fixture policy' }) }
+      }
+      return [pscustomobject]@{ value = @() }
     }
     if ($Uri.Authority -cne 'graph.microsoft.com' -or $Method -cne 'GET') { throw 'Unexpected fixture transport.' }
 
@@ -83,6 +101,22 @@ try {
       throw [Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException]::new("Synthetic Graph status $status", $response)
     }
 
+    if ($path -ceq '/beta/users') {
+      $users = if ($case -cin 'whatif-single','whatif-default') { @{ id = $global:WhatIfMemberId; userPrincipalName = 'member@example.invalid'; userType = 'Member' } }
+      return @{ value = @($users | Where-Object { $null -ne $_ }) }
+    }
+    if ($path -ceq '/beta/directoryRoles') { return @{ value = @() } }
+    if ($path -ceq '/beta/identity/conditionalAccess/policies') {
+      $policies = if ($case -cin 'whatif-single','whatif-default','whatif-warning') {
+        [pscustomobject]@{ conditions = [pscustomobject]@{ users = [pscustomobject]@{ excludeGroups = @('fixture-emergency','fixture-other') } } }
+        [pscustomobject]@{ conditions = [pscustomobject]@{ users = [pscustomobject]@{ excludeGroups = @('fixture-emergency') } } }
+      }
+      return [pscustomobject]@{ value = @($policies | Where-Object { $null -ne $_ }) }
+    }
+    if ($path -ceq '/v1.0/groups/fixture-emergency/members') {
+      if ($case -ceq 'whatif-warning') { throw [Net.Http.HttpRequestException]::new('Synthetic denied membership read') }
+      return @{ value = @(@{ id = $global:WhatIfEmergencyId; userPrincipalName = 'emergency@example.invalid'; userType = 'Member' }) }
+    }
     if ($path -ceq '/beta/directory/recommendations') { return @{ value = @() } }
     if ($path -ceq '/beta/security/identities/healthIssues') {
       $json = switch ($case) {
@@ -158,15 +192,21 @@ try {
     'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
   if ($ConfiguredMail -and -not $ExpectInlineMail -and -not $Baseline) { $names += 'mail-response-loss' }
+  if ($WhatIfBaseline) { $names = @('whatif-single') }
+  elseif (-not $Baseline) { $names += 'whatif-default','whatif-single','whatif-empty','whatif-warning' }
   foreach ($case in $names) {
     $global:EntitlementReadCase = $case
+    if ($case -ceq 'whatif-single') { $PSDefaultParameterValues['Invoke-Maester:IncludeLongRunning'] = $true }
+    else { $PSDefaultParameterValues.Remove('Invoke-Maester:IncludeLongRunning') }
+    $global:WhatIfEvaluations = [Collections.Generic.List[string]]::new()
     $global:EntitlementReadRequests = [Collections.Generic.List[string]]::new()
     $uploads = [Collections.Generic.List[string]]::new()
     $tempRoot = Join-Path $work $case
     $testsPath = Join-Path $tempRoot 'tests'
     $relative = @('Maester/Entra/Test-EntraRecommendations.Tests.ps1')
     if ($case.StartsWith('mdi-') -or -not $Baseline) { $relative += 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1' }
-    if (-not $case.StartsWith('mdi-')) {
+    if (-not ($Baseline -or $WhatIfBaseline) -or $case.StartsWith('whatif-')) { $relative += 'Maester/Entra/Test-ConditionalAccessWhatIf.Tests.ps1' }
+    if ($case -notmatch '^(mdi|whatif)-') {
       $relative += foreach ($name in 'ValidResourceRoles','DeletedGroups','InactivePolicies','OrphanedResources','ValidApprovers') {
         "Maester/Entra/Test-MtEntitlementManagement$name.Tests.ps1"
       }
@@ -187,6 +227,8 @@ try {
     $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2(?:&|$)')
     [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation; MockMailCalls=$global:LockedAutomationMailCalls } | ConvertTo-Json -Compress
     $expected = switch -Wildcard ($case) {
+      'whatif-single' { if ($WhatIfBaseline) { 'assessment.junitErrors' } else { 'accepted' } }
+      'whatif-warning' { 'assessment.junitErrors' }
       'mail-response-loss' { 'assessment.mailDispatchFailed' }
       'mdi-empty' { if ($Baseline) { 'assessment.junitErrors' } else { 'accepted' }; break }
       'mdi-open' { 'accepted'; break }
@@ -207,6 +249,14 @@ try {
       throw "Last-good report changed for $case."
     }
     if ($case -cin 'mdi-empty','mdi-shadow-healthy' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
+    if ($case -ceq 'whatif-single' -and -not $WhatIfBaseline -and
+        ('MT.1033.0=Passed' -cnotin $rows -or 'MT.1034.0=Passed' -cnotin $rows -or
+         $global:WhatIfEvaluations.Count -ne 2 -or $global:WhatIfMemberId -cnotin $global:WhatIfEvaluations -or
+         $global:WhatIfEmergencyId -cnotin $global:WhatIfEvaluations)) { throw 'Singleton What-If results missing' }
+    if ($case -ceq 'whatif-default' -and
+        ('MT.1033.0=NotRun' -cnotin $rows -or 'MT.1034.0=NotRun' -cnotin $rows -or $global:WhatIfEvaluations.Count)) {
+      throw 'Default long-running selection changed'
+    }
     if ($case -ceq 'mdi-open' -and -not ($rows -cmatch '^MT\.1059\..+=Failed$')) { throw 'Missing populated policy finding' }
     if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows -or 'MT.1109=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
     if ($case -ceq 'no-license' -and ($global:EntitlementReadRequests -match '/entitlementManagement/')) {
