@@ -65,7 +65,8 @@ jobs:
             $modules = Join-Path $scratch 'Maester'
             [IO.Compression.ZipFile]::ExtractToDirectory($package, $modules)
             & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1') -PackageCache $scratch
-            & ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch
+            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch
+            if ($LASTEXITCODE -ne 0) { throw 'Locked assessment read validation failed.' }
           }
           finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell
