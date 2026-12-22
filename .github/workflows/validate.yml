@@ -37,8 +37,17 @@ jobs:
           "BICEP_EXE=$bicepPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Compile the staged Caddy foundation
         run: |
-          & $env:BICEP_EXE build ./infra/viewer/caddy-foundation.bicep --stdout | Out-Null
+          $json = & $env:BICEP_EXE build ./infra/viewer/caddy-foundation.bicep --stdout
           if ($LASTEXITCODE -ne 0) { throw 'Caddy foundation compilation failed.' }
+          $foundation = ($json -join "`n") | ConvertFrom-Json
+          $container = @($foundation.resources | Where-Object type -CEQ 'Microsoft.Storage/storageAccounts/blobServices/containers')
+          if ($container.Count -ne 1) { throw 'Expected one Caddy projection container.' }
+          $condition = $container[0].properties.publicAccess
+          foreach ($binding in 'expectedPublisherPrincipalId', 'tenantId', 'StorageAccountName', 'isEncrypted', 'allowBlobPublicAccess', 'allowSharedKeyAccess') {
+            if ($condition -isnot [string] -or -not $condition.Contains($binding, [StringComparison]::Ordinal)) {
+              throw "Caddy projection creation is missing $binding."
+            }
+          }
       - name: Run repository tests
         run: |
           Import-Module Pester -RequiredVersion 6.2.0 -Force
