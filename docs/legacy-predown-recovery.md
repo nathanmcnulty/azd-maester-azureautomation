@@ -6,7 +6,8 @@ attempts to delete them. Keep the original lists and warnings in the private
 teardown record.
 
 1. From the Automation project directory, confirm that the same azd
-   environment is selected as the default. Verify its tenant, subscription,
+   environment is selected as the default by checking `azd env list`. Verify its
+   tenant, subscription,
    resource group, and managed identity against the setup record. Keep the
    selection and values stable during each teardown invocation. The legacy
    helper reads the environment again after the host preflight.
