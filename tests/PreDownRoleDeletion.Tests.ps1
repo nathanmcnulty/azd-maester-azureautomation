@@ -42,6 +42,15 @@ switch -CaseSensitive ($trace) {
   ($fixture.calls.azdRead) {
     if ($mode -eq 'managed') { $fixture.selected | Add-Member MAESTER_INFRASTRUCTURE_OWNERSHIP_ID 'retained' }
     if ($mode -eq 'wrong-default') { $fixture.selected.AZURE_ENV_NAME = 'other-test' }
+    if ($mode -eq 'snapshot') {
+      $reads = @(Get-Content -LiteralPath $env:TEST_PREDOWN_TRACE).Count
+      if ($reads -eq 1) {
+        $fixture.selected.AZURE_ROLE_ASSIGNMENT_IDS = (ConvertTo-Json -InputObject @((ConvertFrom-Json $fixture.selected.AZURE_ROLE_ASSIGNMENT_IDS)[1]) -Compress)
+      } else {
+        $fixture.selected | Add-Member MAESTER_OWNED_RESOURCE_IDS '[]'
+        $fixture.selected.AZURE_ROLE_ASSIGNMENT_IDS = (ConvertTo-Json -InputObject @((ConvertFrom-Json $fixture.selected.AZURE_ROLE_ASSIGNMENT_IDS)[0]) -Compress)
+      }
+    }
     $fixture.selected | ConvertTo-Json -Compress
     exit 0
   }
@@ -157,7 +166,7 @@ Describe 'Registered Automation predown process' {
       $allOutput | Should -Match $(if ($Mode -eq 'managed') { 'Managed Maester ownership evidence' } else { 'default azd environment differs' })
     }
     else {
-      $expected = @($tools.azdRead, $tools.azdRead) + $tools.directory + $tools.azure + $tools.exchange + $tools.later
+      $expected = @($tools.azdRead) + $tools.directory + $tools.azure + $tools.exchange + $tools.later
       (Get-Content -LiteralPath $trace) -join "`n" | Should -BeExactly ($expected -join "`n") -Because $allOutput
       if ($WarningPattern) { $allOutput | Should -Match $WarningPattern }
       $exit | Should -Be $ExitCode -Because $allOutput
@@ -179,7 +188,7 @@ Describe 'Registered Automation predown process' {
     $fixture.selected.EXO_APPROLE_ASSIGNMENT_IDS = '["exchange-first"]'
     $fixture | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $selected
     $before = (Get-FileHash -LiteralPath $selected).Hash
-    $calls = @($tools.azdRead, $tools.azdRead) + $tools.directory + $tools.exchange[0..1] + $tools.later
+    $calls = @($tools.azdRead) + $tools.directory + $tools.exchange[0..1] + $tools.later
     $first = Invoke-PreDownProcess -Mode 'resume-partial' -FixturePath $selected -StatePath $state
     $first.ExitCode | Should -Be 1
     ($first.Output -join "`n") | Should -Match "'exchange-first'"
@@ -208,6 +217,15 @@ Describe 'Registered Automation predown process' {
     (Get-Content -LiteralPath $reconciled.Trace) -join "`n" | Should -BeExactly ($expected -join "`n")
     (Get-FileHash -LiteralPath $selected).Hash | Should -BeExactly $reconciledHash
     ($first.Output -join "`n") | Should -Match 'docs/legacy-predown-recovery.md'
+  }
+
+  It 'uses only the checked environment snapshot for the actual cleanup process' {
+    $outcome = Invoke-PreDownProcess -Mode 'snapshot' -FixturePath $fixtures
+    $outcome.ExitCode | Should -Be 0
+    $calls = @(Get-Content -LiteralPath $outcome.Trace)
+    $calls | Should -Not -Contain $tools.azure[0]
+    $expected = @($tools.azdRead) + $tools.directory + $tools.azure[1] + $tools.exchange + $tools.later
+    $calls -join "`n" | Should -BeExactly ($expected -join "`n")
   }
 
 }

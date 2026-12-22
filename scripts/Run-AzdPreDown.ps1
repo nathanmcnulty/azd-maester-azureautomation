@@ -40,13 +40,20 @@ try {
     throw 'Managed Maester ownership evidence is present. Legacy predown is blocked. Preserve the ownership records and use the reviewed ownership workflow for this environment.'
   }
 
-  Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1') -Force
-  # Keep the pinned helper's cleanup attempts and warnings, then fail the azd hook if a tracked deletion failed.
-  Invoke-MaesterStandardPreDownCleanup -ManagedIdentityPrincipalEnvName 'AUTOMATION_MI_PRINCIPAL_ID' -WarningVariable cleanupWarnings
-  $failedRoleDeletion = $cleanupWarnings | Where-Object {
-    $_.Message -cmatch "\AFailed to remove (Azure RBAC role assignment|Teams Reader role assignment|Exchange appRoleAssignment) id '"
-  } | Select-Object -First 1
-  if ($failedRoleDeletion) {
-    throw "Predown role assignment deletion was unconfirmed for azd environment '$environmentName'. Follow docs/legacy-predown-recovery.md to verify exact assignment IDs before retrying."
-  }
+  $cleanupModule = Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1') -Force -PassThru
+  & $cleanupModule {
+    param([hashtable]$environmentValues)
+
+    # Give the pinned helper the checked values in this invocation scope.
+    function Get-AzdEnvironmentValues { $environmentValues }
+
+    # Keep the pinned helper's cleanup attempts and warnings, then fail the azd hook if a tracked deletion failed.
+    Invoke-MaesterStandardPreDownCleanup -ManagedIdentityPrincipalEnvName 'AUTOMATION_MI_PRINCIPAL_ID' -WarningVariable cleanupWarnings
+    $failedRoleDeletion = $cleanupWarnings | Where-Object {
+      $_.Message -cmatch "\AFailed to remove (Azure RBAC role assignment|Teams Reader role assignment|Exchange appRoleAssignment) id '"
+    } | Select-Object -First 1
+    if ($failedRoleDeletion) {
+      throw "Predown role assignment deletion was unconfirmed for azd environment '$($environmentValues['AZURE_ENV_NAME'])'. Follow docs/legacy-predown-recovery.md to verify exact assignment IDs before retrying."
+    }
+  } $values
 } finally { Pop-Location }
