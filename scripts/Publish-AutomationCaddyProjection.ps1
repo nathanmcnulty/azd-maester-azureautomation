@@ -3,6 +3,7 @@
 param(
   [Parameter(Mandatory)][guid]$TenantId,
   [Parameter(Mandatory)][guid]$SubscriptionId,
+  [Parameter(Mandatory)][guid]$ExpectedPublisherPrincipalId,
   [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z')][string]$EnvironmentName,
   [Parameter(Mandatory)][ValidatePattern('\A[a-zA-Z0-9._()-]{1,90}\z')][string]$ResourceGroupName,
   [Parameter(Mandatory)][string]$StorageAccountResourceId,
@@ -18,56 +19,117 @@ $ErrorActionPreference = 'Stop'
 $storageIdPattern = "\A/subscriptions/$SubscriptionId/resourceGroups/$([regex]::Escape($ResourceGroupName))/providers/Microsoft\.Storage/storageAccounts/(?<account>[a-z0-9]{3,24})\z"
 $target = [regex]::Match($StorageAccountResourceId, $storageIdPattern)
 if ($TenantId -eq [guid]::Empty -or $SubscriptionId -eq [guid]::Empty -or $RunId -eq [guid]::Empty -or
-    -not $target.Success) {
+    $ExpectedPublisherPrincipalId -eq [guid]::Empty -or -not $target.Success) {
   throw 'The approved Automation Caddy projection target is invalid.'
 }
 $accountName = $target.Groups['account'].Value
 $container = 'viewer-projection'
 
+function Test-OrdinalScalar {
+  param($Actual, [string]$Expected, [switch]$IgnoreCase)
+  $comparison = if ($IgnoreCase) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  $Actual -is [string] -and [string]::Equals($Actual, $Expected, $comparison)
+}
+
+function Confirm-PublisherToken {
+  param($Token, [string[]]$Audiences)
+  if ($Token -is [array] -or -not (Test-OrdinalScalar $Token.TenantId $tenant -IgnoreCase) -or
+      $Token.Token -isnot [securestring]) { throw 'The token did not match the approved Automation publisher.' }
+  # Az.Accounts supplies the token. This is a local binding check; Azure validates
+  # the credential on the request.
+  try {
+    $plain = ConvertFrom-SecureString -SecureString $Token.Token -AsPlainText
+    $segments = $plain.Split('.')
+    if ($segments.Length -ne 3 -or $segments[1] -cnotmatch '\A[A-Za-z0-9_-]{1,16384}\z') { throw 'shape' }
+    $payload = $segments[1].Replace('-','+').Replace('_','/')
+    $payload = $payload.PadRight($payload.Length + ((4 - ($payload.Length % 4)) % 4), '=')
+    $claims = ConvertFrom-Json -InputObject ([Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($payload))) -AsHashtable -NoEnumerate
+    if ($claims -isnot [Collections.IDictionary] -or -not (Test-OrdinalScalar $claims['oid'] $principal -IgnoreCase) -or
+        -not (Test-OrdinalScalar $claims['tid'] $tenant -IgnoreCase) -or
+        $claims['aud'] -isnot [string] -or [array]::IndexOf($Audiences, $claims['aud']) -lt 0) { throw 'claims' }
+  }
+  catch { throw 'The token did not match the approved Automation publisher.' }
+}
+
 $context = Get-AzContext -ErrorAction Stop
-if ($null -eq $context -or $context.Account.Type -cne 'ManagedService' -or
-    $context.Tenant.Id -ne $TenantId.ToString() -or $context.Subscription.Id -ne $SubscriptionId.ToString() -or
-    $context.Environment.Name -cne 'AzureCloud') {
+$tenant = $TenantId.ToString()
+$principal = $ExpectedPublisherPrincipalId.ToString()
+if ($null -eq $context -or $context -is [array] -or -not (Test-OrdinalScalar $context.Account.Type 'ManagedService') -or
+    -not (Test-OrdinalScalar $context.Tenant.Id $tenant -IgnoreCase) -or
+    -not (Test-OrdinalScalar $context.Subscription.Id $SubscriptionId.ToString() -IgnoreCase) -or
+    -not (Test-OrdinalScalar $context.Environment.Name 'AzureCloud')) {
   throw 'Caddy publication requires the selected AzureCloud managed-identity context.'
 }
 
-$tenant = $TenantId.ToString()
-$readToken = {
-  param($Token, [string]$ExpectedTenant)
-  if ($Token.TenantId -ne $ExpectedTenant -or $Token.Token -isnot [securestring]) {
-    throw 'The managed-identity token did not match the selected tenant.'
-  }
-  ConvertFrom-SecureString -SecureString $Token.Token -AsPlainText
-}
-
 $armToken = Get-AzAccessToken -ResourceUrl 'https://management.azure.com/' -TenantId $tenant -DefaultProfile $context -AsSecureString -ErrorAction Stop
-$armHeaders = @{ Authorization = 'Bearer ' + (& $readToken $armToken $tenant) }
-$selection = Invoke-RestMethod -Method Get -Uri "https://management.azure.com/subscriptions/$($SubscriptionId)?api-version=2022-12-01" -Headers $armHeaders -MaximumRedirection 0
-if ($selection.subscriptionId -ne $SubscriptionId.ToString() -or $selection.tenantId -ne $tenant -or $selection.state -cne 'Enabled') {
-  throw 'The Caddy projection subscription did not match the approved Enabled target.'
-}
-
-$storage = Invoke-RestMethod -Method Get -Uri "https://management.azure.com$($StorageAccountResourceId)?api-version=2023-05-01" -Headers $armHeaders -MaximumRedirection 0
-if ($storage.id -ine $StorageAccountResourceId -or $storage.name -cne $accountName -or
-    $storage.tags.workload -cne 'maester' -or $storage.tags.solution -cne 'automation-account' -or
-    $storage.tags.environment -cne $EnvironmentName.ToLowerInvariant() -or
-    $storage.properties.allowSharedKeyAccess -isnot [bool] -or $storage.properties.allowSharedKeyAccess -or
-    $storage.properties.allowBlobPublicAccess -isnot [bool] -or $storage.properties.allowBlobPublicAccess) {
-  throw 'The exact Automation storage account must disable Shared Key and public blob access.'
-}
+Confirm-PublisherToken $armToken @('https://management.azure.com/', 'https://management.azure.com', 'https://management.core.windows.net/')
+$armHeaders = @{ Authorization = 'Bearer ' + (ConvertFrom-SecureString -SecureString $armToken.Token -AsPlainText) }
+$accountId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/aa-$($EnvironmentName.ToLowerInvariant())"
+$variableId = "$accountId/variables/StorageAccountName"
 $containerId = "$StorageAccountResourceId/blobServices/default/containers/$container"
-$projection = Invoke-RestMethod -Method Get -Uri "https://management.azure.com$($containerId)?api-version=2023-05-01" -Headers $armHeaders -MaximumRedirection 0
-if ($projection.id -ine $containerId -or $projection.properties.publicAccess -cne 'None') {
-  throw 'The exact Caddy projection container must be private.'
+
+function Read-PublisherArm {
+  param([string]$Path)
+  $item = Invoke-RestMethod -Method Get -Uri "https://management.azure.com$Path" -Headers $armHeaders -MaximumRedirection 0
+  if ($null -eq $item -or $item -is [array]) { throw 'The publisher ARM response must be a single object.' }
+  $item
 }
 
+function Assert-PublisherBinding {
+  $selection = Read-PublisherArm "/subscriptions/$SubscriptionId`?api-version=2022-12-01"
+  if (-not (Test-OrdinalScalar $selection.subscriptionId $SubscriptionId.ToString() -IgnoreCase) -or
+      -not (Test-OrdinalScalar $selection.tenantId $tenant -IgnoreCase) -or
+      -not (Test-OrdinalScalar $selection.state 'Enabled')) {
+    throw 'The Caddy projection subscription did not match the approved Enabled target.'
+  }
+
+  $publisher = Read-PublisherArm "${accountId}?api-version=2024-10-23"
+  if (-not (Test-OrdinalScalar $publisher.id $accountId -IgnoreCase) -or
+      (-not (Test-OrdinalScalar $publisher.identity.type 'SystemAssigned') -and
+       -not (Test-OrdinalScalar $publisher.identity.type 'SystemAssigned, UserAssigned')) -or
+      -not (Test-OrdinalScalar $publisher.identity.principalId $principal -IgnoreCase) -or
+      -not (Test-OrdinalScalar $publisher.identity.tenantId $tenant -IgnoreCase)) {
+    throw 'The exact Automation publisher account identity did not match.'
+  }
+
+  $variable = Read-PublisherArm "${variableId}?api-version=2023-11-01"
+  if (-not (Test-OrdinalScalar $variable.id $variableId -IgnoreCase) -or
+      $variable.properties.isEncrypted -isnot [bool] -or $variable.properties.isEncrypted -or
+      $variable.properties.value -isnot [string] -or
+      -not (Test-OrdinalScalar (ConvertFrom-Json -InputObject $variable.properties.value -NoEnumerate) $accountName)) {
+    throw 'The Automation publisher must have a literal StorageAccountName matching the selected account.'
+  }
+
+  $storage = Read-PublisherArm "${StorageAccountResourceId}?api-version=2023-05-01"
+  if (-not (Test-OrdinalScalar $storage.id $StorageAccountResourceId -IgnoreCase) -or
+      -not (Test-OrdinalScalar $storage.name $accountName) -or
+      -not (Test-OrdinalScalar $storage.tags.workload 'maester') -or
+      -not (Test-OrdinalScalar $storage.tags.solution 'automation-account') -or
+      -not (Test-OrdinalScalar $storage.tags.environment $EnvironmentName.ToLowerInvariant()) -or
+      $storage.properties.allowSharedKeyAccess -isnot [bool] -or $storage.properties.allowSharedKeyAccess -or
+      $storage.properties.allowBlobPublicAccess -isnot [bool] -or $storage.properties.allowBlobPublicAccess) {
+    throw 'The exact Automation storage account must disable Shared Key and public blob access.'
+  }
+  $projection = Read-PublisherArm "${containerId}?api-version=2023-05-01"
+  if (-not (Test-OrdinalScalar $projection.id $containerId -IgnoreCase) -or
+      -not (Test-OrdinalScalar $projection.properties.publicAccess 'None')) {
+    throw 'The exact Caddy projection container must be private.'
+  }
+}
+
+Assert-PublisherBinding
+$blobToken = Get-AzAccessToken -ResourceUrl 'https://storage.azure.com/' -TenantId $tenant -DefaultProfile $context -AsSecureString -ErrorAction Stop
+Confirm-PublisherToken $blobToken @('https://storage.azure.com/', 'https://storage.azure.com')
+# The pinned store expects SecureString and handles the short-lived conversion.
+$storageToken = { $blobToken.Token }.GetNewClosure()
 $component = Join-Path $PSScriptRoot '../viewer/vendor/Azd.MaesterCaddyViewer/scripts/Maester.ViewerProjection.psm1'
 Import-Module $component -ErrorAction Stop
-$storageToken = {
-  $token = Az.Accounts\Get-AzAccessToken -ResourceUrl 'https://storage.azure.com/' -TenantId $tenant -DefaultProfile $context -AsSecureString -ErrorAction Stop
-  & $readToken $token $tenant
-}.GetNewClosure()
-$store = New-MaesterAzureBlobProjectionStore -AccountName $accountName -ContainerName $container -TokenProvider $storageToken
+$blobStore = New-MaesterAzureBlobProjectionStore -AccountName $accountName -ContainerName $container -TokenProvider $storageToken
+$store = {
+  param($Operation, $Key, $Bytes, $ContentType, $IfMatch, $IfNoneMatch, $MaximumBytes)
+  if ($Operation -ceq 'Put') { Assert-PublisherBinding }
+  & $blobStore @PSBoundParameters
+}
 $publication = @{
   HtmlBytes = [IO.File]::ReadAllBytes($ReportPath)
   TemplateBytes = [IO.File]::ReadAllBytes($TemplatePath)
@@ -77,4 +139,6 @@ $publication = @{
   RunStartedAtUtc = $RunStartedAtUtc
   Store = $store
 }
-Publish-MaesterViewerProjection @publication
+$receipt = Publish-MaesterViewerProjection @publication
+Assert-PublisherBinding
+$receipt

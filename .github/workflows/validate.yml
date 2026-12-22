@@ -35,6 +35,10 @@ jobs:
           $bicepPath = Join-Path $azureConfigDir 'bin/bicep'
           if (-not (Test-Path -LiteralPath $bicepPath)) { throw 'Bicep CLI was not found after installation.' }
           "BICEP_EXE=$bicepPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Compile the staged Caddy foundation
+        run: |
+          & $env:BICEP_EXE build ./infra/viewer/caddy-foundation.bicep --stdout | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Caddy foundation compilation failed.' }
       - name: Run repository tests
         run: |
           Import-Module Pester -RequiredVersion 6.2.0 -Force
