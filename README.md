@@ -10,6 +10,8 @@ Deploys a production-style Maester automation solution on Azure with:
 Local setup and maintained scripts require **PowerShell 7.6 or newer**. See
 [development validation](docs/development.md) for the matching Pester baseline.
 
+For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
+
 ## Quickstart (recommended)
 
 After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the template root:
