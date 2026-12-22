@@ -2,7 +2,7 @@ Describe 'Locked Maester 2.2 recommendation discovery' {
   BeforeAll {
     $runner = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAutomationRunbook.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
-    foreach ($name in 'Repair-MaesterRecommendationDiscovery', 'Copy-MaesterRecommendationSuite') {
+    foreach ($name in 'Repair-MaesterRecommendationDiscovery', 'Repair-Maester22MdiDiscovery', 'Copy-MaesterRecommendationSuite') {
       $definition = $ast.Find({
         param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
       }, $true)
