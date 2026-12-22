@@ -1,0 +1,182 @@
+#Requires -Version 7.6
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$PackageDirectory,
+  [string]$RunnerPath = (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1'),
+  [switch]$Baseline
+)
+$ErrorActionPreference = 'Stop'
+$PSDefaultParameterValues["Invoke-Maester:SkipVersionCheck"] = $true
+$work = [IO.Directory]::CreateTempSubdirectory('automation-locked-reads-').FullName
+try {
+  $pins = @{
+    'Maester.2.2.0' = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C'
+    'Pester.6.2.0' = 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239'
+    'Microsoft.Graph.Authentication.2.41.0' = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD'
+  }
+  foreach ($package in 'Pester.6.2.0','Microsoft.Graph.Authentication.2.41.0','Maester.2.2.0') {
+    $archive = Join-Path $PackageDirectory "$package.nupkg"
+    if ((Get-FileHash $archive).Hash -cne $pins[$package]) { throw "Invalid package digest for $package" }
+    $destination = Join-Path $work $package
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $destination)
+    Import-Module (Join-Path $destination ($package -replace '\.\d+\.\d+\.\d+$','.psd1')) -Force
+  }
+  $maesterModule = Get-Module Maester
+  $lockedTests = Join-Path $maesterModule.ModuleBase 'maester-tests'
+  $ast = [Management.Automation.Language.Parser]::ParseFile($RunnerPath, [ref]$null, [ref]$null)
+  foreach ($name in 'Repair-MaesterRecommendationDiscovery','Repair-Maester22MdiDiscovery','Assert-Maester22EntitlementReads','Copy-MaesterRecommendationSuite') {
+    $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name }, $true)
+    if ($definition) { . ([scriptblock]::Create($definition.Extent.Text)) }
+    elseif (-not $Baseline) { throw "Production function $name missing" }
+  }
+  $runner = Get-Content $RunnerPath -Raw
+  $start = $runner.IndexOf('Write-Output "Running Invoke-Maester')
+  $end = $runner.IndexOf('# Publish to web app', $start)
+  if ($start -lt 0 -or $end -lt $start) { throw 'Production assessment block missing' }
+  $invoke = [scriptblock]::Create($runner.Substring($start, $end - $start))
+  function Get-PlainToken { 'offline-token' }
+  function Compress-GzipFile { param($InputPath,$OutputPath) Copy-Item $InputPath $OutputPath }
+  function Set-BlobContent {
+    param($AccountName,$Container,$BlobName,$SourcePath,$StorageToken,$ContentType,$AccessTier,$ContentEncoding)
+    $uploads.Add($Container)
+    Copy-Item $SourcePath (Join-Path $tempRoot "$Container.blob") -Force
+  }
+  foreach ($cmd in 'Connect-MgGraph','Connect-AzAccount','Invoke-RestMethod','Invoke-WebRequest','Send-MtMail') {
+    Set-Item "function:global:$cmd" { throw 'Unexpected external transport' }
+  }
+  function global:Get-MgContext {
+    @{ Environment = 'Global'; AuthType = 'ManagedIdentity'; TenantId = '11111111-1111-4111-8111-111111111111' }
+  }
+  function global:Get-MgEnvironment { param($Name) @{ GraphEndpoint = 'https://graph.microsoft.com' } }
+  function global:Invoke-MgGraphRequest {
+    [CmdletBinding()]
+    param([string]$Method, [uri]$Uri, $Headers, $OutputType, $Body, [switch]$SkipHttpErrorCheck, $StatusCodeVariable)
+    if ($Uri.Authority -cne 'graph.microsoft.com' -or $Method -cne 'GET') { throw 'Unexpected fixture transport.' }
+
+    $path = $Uri.AbsolutePath
+    $case = $global:EntitlementReadCase
+    $global:EntitlementReadRequests.Add(($path + $Uri.Query))
+    $status = switch ($case) {
+      'service-forbidden' { if ($path -ceq '/beta/servicePrincipals/fixture-sp') { 403 } }
+      'group-unauthorized' { if ($path -ceq '/beta/groups/fixture-group') { 401 } }
+      'catalog-unavailable' { if ($path.EndsWith('/accessPackageCatalogs')) { 503 } }
+      'objects-not-found' { if ($path -cin '/beta/servicePrincipals/fixture-sp', '/beta/groups/fixture-group') { 404 } }
+      'policies-second-page' { if ($path.EndsWith('/accessPackageAssignmentPolicies') -and $Uri.Query -ceq '?page=2') { 403 } }
+      'resources-second-page' { if ($path.EndsWith('/accessPackageResourceRoleScopes') -and $Uri.Query -ceq '?page=2') { 404 } }
+    }
+    if ($status) {
+      $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$status)
+      throw [Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException]::new('Synthetic Graph status', $response)
+    }
+
+    if ($path -ceq '/beta/directory/recommendations') { return @{ value = @() } }
+    if ($path -ceq '/beta/security/identities/healthIssues') {
+      $json = switch ($case) {
+        'mdi-open' {
+          if (-not $Uri.Query) { '{"value":[],"@odata.nextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
+          else { '{"value":[{"displayName":"Synthetic issue","status":"open","severity":"medium","domainNames":["example.invalid"],"sensorDNSNames":["sensor.example.invalid"],"recommendations":["Synthetic action"],"createdDateTime":"2026-01-01T00:00:00Z"}]}' }
+        }
+        'mdi-malformed' { '{"value":null}' }
+        default { '{"value":[]}' }
+      }
+      if ($OutputType -eq 'Hashtable') { return (ConvertFrom-Json $json -AsHashtable) }
+      if ($OutputType -cne 'HttpResponseMessage' -or -not $SkipHttpErrorCheck) { throw 'Expected raw MDI HTTP response' }
+      $code = if ($case -eq 'mdi-denied' -or ($case -eq 'mdi-denied-page' -and $Uri.Query)) { 403 } else { 200 }
+      if ($case -eq 'mdi-denied-page' -and -not $Uri.Query) {
+        $json = '{"value":[],"@odata.nextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}'
+      }
+      $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$code)
+      $response.Content = [Net.Http.StringContent]::new($json)
+      return $response
+    }
+    $base = '/beta/identityGovernance/entitlementManagement'
+    switch -CaseSensitive ($path) {
+      '/v1.0/organization' { return [pscustomobject]@{ value = @(@{ displayName = 'Synthetic organization' }) } }
+      '/v1.0/organization/11111111-1111-4111-8111-111111111111/branding/localizations/default/bannerLogo' { return }
+      '/v1.0/subscribedSkus' {
+        if ($case -ceq 'no-license') { return [pscustomobject]@{ value = @() } }
+        return [pscustomobject]@{ value = @(@{ capabilityStatus = 'Enabled'; servicePlans = @(@{ servicePlanId = 'eec0eb4f-6444-4f95-aba0-50c24d67f998' }) }) }
+      }
+      "$base/accessPackageCatalogs" { return [pscustomobject]@{ value = @(@{ id = 'fixture-catalog'; displayName = 'Synthetic catalog' }) } }
+      "$base/accessPackages" { return [pscustomobject]@{ value = @(@{ id = 'fixture-package'; displayName = 'Synthetic package'; catalogId = 'fixture-catalog' }) } }
+      "$base/accessPackageCatalogs/fixture-catalog/accessPackageResources" {
+        return [pscustomobject]@{ value = @(@{ id = 'fixture-resource'; originId = 'fixture-sp'; displayName = 'Synthetic resource'; resourceType = 'Application' }) }
+      }
+      "$base/accessPackages/fixture-package/assignmentPolicies" {
+        return [pscustomobject]@{ value = @(@{ requestApprovalSettings = @{
+          approvalStages = @(@{ primaryApprovers = @(@{ '@odata.type' = '#microsoft.graph.groupMembers'; groupId = 'fixture-group' }) })
+        } }) }
+      }
+      "$base/accessPackageAssignmentPolicies" {
+        $page = @{ value = @(@{ id = 'fixture-policy'; displayName = 'Synthetic policy'; requestorSettings = @{ acceptRequests = $false } }) }
+        if ($case -ceq 'policies-second-page') { $page['@odata.nextLink'] = "https://graph.microsoft.com${path}?page=2" }
+        return [pscustomobject]$page
+      }
+      "$base/accessPackages/fixture-package/accessPackageResourceRoleScopes" {
+        $page = @{ value = @(@{ accessPackageResourceScope = @{ originId = 'other-sp' } }) }
+        if ($case -ceq 'resources-second-page') { $page['@odata.nextLink'] = "https://graph.microsoft.com${path}?page=2" }
+        return [pscustomobject]$page
+      }
+      '/beta/servicePrincipals/fixture-sp' { return [pscustomobject]@{ id = 'fixture-sp'; appRoles = @() } }
+      '/beta/groups/fixture-group' { return [pscustomobject]@{ id = 'fixture-group' } }
+      default { throw 'Unexpected synthetic Graph route.' }
+    }
+  }
+
+
+  $names = if ($Baseline) { 'mdi-empty','resources-second-page' } else {
+    'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','ordinary','no-license','objects-not-found',
+    'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page'
+  }
+  foreach ($case in $names) {
+    $global:EntitlementReadCase = $case
+    $global:EntitlementReadRequests = [Collections.Generic.List[string]]::new()
+    $uploads = [Collections.Generic.List[string]]::new()
+    $tempRoot = Join-Path $work $case
+    $testsPath = Join-Path $tempRoot 'tests'
+    $relative = @('Maester/Entra/Test-EntraRecommendations.Tests.ps1')
+    if ($case.StartsWith('mdi-') -or -not $Baseline) { $relative += 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1' }
+    if (-not $case.StartsWith('mdi-')) {
+      $relative += foreach ($name in 'ValidResourceRoles','DeletedGroups','InactivePolicies','OrphanedResources') {
+        "Maester/Entra/Test-MtEntitlementManagement$name.Tests.ps1"
+      }
+    }
+    foreach ($file in $relative) {
+      $dest = Join-Path $testsPath $file
+      $null = New-Item -ItemType Directory (Split-Path $dest) -Force
+      Copy-Item (Join-Path $lockedTests $file) $dest
+    }
+    Set-Content (Join-Path $testsPath 'Sentinel.Tests.ps1') "Describe 'Offline sentinel' { It 'FIXTURE.1: succeeds' { 1 | Should -Be 1 } }"
+    $StorageAccountName = 'fixture'; $ExportContainer = 'archive'; $DashboardContainer = 'latest'
+    $MailRecipient = $null; $RequireNoMail = $false
+    Set-Content (Join-Path $tempRoot 'latest.blob') 'last good'
+    $maesterOutput = @(); $decision = 'accepted'
+    try { . $invoke | Out-Null } catch { $decision = $_.Exception.Message }
+    $rows = @($maesterOutput | Where-Object { $_.PSObject.Properties['Tests'] } | ForEach-Object { $_.Tests } | ForEach-Object { "$($_.Id)=$($_.Result)" })
+    $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2$')
+    [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation } | ConvertTo-Json -Compress
+    $expected = switch -Wildcard ($case) {
+      'mdi-empty' { if ($Baseline) { 'assessment.junitErrors' } else { 'accepted' }; break }
+      'mdi-open' { 'accepted'; break }
+      'mdi-*' { 'assessment.junitErrors' }
+      'resources-second-page' { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
+      'policies-second-page' { 'assessment.entitlementAuthorizationFailed' }
+      'service-forbidden' { 'assessment.entitlementAuthorizationFailed' }
+      'group-unauthorized' { 'assessment.entitlementAuthorizationFailed' }
+      'catalog-unavailable' { 'assessment.entitlementReadIncomplete' }
+      default { 'accepted' }
+    }
+    if ($decision -cne $expected -or $uploads.Count -ne $(if ($expected -eq 'accepted') { 2 } else { 0 })) { throw "Unexpected result for $case." }
+    if ($expected -ne 'accepted' -and (Get-Content (Join-Path $tempRoot 'latest.blob') -Raw).Trim() -cne 'last good') {
+      throw "Last-good report changed for $case."
+    }
+    if ($case -ceq 'mdi-empty' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
+    if ($case -ceq 'mdi-open' -and -not ($rows -cmatch '^MT\.1059\..+=Failed$')) { throw 'Missing populated policy finding' }
+    if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
+    if ($case -ceq 'no-license' -and ($global:EntitlementReadRequests -match '/entitlementManagement/')) {
+      throw 'The no-license case unexpectedly made an entitlement read.'
+    }
+    if ($case -match 'second-page|mdi-open|mdi-denied-page' -and -not $continuation) { throw "Missing continuation for $case." }
+  }
+}
+finally { Remove-Item -LiteralPath $work -Recurse -Force }

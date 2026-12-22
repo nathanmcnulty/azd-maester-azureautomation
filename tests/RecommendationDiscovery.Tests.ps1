@@ -13,6 +13,9 @@ Describe 'Locked Maester 2.2 recommendation discovery' {
     $sourceFile = Join-Path $sourceRoot $relativePath
     $null = New-Item -ItemType Directory -Path (Split-Path $sourceFile) -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220Recommendations.ps1') -Destination $sourceFile
+    $mdi = Join-Path $sourceRoot 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
+    $null = New-Item -ItemType Directory -Path (Split-Path $mdi) -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220MdiHealthIssues.ps1') -Destination $mdi
     $stageRoot = Join-Path $TestDrive 'stage'
     $null = New-Item -ItemType Directory -Path $stageRoot
     $privateFile = Join-Path (Copy-MaesterRecommendationSuite -SourcePath $sourceRoot -StageRoot $stageRoot) $relativePath

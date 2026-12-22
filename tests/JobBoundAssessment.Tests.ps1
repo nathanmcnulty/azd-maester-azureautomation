@@ -21,6 +21,9 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
         $recommendation = Join-Path $source 'maester-tests/Maester/Entra/Test-EntraRecommendations.Tests.ps1'
         $null = New-Item -ItemType Directory (Split-Path $recommendation -Parent)
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220Recommendations.ps1') -Destination $recommendation
+        $mdi = Join-Path $source 'maester-tests/Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
+        $null = New-Item -ItemType Directory -Path (Split-Path $mdi)
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220MdiHealthIssues.ps1') -Destination $mdi
       }
       [IO.Compression.ZipFile]::CreateFromDirectory($source, (Join-Path $fixtures "$name.$version.nupkg"))
     }
