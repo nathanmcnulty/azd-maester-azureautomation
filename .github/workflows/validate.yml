@@ -67,6 +67,8 @@ jobs:
             & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1') -PackageCache $scratch
             pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch
             if ($LASTEXITCODE -ne 0) { throw 'Locked assessment read validation failed.' }
+            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch -ConfiguredMail
+            if ($LASTEXITCODE -ne 0) { throw 'Locked assessment mail validation failed.' }
           }
           finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell
