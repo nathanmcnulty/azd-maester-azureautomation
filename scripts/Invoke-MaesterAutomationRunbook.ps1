@@ -25,8 +25,22 @@ param(
 
   # Boolean is supported by Automation job parameters; opt in explicitly.
   [Parameter(Mandatory = $false)]
-  [bool]$RuntimeValidationOnly = $false
+  [bool]$RuntimeValidationOnly = $false,
+
+  # The validation caller requests this separately from ordinary jobs.
+  [string]$ValidationJobId,
+  [bool]$RequireNoMail = $false
 )
+
+if ($RequireNoMail -or $PSBoundParameters.ContainsKey('ValidationJobId')) {
+  if (-not $RequireNoMail -or $RuntimeValidationOnly -or
+      $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256') -or
+      $PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or
+      $ValidationJobId -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z') {
+    throw 'assessment.validationCorrelationInvalid'
+  }
+  $assessmentStartedAt = [datetimeoffset]::UtcNow
+}
 
 # Also enforce at runtime: Automation hosts may not honor #Requires.
 if ($PSVersionTable.PSVersion -lt [version]'7.6' -or $PSVersionTable.PSEdition -ne 'Core' -or
@@ -520,6 +534,11 @@ if ($RuntimeValidationOnly) {
   return
 }
 
+if ($RequireNoMail) {
+  $assessmentModules = [ordered]@{}
+  foreach ($module in $defaultModuleReceipts) { $assessmentModules[$module.Name] = $module.Version }
+}
+
 if ($approvedCustomRequested) {
   Disable-AzContextAutosave -Scope Process | Out-Null
   Connect-AzAccount -Identity -Tenant $approvedCustomPackage.Manifest.TenantId `
@@ -571,7 +590,13 @@ catch {
 $moera = $null
 if ($includeExchange) {
   Write-Output 'IncludeExchange enabled. Attempting Exchange Online connection using managed identity.'
-  Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  if ($RequireNoMail) {
+    $module = Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+    $assessmentModules[$module.Name] = $module.Version.ToString()
+  }
+  else {
+    Import-LockedRuntimeModule -Name 'ExchangeOnlineManagement' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  }
   try {
 
     # Resolve tenant initial domain (MOERA) for Organization parameter
@@ -649,7 +674,13 @@ if ($includeExchange) {
 }
 
 if ($includeTeams) {
-  Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  if ($RequireNoMail) {
+    $module = Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
+    $assessmentModules[$module.Name] = $module.Version.ToString()
+  }
+  else {
+    Import-LockedRuntimeModule -Name 'MicrosoftTeams' -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot
+  }
   Write-Output 'IncludeTeams enabled. Attempting Microsoft Teams connection using managed identity.'
 
   # Retry Teams connection with backoff to handle Entra directory role replication delays.
@@ -731,6 +762,10 @@ if (-not $MailRecipient) {
   catch {
     Write-Verbose "Automation variable 'MailRecipient' not found. Email notifications disabled."
   }
+}
+
+if ($RequireNoMail -and -not [string]::IsNullOrWhiteSpace($MailRecipient)) {
+  throw 'assessment.mailMustBeDisabled'
 }
 
 $maesterModule = Get-Module -Name Maester |
@@ -986,6 +1021,38 @@ if ([string]::IsNullOrWhiteSpace($assessment.OutputFiles.OutputHtmlFile) -or
   throw 'assessment.reportOutputInvalid'
 }
 
+if ($RequireNoMail) {
+  # The ordinary health gate above has checked every row and raw Pester JUnit.
+  # Qualification additionally proves that the two locked core cases executed.
+  $core = [ordered]@{}
+  $corePaths = [ordered]@{
+    'MT.1068' = 'Maester/Entra/Test-MtTenantCreationRestricted.Tests.ps1'
+    'MT.1069' = 'Maester/Entra/Test-MtSecurityGroupCreationRestricted.Tests.ps1'
+  }
+  $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  foreach ($id in $corePaths.Keys) {
+    $matches = @($tests | Where-Object { $_.Id -is [string] -and [string]::Equals($_.Id, $id, [StringComparison]::Ordinal) })
+    $expectedPath = [IO.Path]::GetFullPath((Join-Path $testsPath $corePaths[$id]))
+    if ($matches.Count -ne 1 -or $matches[0].Result -cnotin @('Passed', 'Failed') -or
+        $matches[0].ScriptBlockFile -isnot [string] -or [string]::IsNullOrWhiteSpace($matches[0].ScriptBlockFile) -or
+        -not [string]::Equals([IO.Path]::GetFullPath($matches[0].ScriptBlockFile), $expectedPath, $pathComparison)) {
+      throw 'assessment.coreNotExecuted'
+    }
+    $core[$id] = $matches[0].Result
+  }
+  $counts = [ordered]@{ TotalCount = $tests.Count }
+  foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+    $counts[$state + 'Count'] = @($tests | Where-Object Result -CEQ $state).Count
+  }
+  $assessmentEvidence = [ordered]@{
+    Outcome = 'Completed'; Counts = $counts; CoreCases = $core
+    JunitErrors = $junit.errors; JunitTests = $junit.tests
+    ReportSha256 = (Get-FileHash -LiteralPath $outputHtmlPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    JunitSha256 = (Get-FileHash -LiteralPath $junitPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+}
+
 Write-Output 'Invoke-Maester execution completed.'
 Write-Output "Using generated HTML report: $outputHtmlPath"
 Write-Output "Maester run completed. Report generated successfully."
@@ -1004,14 +1071,17 @@ if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
     Compress-GzipFile -InputPath $outputHtmlPath -OutputPath $compressedArchivePath
     Set-BlobContent -AccountName $StorageAccountName -Container $ExportContainer -BlobName $datedArchiveBlob -SourcePath $compressedArchivePath -StorageToken $storageToken -ContentType 'application/gzip' -AccessTier 'Cool' -ContentEncoding 'gzip'
     Write-Output "Uploaded archived report (gzip): $datedArchiveBlob"
+    if ($RequireNoMail) { $publication.Archive = 'Published' }
   }
   catch {
     Write-Warning "Archive upload failed: $($_.Exception.Message)"
+    if ($RequireNoMail) { $publication.Archive = 'Failed' }
   }
 
   try {
     Set-BlobContent -AccountName $StorageAccountName -Container $DashboardContainer -BlobName 'latest.html' -SourcePath $outputHtmlPath -StorageToken $storageToken -ContentType 'text/html' -AccessTier 'Cool'
     Write-Output "Uploaded latest report pointer: latest.html"
+    if ($RequireNoMail) { $publication.Latest = 'Published' }
   }
   catch {
     throw "Latest report upload failed: $($_.Exception.Message)"
@@ -1024,12 +1094,28 @@ if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
 
 if (-not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroupName)) {
   Publish-WebAppContent -AppName $WebAppName -AppResourceGroupName $WebAppResourceGroupName -SourcePath $outputHtmlPath
+  if ($RequireNoMail) { $publication.WebApp = 'Published' }
 }
 elseif (-not [string]::IsNullOrWhiteSpace($WebAppName)) {
+  if ($RequireNoMail) { $publication.WebApp = 'IncompleteConfiguration' }
   Write-Warning "WebAppName is set to '$WebAppName' but WebAppResourceGroupName is missing. Skipping Web App content publish."
 }
 
 Write-Output "Runbook finished at $(Get-Date -Format 'u')"
+
+if ($RequireNoMail) {
+  # Azure's job-scoped output and content APIs bind this caller correlation.
+  $receipt = [ordered]@{
+    SchemaVersion = 1; Kind = 'MaesterAutomationAssessment'; RequestedJobId = $ValidationJobId
+    StartedAt = $assessmentStartedAt.ToString('o'); CompletedAt = [datetimeoffset]::UtcNow.ToString('o')
+    Runtime = [ordered]@{
+      PowerShell = $PSVersionTable.PSVersion.ToString(); DotNet = [Environment]::Version.ToString()
+      Edition = $PSVersionTable.PSEdition; Modules = $assessmentModules
+    }
+    Assessment = $assessmentEvidence; Publication = $publication
+  }
+  Write-Output ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress))
+}
 }
 finally {
   if ($approvedCustomRequested) {
