@@ -3,7 +3,9 @@
 param(
   [Parameter(Mandatory)][string]$PackageDirectory,
   [string]$RunnerPath = (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1'),
-  [switch]$Baseline
+  [switch]$Baseline,
+  [switch]$ConfiguredMail,
+  [switch]$ExpectInlineMail
 )
 $ErrorActionPreference = 'Stop'
 $PSDefaultParameterValues["Invoke-Maester:SkipVersionCheck"] = $true
@@ -41,16 +43,27 @@ try {
     $uploads.Add($Container)
     Copy-Item $SourcePath (Join-Path $tempRoot "$Container.blob") -Force
   }
-  foreach ($cmd in 'Connect-MgGraph','Connect-AzAccount','Invoke-RestMethod','Invoke-WebRequest','Send-MtMail') {
+  foreach ($cmd in 'Connect-MgGraph','Connect-AzAccount','Invoke-RestMethod','Invoke-WebRequest') {
     Set-Item "function:global:$cmd" { throw 'Unexpected external transport' }
   }
+  $global:LockedAutomationScopes = @(Get-MtGraphScope)
   function global:Get-MgContext {
-    @{ Environment = 'Global'; AuthType = 'ManagedIdentity'; TenantId = '11111111-1111-4111-8111-111111111111' }
+    @{ Environment = 'Global'; AuthType = 'ManagedIdentity'; Scopes = $global:LockedAutomationScopes; TenantId = '11111111-1111-4111-8111-111111111111' }
   }
   function global:Get-MgEnvironment { param($Name) @{ GraphEndpoint = 'https://graph.microsoft.com' } }
   function global:Invoke-MgGraphRequest {
     [CmdletBinding()]
     param([string]$Method, [uri]$Uri, $Headers, $OutputType, $Body, [switch]$SkipHttpErrorCheck, $StatusCodeVariable)
+    if ($Method -ceq 'POST' -and $Uri.AbsoluteUri -ceq 'https://graph.microsoft.com/v1.0/users/fixture@example.invalid/sendMail') {
+      if ($Body.message.toRecipients.Count -ne 1 -or
+          $Body.message.toRecipients[0].emailAddress.address -cne 'fixture@example.invalid' -or
+          $Body.message.subject -cne 'Maester Test Results') { throw 'Unexpected locked sender envelope' }
+      $global:LockedAutomationMailCalls++
+      if ($global:EntitlementReadCase -ceq 'mail-response-loss') {
+        throw [Net.Http.HttpRequestException]::new('Synthetic response lost')
+      }
+      return
+    }
     if ($Uri.Authority -cne 'graph.microsoft.com' -or $Method -cne 'GET') { throw 'Unexpected fixture transport.' }
 
     $path = $Uri.AbsolutePath
@@ -141,6 +154,7 @@ try {
     'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','ordinary','no-license','objects-not-found',
     'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
+  if ($ConfiguredMail -and -not $ExpectInlineMail -and -not $Baseline) { $names += 'mail-response-loss' }
   foreach ($case in $names) {
     $global:EntitlementReadCase = $case
     $global:EntitlementReadRequests = [Collections.Generic.List[string]]::new()
@@ -161,14 +175,16 @@ try {
     }
     Set-Content (Join-Path $testsPath 'Sentinel.Tests.ps1') "Describe 'Offline sentinel' { It 'FIXTURE.1: succeeds' { 1 | Should -Be 1 } }"
     $StorageAccountName = 'fixture'; $ExportContainer = 'archive'; $DashboardContainer = 'latest'
-    $MailRecipient = $null; $RequireNoMail = $false
+    $global:LockedAutomationMailCalls = 0
+    $MailRecipient = if ($ConfiguredMail) { 'fixture@example.invalid' }; $RequireNoMail = $false
     Set-Content (Join-Path $tempRoot 'latest.blob') 'last good'
     $maesterOutput = @(); $decision = 'accepted'
     try { . $invoke | Out-Null } catch { $decision = $_.Exception.Message }
     $rows = @($maesterOutput | Where-Object { $_.PSObject.Properties['Tests'] } | ForEach-Object { $_.Tests } | ForEach-Object { "$($_.Id)=$($_.Result)" })
     $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2(?:&|$)')
-    [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation } | ConvertTo-Json -Compress
+    [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation; MockMailCalls=$global:LockedAutomationMailCalls } | ConvertTo-Json -Compress
     $expected = switch -Wildcard ($case) {
+      'mail-response-loss' { 'assessment.mailDispatchFailed' }
       'mdi-empty' { if ($Baseline) { 'assessment.junitErrors' } else { 'accepted' }; break }
       'mdi-open' { 'accepted'; break }
       'mdi-*' { 'assessment.junitErrors' }
@@ -181,6 +197,8 @@ try {
       default { 'accepted' }
     }
     if ($decision -cne $expected -or $uploads.Count -ne $(if ($expected -eq 'accepted') { 2 } else { 0 })) { throw "Unexpected result for $case." }
+    $expectedMail = if ($ConfiguredMail -and ($ExpectInlineMail -or $expected -ceq 'accepted' -or $case -ceq 'mail-response-loss')) { 1 } else { 0 }
+    if ($global:LockedAutomationMailCalls -ne $expectedMail) { throw "Unexpected invocation count for configured mail in $case." }
     if ($expected -ne 'accepted' -and (Get-Content (Join-Path $tempRoot 'latest.blob') -Raw).Trim() -cne 'last good') {
       throw "Last-good report changed for $case."
     }

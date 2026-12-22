@@ -6,7 +6,7 @@ Microsoft.PowerShell.Core\Import-Module Pester -RequiredVersion 6.2.0
 $global:assessmentProbe = @{
   Imports = [Collections.Generic.List[string]]::new(); Auth = 0; Invokes = 0
   Uploads = [Collections.Generic.List[string]]::new(); Output = [Collections.Generic.List[object]]::new()
-  Mail = ''; Error = ''; ErrorDetails = ''; Drift = ''; TelemetryDisabled = $false
+  Mail = ''; MailUser = ''; MailCalls = 0; InlineMail = $false; Error = ''; ErrorDetails = ''; Drift = ''; TelemetryDisabled = $false
   Latest = '<html>last good assessment</html>'
 }
 $locks = Get-Content (Join-Path $Fixtures 'locks.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -50,7 +50,7 @@ function Get-AutomationVariable {
   param($Name)
   switch ($Name) {
     'StorageAccountName' { if ($Mode -ne 'no-storage') { 'offlinestorage' } }
-    'MailRecipient' { if ($Mode -in @('mail','mail-runtime-error')) { 'private-recipient@example.invalid' } }
+    'MailRecipient' { if ($Mode -in @('mail','mail-runtime-error','mail-send-failure','mail-emitted-error')) { 'private-recipient@example.invalid' } }
     'WebAppName' { if ($Mode -in @('webapp','webapp-failure','webapp-incomplete')) { 'offlineweb' } }
     'WebAppResourceGroupName' { if ($Mode -in @('webapp','webapp-failure')) { 'offlinerg' } }
     'IncludeExchange' { if ($Mode -eq 'optional') { 'true' } else { 'false' } }
@@ -75,13 +75,22 @@ function Invoke-RestMethod {
     $assessmentProbe.Latest = Get-Content -LiteralPath $InFile -Raw
   }
 }
+function Send-MtMail {
+  [CmdletBinding()]
+  param($MaesterResults, $Recipient, $UserId)
+  if (-not $MaesterResults.Tests -or $assessmentProbe.Uploads.Count) { throw 'Unexpected mail dispatch ordering' }
+  $assessmentProbe.MailCalls++
+  $assessmentProbe.Mail = [string]$Recipient
+  $assessmentProbe.MailUser = [string]$UserId
+  if ($Mode -ceq 'mail-send-failure') { throw 'SYNTHETIC_RESPONSE_LOST' }
+  if ($Mode -ceq 'mail-emitted-error') { Write-Error 'Synthetic continued failure' -ErrorAction Continue }
+}
 function Invoke-Maester {
   [CmdletBinding()]
   param($Path,$OutputFolder,$OutputFolderFileName,[switch]$PassThru,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$SkipVersionCheck,$PesterConfiguration,$MailRecipient,$MailUserId)
   $assessmentProbe.Invokes++
   $assessmentProbe.TelemetryDisabled = $DisableTelemetry.IsPresent
-  $assessmentProbe.Mail = [string]$MailRecipient
-  $assessmentProbe.MailUser = [string]$MailUserId
+  $assessmentProbe.InlineMail = $PSBoundParameters.ContainsKey('MailRecipient') -or $PSBoundParameters.ContainsKey('MailUserId')
   $assessmentProbe.Drift = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
   if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }
   if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'JUnitXml' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'OFFLINE_JUNIT_CONTRACT' }
