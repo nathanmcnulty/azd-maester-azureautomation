@@ -93,6 +93,9 @@ try {
         'mdi-malformed' { '{"value":null}' }
         'mdi-alias-next' { '{"value":[],"@odata.NextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
         'mdi-alias-error' { '{"value":[],"Error":{"code":"SyntheticFailure"}}' }
+        'mdi-shadow-next' { '{"value":[],"Keys":[],"@odata.NextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
+        'mdi-shadow-error' { '{"value":[],"Keys":null,"Error":{"code":"SyntheticFailure"}}' }
+        'mdi-shadow-healthy' { '{"value":[],"Keys":["provider extension"],"psbase":[]}' }
         default { '{"value":[]}' }
       }
       if ($OutputType -eq 'Hashtable') { return (ConvertFrom-Json $json -AsHashtable) }
@@ -151,7 +154,7 @@ try {
 
 
   $names = if ($Baseline) { 'mdi-empty','resources-second-page','approvers-second-page' } else {
-    'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','ordinary','no-license','objects-not-found',
+    'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','mdi-shadow-next','mdi-shadow-error','mdi-shadow-healthy','ordinary','no-license','objects-not-found',
     'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
   if ($ConfiguredMail -and -not $ExpectInlineMail -and -not $Baseline) { $names += 'mail-response-loss' }
@@ -187,6 +190,7 @@ try {
       'mail-response-loss' { 'assessment.mailDispatchFailed' }
       'mdi-empty' { if ($Baseline) { 'assessment.junitErrors' } else { 'accepted' }; break }
       'mdi-open' { 'accepted'; break }
+      'mdi-shadow-healthy' { 'accepted'; break }
       'mdi-*' { 'assessment.junitErrors' }
       'approvers-second-page' { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
       'resources-second-page' { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
@@ -202,7 +206,7 @@ try {
     if ($expected -ne 'accepted' -and (Get-Content (Join-Path $tempRoot 'latest.blob') -Raw).Trim() -cne 'last good') {
       throw "Last-good report changed for $case."
     }
-    if ($case -ceq 'mdi-empty' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
+    if ($case -cin 'mdi-empty','mdi-shadow-healthy' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
     if ($case -ceq 'mdi-open' -and -not ($rows -cmatch '^MT\.1059\..+=Failed$')) { throw 'Missing populated policy finding' }
     if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows -or 'MT.1109=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
     if ($case -ceq 'no-license' -and ($global:EntitlementReadRequests -match '/entitlementManagement/')) {
