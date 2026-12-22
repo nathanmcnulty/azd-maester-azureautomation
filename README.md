@@ -122,7 +122,7 @@ Defaults:
 
 The generated setup summary in `outputs/<env>-setup-summary.md` includes tracked assignment IDs used for cleanup.
 
-Use legacy predown from the selected default azd environment. If an environment has managed ownership receipts, a setup journal, generation checkpoints, or managed ownership outputs, the legacy hook stops before cleanup. Preserve that evidence and use the reviewed ownership workflow for the environment.
+Select the target as the default azd environment before using legacy predown. Keep that selection and its environment values stable throughout `azd down` because legacy cleanup reads the environment again after preflight. If the selected environment has managed ownership receipts, a setup journal, generation checkpoints, or managed ownership outputs, the legacy hook stops before cleanup. Preserve the evidence for ownership review.
 
 ## Script map
 
