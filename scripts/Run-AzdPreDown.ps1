@@ -47,6 +47,6 @@ try {
     $_.Message -cmatch "\AFailed to remove (Azure RBAC role assignment|Teams Reader role assignment|Exchange appRoleAssignment) id '"
   } | Select-Object -First 1
   if ($failedRoleDeletion) {
-    throw 'Predown role assignment deletion was unconfirmed. Verify the listed assignment IDs in Azure or Entra and resolve any remaining assignments before continuing teardown.'
+    throw "Predown role assignment deletion was unconfirmed for azd environment '$environmentName'. Follow docs/legacy-predown-recovery.md to verify exact assignment IDs before retrying."
   }
 } finally { Pop-Location }
