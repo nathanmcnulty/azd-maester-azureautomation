@@ -5,6 +5,7 @@ param(
   [string]$RunnerPath = (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1'),
   [switch]$Baseline,
   [switch]$ConfiguredMail,
+  [switch]$ExpectWithheldMail,
   [switch]$ExpectInlineMail,
   [switch]$WhatIfBaseline
 )
@@ -191,7 +192,7 @@ try {
     'mdi-empty','mdi-open','mdi-denied','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','mdi-shadow-next','mdi-shadow-error','mdi-shadow-healthy','ordinary','no-license','objects-not-found',
     'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
-  if ($ConfiguredMail -and -not $ExpectInlineMail -and -not $Baseline) { $names += 'mail-response-loss' }
+  if ($ConfiguredMail -and -not $ExpectWithheldMail -and -not $ExpectInlineMail -and -not $Baseline) { $names += 'mail-response-loss' }
   if ($WhatIfBaseline) { $names = @('whatif-single') }
   elseif (-not $Baseline) { $names += 'whatif-default','whatif-single','whatif-empty','whatif-warning' }
   foreach ($case in $names) {
@@ -222,10 +223,16 @@ try {
     $MailRecipient = if ($ConfiguredMail) { 'fixture@example.invalid' }; $RequireNoMail = $false
     Set-Content (Join-Path $tempRoot 'latest.blob') 'last good'
     $maesterOutput = @(); $decision = 'accepted'
-    try { . $invoke | Out-Null } catch { $decision = $_.Exception.Message }
+    $withheldWarnings = [Collections.Generic.List[string]]::new()
+    try {
+      . $invoke 3>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.WarningRecord] -and $_.Message -like 'assessment.mailWithheld:*') { $withheldWarnings.Add($_.Message) }
+      }
+    }
+    catch { $decision = $_.Exception.Message }
     $rows = @($maesterOutput | Where-Object { $_.PSObject.Properties['Tests'] } | ForEach-Object { $_.Tests } | ForEach-Object { "$($_.Id)=$($_.Result)" })
     $continuation = [bool]($global:EntitlementReadRequests -match '\?page=2(?:&|$)')
-    [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation; MockMailCalls=$global:LockedAutomationMailCalls } | ConvertTo-Json -Compress
+    [pscustomobject]@{ Case=$case; Decision=$decision; Uploads=$uploads.Count; Rows=$rows; Continuation=$continuation; MockMailCalls=$global:LockedAutomationMailCalls; WithheldWarnings=$withheldWarnings.Count } | ConvertTo-Json -Compress
     $expected = switch -Wildcard ($case) {
       'whatif-single' { if ($WhatIfBaseline) { 'assessment.junitErrors' } else { 'accepted' } }
       'whatif-warning' { 'assessment.junitErrors' }
@@ -243,7 +250,12 @@ try {
       default { 'accepted' }
     }
     if ($decision -cne $expected -or $uploads.Count -ne $(if ($expected -eq 'accepted') { 2 } else { 0 })) { throw "Unexpected result for $case." }
-    $expectedMail = if ($ConfiguredMail -and ($ExpectInlineMail -or $expected -ceq 'accepted' -or $case -ceq 'mail-response-loss')) { 1 } else { 0 }
+    $expectedMail = if ($ConfiguredMail -and -not $ExpectWithheldMail -and ($ExpectInlineMail -or $expected -ceq 'accepted' -or $case -ceq 'mail-response-loss')) { 1 } else { 0 }
+    $expectedWarnings = if ($ConfiguredMail -and $ExpectWithheldMail -and $expected -ceq 'accepted') { 1 } else { 0 }
+    if ($withheldWarnings.Count -ne $expectedWarnings -or
+        ($expectedWarnings -and $withheldWarnings[0] -cne 'assessment.mailWithheld: configured Maester mail is withheld.')) {
+      throw "Unexpected withholding warning for $case."
+    }
     if ($global:LockedAutomationMailCalls -ne $expectedMail) { throw "Unexpected invocation count for configured mail in $case." }
     if ($expected -ne 'accepted' -and (Get-Content (Join-Path $tempRoot 'latest.blob') -Raw).Trim() -cne 'last good') {
       throw "Last-good report changed for $case."

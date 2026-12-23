@@ -106,14 +106,14 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r.ExitCode | Should -Be 0 -Because $r.Error
     ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
   }
-  It 'dispatches verified ordinary mail once with <_> configuration' -ForEach @('mail','explicit-mail') {
+  It 'withholds ordinary configured mail after assessment health with <_> configuration' -ForEach @('mail','explicit-mail') {
     $r = Invoke-OfflineAssessment -Mode $_
     $r.ExitCode | Should -Be 0 -Because $r.Error
-    $r.Mail | Should -BeExactly 'private-recipient@example.invalid'
-    $r.MailUser | Should -BeExactly $r.Mail
-    $r.MailCalls | Should -Be 1
+    $r.MailCalls | Should -Be 0
     $r.InlineMail | Should -BeFalse
     $r.Uploads.Count | Should -Be 2
+    ([regex]::Matches($r.Console, 'assessment.mailWithheld: configured Maester mail is withheld\.')).Count | Should -Be 1
+    $r.Console | Should -Not -Match 'private-recipient@example.invalid'
     ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:'
   }
   It 'rejects <_> mail before invoking Maester in qualification mode' -ForEach @('mail','explicit-mail') {
@@ -130,12 +130,11 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r.InlineMail | Should -BeFalse
     $r.Uploads.Count | Should -Be 0
   }
-  It 'does not call the sender again after <_>' -ForEach @('mail-send-failure','mail-emitted-error') {
+  It 'never reaches the sender configured to produce <_>' -ForEach @('mail-send-failure','mail-emitted-error') {
     $r = Invoke-OfflineAssessment -Mode $_
-    $r.Error | Should -BeExactly 'assessment.mailDispatchFailed'
-    $r.MailCalls | Should -Be 1
-    $r.Uploads.Count | Should -Be 0
-    $r.Latest | Should -BeExactly '<html>last good assessment</html>'
+    $r.ExitCode | Should -Be 0 -Because $r.Error
+    $r.MailCalls | Should -Be 0
+    $r.Uploads.Count | Should -Be 2
   }
   It 'rejects qualification without job correlation before importing' {
     $r = Invoke-OfflineAssessment -RequireNoMail -NoCorrelation
