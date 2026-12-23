@@ -1327,16 +1327,7 @@ if ($RequireNoMail) {
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
-  # Keep Maester's sender and envelope, but submit only after assessment validation.
-  try {
-    $mailOutput = @(Send-MtMail -MaesterResults $assessment -Recipient $MailRecipient -UserId $MailRecipient -ErrorAction Stop 2>&1)
-  }
-  catch {
-    throw 'assessment.mailDispatchFailed'
-  }
-  if ($mailOutput.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
-    throw 'assessment.mailDispatchFailed'
-  }
+  Write-Warning 'assessment.mailWithheld: configured Maester mail is withheld.'
 }
 
 Write-Output 'Invoke-Maester execution completed.'
