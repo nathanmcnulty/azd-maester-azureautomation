@@ -32,6 +32,16 @@ param(
   [bool]$RequireNoMail = $false
 )
 
+# The local renderer supplies a single operator-selected job binding. Ordinary
+# provision always publishes this null default, with no fresh-mail activation.
+$freshMailPlan = $null
+if ($null -ne $freshMailPlan -and ($RequireNoMail -or $RuntimeValidationOnly -or
+    $PSBoundParameters.ContainsKey('ValidationJobId') -or
+    $PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or
+    $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256'))) {
+  throw 'assessment.mailTrialConflict'
+}
+
 if ($RequireNoMail -or $PSBoundParameters.ContainsKey('ValidationJobId')) {
   if (-not $RequireNoMail -or $RuntimeValidationOnly -or
       $PSBoundParameters.ContainsKey('ApprovedCustomManifestSha256') -or
@@ -710,6 +720,172 @@ function Assert-ApprovedAutomationReportTarget {
       $storage.properties.allowBlobPublicAccess) { throw 'custom.approvedArchiveMismatch' }
 }
 
+function ConvertFrom-MaesterMailTimestamp {
+  param($Value)
+
+  if ($Value -is [datetimeoffset]) { return $Value.ToUniversalTime() }
+  if ($Value -is [datetime] -and $Value.Kind -ne [DateTimeKind]::Unspecified) { return ([datetimeoffset]$Value).ToUniversalTime() }
+  $parsed = [datetimeoffset]::MinValue
+  if ($Value -isnot [string] -or $Value -cnotmatch '(Z|[+-][0-9]{2}:[0-9]{2})\z' -or
+      -not [datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+    throw 'assessment.mailFreshnessUnverified'
+  }
+  return $parsed.ToUniversalTime()
+}
+
+function Get-MaesterFreshMailToken {
+  param([string]$Resource, [string]$TenantId, [string]$PrincipalId)
+
+  $audiences = @{
+    'https://management.azure.com/' = @('https://management.azure.com', 'https://management.core.windows.net')
+    'https://storage.azure.com/' = @('https://storage.azure.com')
+    'https://graph.microsoft.com/' = @('https://graph.microsoft.com', '00000003-0000-0000-c000-000000000000')
+  }
+  try {
+    # This is a fail-closed identity consistency check on a token acquired directly
+    # from the process's managed credential. The respective API validates the token.
+    $token = Get-PlainToken -ResourceUrl $Resource -ExpectedTenantId $TenantId
+    $sections = $token -split '\.'
+    if ($sections.Count -ne 3 -or $sections[1] -cnotmatch '\A[A-Za-z0-9_-]{1,16384}\z') { throw 'Opaque token' }
+    $claimsSegment = $sections[1].Replace('-', '+').Replace('_', '/')
+    $claimsSegment += '=' * ((4 - $claimsSegment.Length % 4) % 4)
+    $claims = ConvertFrom-Json -AsHashtable -DateKind String -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($claimsSegment)))
+    if ($claims -isnot [Collections.IDictionary] -or $claims.aud -isnot [string] -or
+        $claims.aud.TrimEnd('/') -cnotin $audiences[$Resource] -or
+        $claims.tid -isnot [string] -or $claims.tid -ine $TenantId -or
+        $claims.oid -isnot [string] -or $claims.oid -ine $PrincipalId -or
+        $claims.Contains('scp') -or
+        ($Resource -ceq 'https://graph.microsoft.com/' -and ($claims.roles -isnot [array] -or 'Mail.Send' -cnotin $claims.roles))) {
+      throw 'Unexpected credential binding'
+    }
+    return $token
+  }
+  catch { throw 'assessment.mailIdentityUnverified' }
+}
+
+function Assert-MaesterFreshMailJob {
+  param([hashtable]$Plan, [string]$Recipient)
+
+  $metadata = Get-Variable -Name PSPrivateMetadata -ValueOnly -ErrorAction SilentlyContinue
+  $actual = [guid]::Empty
+  $now = [datetimeoffset]::UtcNow
+  $activation = ConvertFrom-MaesterMailTimestamp $Plan.ActivatedUtc
+  $expires = ConvertFrom-MaesterMailTimestamp $Plan.ExpiresUtc
+  if (-not $metadata -or -not $metadata.JobId -or
+      -not [guid]::TryParse([string]$metadata.JobId.Guid, [ref]$actual) -or
+      $actual.ToString('D') -cne $Plan.JobId -or $activation -gt $now -or $expires -le $now -or
+      $expires -gt $activation.AddHours(1) -or $Recipient -cne $Plan.Recipient) {
+    throw 'assessment.mailFreshnessUnverified'
+  }
+
+  $armContext = Get-AzContext -ErrorAction Stop
+  $graphContext = Get-MgContext -ErrorAction Stop
+  if ($armContext.Account.Type -cne 'ManagedService' -or $armContext.Tenant.Id -ne $Plan.TenantId -or
+      $graphContext.AuthType -cne 'ManagedIdentity' -or $graphContext.Environment -cne 'Global' -or
+      $graphContext.TenantId -ne $Plan.TenantId) {
+    throw 'assessment.mailIdentityUnverified'
+  }
+  try {
+    $headers = @{ Authorization = 'Bearer ' + (Get-MaesterFreshMailToken -Resource 'https://management.azure.com/' -TenantId $Plan.TenantId -PrincipalId $Plan.PrincipalId) }
+    $origin = 'https://management.azure.com'
+    $jobPath = "$($Plan.AutomationAccountId)/jobs/$($Plan.JobId)"
+    $job = Invoke-RestMethod -Method Get -Uri "${origin}${jobPath}?api-version=2023-11-01" -Headers $headers -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    $storage = Invoke-RestMethod -Method Get -Uri "$origin$($Plan.StorageAccountId)?api-version=2023-05-01" -Headers $headers -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    $account = Invoke-RestMethod -Method Get -Uri "$origin$($Plan.AutomationAccountId)?api-version=2023-11-01" -Headers $headers -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    $created = ConvertFrom-MaesterMailTimestamp $job.properties.creationTime
+    $storageCreated = ConvertFrom-MaesterMailTimestamp $storage.properties.creationTime
+    if ($job -isnot [pscustomobject] -or $job.id -isnot [string] -or $job.properties.jobId -isnot [string] -or
+        -not [string]::Equals($job.id, $jobPath, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($job.properties.jobId, $Plan.JobId, [StringComparison]::OrdinalIgnoreCase) -or
+        $job.properties.runbook.name -cne "maester-mail-$($Plan.JobId)" -or
+        $job.properties.status -cne 'Running' -or $created -lt $activation -or $created -gt $now -or
+        $storage -isnot [pscustomobject] -or $storage.id -isnot [string] -or
+        -not [string]::Equals($storage.id, $Plan.StorageAccountId, [StringComparison]::OrdinalIgnoreCase) -or
+        $storageCreated -ne (ConvertFrom-MaesterMailTimestamp $Plan.StorageCreatedUtc) -or
+        $storage.properties.allowBlobPublicAccess -isnot [bool] -or $storage.properties.allowBlobPublicAccess -or
+        $account -isnot [pscustomobject] -or $account.id -isnot [string] -or
+        -not [string]::Equals($account.id, $Plan.AutomationAccountId, [StringComparison]::OrdinalIgnoreCase) -or
+        $account.identity.tenantId -ne $Plan.TenantId -or $account.identity.principalId -ne $Plan.PrincipalId -or
+        $account.identity.type -cnotin @('SystemAssigned', 'SystemAssigned, UserAssigned')) {
+      throw 'assessment.mailFreshnessUnverified'
+    }
+  }
+  catch { throw 'assessment.mailFreshnessUnverified' }
+  return $expires
+}
+
+function New-MaesterMailClaim {
+  param([string]$AccountName, [guid]$JobId, [string]$TenantId, [string]$PrincipalId)
+
+  # Keep claims in the maintained private latest container, outside archive expiry.
+  $claimPath = "https://$AccountName.blob.core.windows.net/latest/mail-claims/azure-automation/$($JobId.ToString('D')).json"
+  try {
+    $headers = @{
+      Authorization = 'Bearer ' + (Get-MaesterFreshMailToken -Resource 'https://storage.azure.com/' -TenantId $TenantId -PrincipalId $PrincipalId)
+      'x-ms-version' = '2023-11-03'
+      'x-ms-date' = [datetime]::UtcNow.ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $createHeaders = $headers.Clone()
+    $createHeaders['If-None-Match'] = '*'
+    $createHeaders['x-ms-blob-type'] = 'BlockBlob'
+    $createHeaders['x-ms-meta-maesterclaim'] = 'v1'
+    $created = Invoke-WebRequest -Method Put -Uri $claimPath -Headers $createHeaders -ContentType 'application/json' -Body '{"schemaVersion":1,"state":"reserved"}' -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    $errorHeader = $created.Headers['x-ms-error-code']
+    if ($created.StatusCode -is [int] -and $created.StatusCode -eq 201 -and $null -eq $errorHeader) {
+      return $true
+    }
+    $errorCodes = @($errorHeader)
+    if ($created.StatusCode -is [int] -and $errorCodes.Count -eq 1 -and $errorCodes[0] -is [string] -and
+        (($created.StatusCode -eq 412 -and $errorCodes[0] -ceq 'ConditionNotMet') -or
+         ($created.StatusCode -eq 409 -and $errorCodes[0] -ceq 'BlobAlreadyExists'))) {
+      $existing = Invoke-WebRequest -Method Head -Uri $claimPath -Headers $headers -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+      $markers = @($existing.Headers['x-ms-meta-maesterclaim'])
+      if ($existing.StatusCode -is [int] -and $existing.StatusCode -eq 200 -and
+          $null -eq $existing.Headers['x-ms-error-code'] -and
+          $markers.Count -eq 1 -and $markers[0] -is [string] -and $markers[0] -ceq 'v1') {
+        return $false
+      }
+    }
+  }
+  catch { throw 'assessment.mailClaimUnverified' }
+  throw 'assessment.mailClaimUnverified'
+}
+
+function Invoke-MaesterFreshMail {
+  param([hashtable]$Plan, [string]$Recipient, [psobject]$Assessment)
+
+  $expires = Assert-MaesterFreshMailJob -Plan $Plan -Recipient $Recipient
+  try {
+    $body = Send-MtMail -MaesterResults $Assessment -Recipient $Recipient -UserId $Recipient `
+      -Subject 'Maester Test Results' -CreateBodyOnly -Verbose:$false -ErrorAction Stop
+    if ($body -isnot [hashtable] -or $body.saveToSentItems -cne 'false') { throw 'Unexpected mail template output.' }
+    $body.saveToSentItems = $false
+    $json = $body | ConvertTo-Json -Depth 15 -Compress -WarningAction Stop
+    $token = Get-MaesterFreshMailToken -Resource 'https://graph.microsoft.com/' -TenantId $Plan.TenantId -PrincipalId $Plan.PrincipalId
+    if ([string]::IsNullOrWhiteSpace($token)) { throw 'Missing Graph token.' }
+  }
+  catch { throw 'assessment.mailPreparationFailed' }
+  if ([datetimeoffset]::UtcNow -ge $expires) { throw 'assessment.mailFreshnessUnverified' }
+
+  $storageName = ($Plan.StorageAccountId -split '/')[-1]
+  if (-not (New-MaesterMailClaim -AccountName $storageName -JobId $Plan.JobId -TenantId $Plan.TenantId -PrincipalId $Plan.PrincipalId)) {
+    Write-Output 'Maester mail claim already exists. Delivery remains unverified.'
+    return
+  }
+  if ([datetimeoffset]::UtcNow -ge $expires) { throw 'assessment.mailFreshnessUnverified' }
+
+  # Keep the reservation on every outcome. This call has no application retries.
+  $userId = [uri]::EscapeDataString($Recipient)
+  try {
+    $response = Invoke-WebRequest -Method Post -Uri "https://graph.microsoft.com/v1.0/users/$userId/sendMail" `
+      -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body $json `
+      -SkipHttpErrorCheck -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 30
+    if ($response.StatusCode -isnot [int] -or $response.StatusCode -ne 202) { throw 'Mail submit was not acknowledged.' }
+  }
+  catch { throw 'assessment.mailDispatchFailed' }
+  Write-Output 'Maester mail submission acknowledged. Delivery remains unverified.'
+}
+
 function Set-BlobContent {
   param(
     [Parameter(Mandatory = $true)][string]$AccountName,
@@ -827,6 +1003,12 @@ if ($approvedCustomRequested) {
   if ($armContext.Account.Type -cne 'ManagedService' -or $graphContext.AuthType -cne 'ManagedIdentity' -or
       $graphContext.TokenCredentialType -cne 'ManagedIdentity') { throw 'custom.managedIdentityRequired' }
   Assert-ApprovedMaesterCustomTarget $approvedCustomPackage $graphContext.TenantId $armContext.Tenant.Id $armContext.Subscription.Id
+}
+elseif ($null -ne $freshMailPlan) {
+  Disable-AzContextAutosave -Scope Process | Out-Null
+  $subscription = ($freshMailPlan.AutomationAccountId -split '/')[2]
+  Connect-AzAccount -Identity -Tenant $freshMailPlan.TenantId -Subscription $subscription -Scope Process -ErrorAction Stop | Out-Null
+  Connect-MgGraph -Identity -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Null
 }
 else {
   Connect-AzAccount -Identity | Out-Null
@@ -1324,6 +1506,11 @@ if ($RequireNoMail) {
     JunitSha256 = (Get-FileHash -LiteralPath $junitPath -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+}
+
+if ($null -ne $freshMailPlan) {
+  Invoke-MaesterFreshMail -Plan $freshMailPlan -Recipient $MailRecipient -Assessment $assessment
+  return
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {
