@@ -39,6 +39,11 @@ Describe 'Inert reviewed package' {
   }, $true)
   if (-not $runtimeTable -or -not $runtimeImport) { throw 'Could not find the maintained runbook modules or pins.' }
   . ([scriptblock]::Create($runtimeTable.Extent.Text))
+  $legacyMaester = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$legacyMaesterPackage'
+  }, $true)
+  $runtimePackages.Maester = $legacyMaester.Right.Expression.SafeGetValue()
   . ([scriptblock]::Create($runtimeImport.Extent.Text))
   foreach ($module in 'Pester','Microsoft.Graph.Authentication','Maester') {
     Import-LockedRuntimeModule -Name $module -PackageLock $runtimePackages -DestinationRoot $moduleRoot -PackageDirectory $ModulePackageDirectory

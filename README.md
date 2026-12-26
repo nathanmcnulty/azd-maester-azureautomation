@@ -12,7 +12,7 @@ Local setup and maintained scripts require **PowerShell 7.6 or newer**. See
 
 For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
 
-The deployed assessment uses Maester **3.0.0** and defaults to two Entra authorization-policy checks. See the [coverage and permission changes](docs/maester-3-qualification.md).
+The deployed assessment uses Maester **3.0.0** with the broad built-in assessment and the configured connectors. See the [coverage and permission changes](docs/maester-3-qualification.md).
 
 ## Quickstart (recommended)
 
