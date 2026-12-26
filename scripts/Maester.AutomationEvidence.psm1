@@ -1,10 +1,9 @@
 Set-StrictMode -Version Latest
 
-# Deliberately separate framework health from policy compliance. These are two
-# unconditional core tests in the locked Maester 2.2.0 suite, not a coverage claim.
+# These native Maester 3 core cases must execute as part of the broad assessment.
 $script:CoreCases = [ordered]@{
-  'MT.1068' = 'Maester/Entra/Test-MtTenantCreationRestricted.Tests.ps1'
-  'MT.1069' = 'Maester/Entra/Test-MtSecurityGroupCreationRestricted.Tests.ps1'
+  'MT.1068' = 'Tenant creation'
+  'MT.1069' = 'Security group creation'
 }
 
 function Get-EvidenceCount {
@@ -103,7 +102,7 @@ function Assert-AutomationAssessmentReceipt {
     $required = @('PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')
     if ($ExpectExchangeImport) { $required += 'ExchangeOnlineManagement' }
     if ($ExpectTeamsImport) { $required += 'MicrosoftTeams' }
-    if ($r.Runtime.Modules -isnot [Collections.IDictionary]) { throw 'modules' }
+    if ($r.Runtime.Modules -isnot [Collections.IDictionary] -or $r.Runtime.Modules.Maester -cne '3.0.0') { throw 'modules' }
     foreach ($name in $required) { if (-not $r.Runtime.Modules.Contains($name)) { throw 'modules' } }
     foreach ($name in $r.Runtime.Modules.Keys) {
       if ([array]::IndexOf([string[]]@($Packages.Keys), $name) -lt 0 -or $r.Runtime.Modules[$name] -isnot [string] -or
@@ -128,11 +127,9 @@ function Assert-AutomationAssessmentReceipt {
     if (-not [string]::Equals($a.Outcome, 'Completed', [StringComparison]::Ordinal) -or (Get-EvidenceCount $a.Counts.ErrorCount) -ne 0 -or (Get-EvidenceCount $a.JunitErrors) -ne 0) { throw 'assessment' }
     $sum = 0L
     foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') { $sum += Get-EvidenceCount $a.Counts[$state + 'Count'] }
-    $expectedJunitTests = if ($r.Runtime.Modules.Maester -ceq '3.0.0') {
-      $sum - (Get-EvidenceCount $a.Counts.NotRunCount)
-    } else { $sum }
+    $expectedJunitTests = $sum - (Get-EvidenceCount $a.Counts.NotRunCount)
     if ($sum -ne (Get-EvidenceCount $a.Counts.TotalCount) -or $sum -eq 0 -or $expectedJunitTests -ne (Get-EvidenceCount $a.JunitTests) -or
-        ($a.Counts.PassedCount + $a.Counts.FailedCount) -lt $script:CoreCases.Count) { throw 'counts' }
+        ($a.Counts.PassedCount + $a.Counts.FailedCount + $a.Counts.InvestigateCount) -le $script:CoreCases.Count) { throw 'counts' }
     foreach ($id in $script:CoreCases.Keys) { if ([array]::IndexOf(@('Passed','Failed'), $a.CoreCases[$id]) -lt 0) { throw 'core' } }
     foreach ($name in 'ReportSha256','JunitSha256') { if ($a[$name] -cnotmatch '^[0-9a-f]{64}\z') { throw 'hash' } }
     if (-not [string]::Equals($r.Publication.Archive, 'Published', [StringComparison]::Ordinal) -or

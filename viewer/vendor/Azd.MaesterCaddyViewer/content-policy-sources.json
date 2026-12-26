@@ -4,17 +4,20 @@
   "derivedFile": {
     "path": "scripts/Maester.ViewerContent.psm1",
     "prototypeSha256": "de70ebade3b7843bf2b2fba78288f848554ee1ee10248afcc412c892d6bc2200",
-    "sha256": "ce4eb9c5d95b190b03e6912beb50fffe1da7e20cbace8b535151dd15592a3713"
-  },
-  "maester230": {
-    "packageVersion": "2.3.0",
-    "packageSha256": "95f720822d04271f5e15f4665bc017111dc72e17b97e5d0525cb4ec2ff5bd0b0",
-    "templateSha256": "274843aa18e7e3a0637622820eb6c1109b7fa4ad89919abe76816325065eaf4f",
-    "projectedModuleSha256Base64": "WSXHwXBZXapjGOTUCCKl3WZwJEMFH6hzNTMPA6XByTI="
+    "sha256": "282a87ff709a0e4897498064434c2277700d7ec065ef3cc74a5c7d795b715b06",
+    "upstreamComponentSha256": "ce4eb9c5d95b190b03e6912beb50fffe1da7e20cbace8b535151dd15592a3713"
   },
   "buildRecipe": {
     "path": "viewer/Dockerfile",
     "prototypeSha256": "b8ca65ee66b6bbba8328f81156611ca313dfd6fbca403070ececcad1efc99f5e",
-    "sha256": "3f6fd228eb5fce9eb6758204597520a4d421053dbe5b50ab71fdb817b836d1a2"
+    "sha256": "b386f91db1352b5d991af6f871d9c6729d6a3bee4e12e76ba23b460609cbbfd9",
+    "upstreamComponentSha256": "3f6fd228eb5fce9eb6758204597520a4d421053dbe5b50ab71fdb817b836d1a2"
+  },
+  "hostPolicyVersion": "3.0.0",
+  "maester300": {
+    "packageVersion": "3.0.0",
+    "packageSha256": "56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10",
+    "templateSha256": "7adac152b617dede727dd268d45a887f13aaa21e410911febe2f09c109b05f22",
+    "projectedModuleSha256Base64": "oymjqI9GGIYcQpJD/QpkxfMMoFkWbqK80csENb23TCk="
   }
 }

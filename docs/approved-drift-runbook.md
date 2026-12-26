@@ -1,6 +1,8 @@
 # Run an approved drift comparison in Azure Automation
 
-The scheduled Maester run excludes MT1060 and ignores inherited drift settings. An approved drift comparison is a separate, unscheduled PowerShell 7.6 job with a reviewed data archive and its own exact job ID. The workflow uses the bundled Maester 2.2.0 comparator. Baseline capture, updates, remediation and permission changes remain outside this workflow.
+The scheduled Maester run excludes native MT.1060 and its instances and ignores inherited drift settings. An approved drift comparison is a separate, unscheduled PowerShell 7.6 job with a reviewed data archive and its own exact job ID. The workflow uses the native Maester 3.0.0 comparator. Baseline capture, updates, remediation and permission changes remain outside this workflow.
+
+The approval, baseline manifest, and current manifest must use schema version `2.0` and include `"maesterVersion": "3.0.0"`. The fresh approval binds both manifest digests and the exact account and validation ID. The job produces native instance IDs `MT.1060.<case>.<1–4>`. The `completed.json` receipt declares Maester 3.0.0 and schema 2.0.
 
 The existing native Automation hold applies. Before using this workflow, confirm the reviewed Azure Automation account, system-assigned principal, private storage account and containers, effective access, exact job identity and rollback scope with the lab owner. The dedicated input container must be private, distinct from the report archive and latest containers, and limited to the approved operator and workload. The workflow does not create containers or grant access.
 

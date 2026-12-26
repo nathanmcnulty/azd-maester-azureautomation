@@ -39,7 +39,7 @@ Describe 'Inert fixture' {
     $second.ManifestSha256 | Should -BeExactly $built.ManifestSha256
     $verified = Read-MaesterCustomPackage $destination $built.ManifestSha256
     $verified.Manifest.Host | Should -BeExactly 'azure-automation'
-    $verified.Manifest.Maester | Should -BeExactly '2.2.0'
+    $verified.Manifest.Maester | Should -BeExactly '3.0.0'
     $verified.Manifest.ArchiveSha256 | Should -BeExactly $built.ArchiveSha256
   }
 
@@ -94,7 +94,8 @@ Describe 'Inert fixture' {
   }
 
   It 'rejects incompatible runtime metadata and a foreign host before discovery' -ForEach @(
-    @{ Key = 'Maester'; Value = '2.3.0' },
+    @{ Key = 'Maester'; Value = '2.2.0' },
+    @{ Key = 'SchemaVersion'; Value = 1 },
     @{ Key = 'Pester'; Value = '5.7.1' },
     @{ Key = 'PowerShellMinimum'; Value = '7.4' },
     @{ Key = 'Host'; Value = 'container-app-job' }
@@ -148,10 +149,13 @@ Describe 'Inert fixture' {
     $inventory = Add-MaesterCustomTests $package $composite
     $inventory['Custom/README.md'] | Should -BeExactly $hash
     Test-Path "$locked/notes.md" | Should -BeTrue
-    $packageCase = @{ ScriptBlockFile = "$composite/Custom/Arithmetic.Tests.ps1"; Id = 'CUSTOM.DEMO.1'; Result = 'Passed' }
+    $packageCase = @{ ScriptBlockFile = "$composite/Custom/Arithmetic.Tests.ps1"; Id = 'CUSTOM.DEMO.1'; Result = 'Passed'; Format = 'Pester'; ErrorRecord = @() }
     $lockedCase = @{ ScriptBlockFile = "$locked/Placeholder.Tests.ps1"; Id = 'LOCKED.1'; Result = 'Passed' }
-    $output = [pscustomobject]@{ Tests = @($lockedCase, $packageCase) }
+    $output = [pscustomobject]@{ CurrentVersion = [version]'3.0.0'; CatalogVersion = '3.0.0'; SchemaVersion = '2.1'; EndOfJson = 'EndOfJson'; Selection = @{ DryRun = $false }; Tests = @($lockedCase, $packageCase) }
     (Get-MaesterCustomEvidence $package @($output) $composite).ExecutedIds | Should -BeExactly 'CUSTOM.DEMO.1'
+    $output.CatalogVersion = '2.2.0'
+    { Get-MaesterCustomEvidence $package @($output) $composite } | Should -Throw '*custom.assessmentInvalid*'
+    $output.CatalogVersion = '3.0.0'
     $lockedCase.Id = 'custom.demo.1'
     { Get-MaesterCustomEvidence $package @($output) $composite } | Should -Throw '*custom.resultInventoryMismatch*'
     $lockedCase.Id = 'CUSTOM.DEMO.EXTRA'

@@ -17,7 +17,7 @@ ARG POWERSHELL_VERSION=7.6.6
 ARG POWERSHELL_SHA256=ddbc4a2d113bbd46d283cfedcbcd117a70caefd7673f41f2b4e0000badf103bc
 ARG CADDY_VERSION=2.11.7
 ARG CADDY_SHA256=727b91701a392de6ebc5027509f548bf39979e5216340d0faed8fa5e69c84f8b
-ARG MAESTER_VERSION=2.2.0
+ARG MAESTER_VERSION=3.0.0
 ARG MAESTER_SHA256
 ARG MAESTER_TEMPLATE_SHA256
 
@@ -27,15 +27,9 @@ RUN apt-get install -y --no-install-recommends ca-certificates curl unzip \
 # Select the exact package/template pair before downloading artifacts.
 # Existing explicit hash arguments are accepted only when they match the selected version.
 RUN set -eu; \
-    case "${MAESTER_VERSION}" in \
-      2.2.0) \
-        package_sha=8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c; \
-        template_sha=a7b8dae3d5932c3096fa98709aaab9e9c1ebbfb83b5519e524b734ec751e3416 ;; \
-      2.3.0) \
-        package_sha=95f720822d04271f5e15f4665bc017111dc72e17b97e5d0525cb4ec2ff5bd0b0; \
-        template_sha=274843aa18e7e3a0637622820eb6c1109b7fa4ad89919abe76816325065eaf4f ;; \
-      *) echo 'Unsupported Maester viewer template version.' >&2; exit 1 ;; \
-    esac; \
+    test "${MAESTER_VERSION}" = 3.0.0; \
+    package_sha=56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10; \
+    template_sha=7adac152b617dede727dd268d45a887f13aaa21e410911febe2f09c109b05f22; \
     if [ "${MAESTER_SHA256-"${package_sha}"}" != "${package_sha}" ]; then \
       echo 'Maester package hash does not match the selected version.' >&2; exit 1; \
     fi; \

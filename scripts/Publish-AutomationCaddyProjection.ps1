@@ -158,6 +158,15 @@ Confirm-PublisherToken $blobToken @('https://storage.azure.com/', 'https://stora
 $storageToken = { $blobToken.Token }.GetNewClosure()
 $component = Join-Path $PSScriptRoot '../viewer/vendor/Azd.MaesterCaddyViewer/scripts/Maester.ViewerProjection.psm1'
 Import-Module $component -ErrorAction Stop
+Import-Module (Join-Path (Split-Path $component -Parent) 'Maester.ViewerContent.psm1') -ErrorAction Stop
+$reportFile = Get-Item -LiteralPath $ReportPath -Force
+$templateFile = Get-Item -LiteralPath $TemplatePath -Force
+if ($reportFile -isnot [IO.FileInfo] -or $reportFile.LinkType -or $reportFile.Length -gt 20MB -or
+    $templateFile -isnot [IO.FileInfo] -or $templateFile.LinkType -or $templateFile.Length -gt 8MB) {
+  throw 'The Maester report or pinned template is not an ordinary bounded file.'
+}
+$templateBytes = [IO.File]::ReadAllBytes($templateFile.FullName)
+$projection = ConvertTo-MaesterViewerReportProjection -ReportBytes ([IO.File]::ReadAllBytes($reportFile.FullName)) -TemplateBytes $templateBytes
 $blobStore = New-MaesterAzureBlobProjectionStore -AccountName $accountName -ContainerName $container -TokenProvider $storageToken
 $store = {
   param($Operation, $Key, $Bytes, $ContentType, $IfMatch, $IfNoneMatch, $MaximumBytes)
@@ -165,8 +174,8 @@ $store = {
   & $blobStore @PSBoundParameters
 }
 $publication = @{
-  HtmlBytes = [IO.File]::ReadAllBytes($ReportPath)
-  TemplateBytes = [IO.File]::ReadAllBytes($TemplatePath)
+  HtmlBytes = $projection.HtmlBytes
+  TemplateBytes = $templateBytes
   TenantId = $tenant
   Environment = $EnvironmentName
   RunId = $RunId.ToString()

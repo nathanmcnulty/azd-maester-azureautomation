@@ -3,6 +3,7 @@ Describe 'Automation Caddy publisher entrypoint' {
     $repo = Split-Path $PSScriptRoot -Parent
     $entrypoint = Join-Path $repo 'scripts/Publish-AutomationCaddyProjection.ps1'
     Import-Module (Join-Path $repo 'viewer/vendor/Azd.MaesterCaddyViewer/scripts/Maester.ViewerProjection.psm1') -ErrorAction Stop
+    Import-Module (Join-Path $repo 'viewer/vendor/Azd.MaesterCaddyViewer/scripts/Maester.ViewerContent.psm1') -ErrorAction Stop
     function Get-AzContext { throw 'Unmocked context read' }
     function Get-AzAccessToken {
       param($ResourceUrl, $TenantId, $DefaultProfile, [switch]$AsSecureString)
@@ -66,6 +67,7 @@ Describe 'Automation Caddy publisher entrypoint' {
       if ($state.DuplicateArmMember -and $data.ContainsKey('identity')) { $json = '{"ID":"bogus",' + $json.Substring(1) }
       [pscustomobject]@{ StatusCode = 200; Content = $json }
     }
+    Mock ConvertTo-MaesterViewerReportProjection { @{ HtmlBytes = $ReportBytes } }
     Mock Assert-MaesterViewerReportProjection -ModuleName Maester.ViewerProjection {}
     Mock New-MaesterAzureBlobProjectionStore {
       $provider = $TokenProvider

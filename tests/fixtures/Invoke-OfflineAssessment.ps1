@@ -85,54 +85,55 @@ function Send-MtMail {
   if ($Mode -ceq 'mail-send-failure') { throw 'SYNTHETIC_RESPONSE_LOST' }
   if ($Mode -ceq 'mail-emitted-error') { Write-Error 'Synthetic continued failure' -ErrorAction Continue }
 }
-function Invoke-Maester {
+function Invoke-AssessmentFixture {
   [CmdletBinding()]
-  param($Path,$OutputFolder,$OutputFolderFileName,[switch]$PassThru,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$SkipVersionCheck,$PesterConfiguration,$MailRecipient,$MailUserId)
+  param($Path,$OutputFolder,$OutputFolderFileName,$Config,$ExcludeTestId,$PesterConfiguration,
+    [switch]$PassThru,[switch]$NonInteractive,[switch]$DisableTelemetry,[switch]$SkipVersionCheck,
+    [switch]$SkipGraphConnect,[switch]$SkipPack)
   $assessmentProbe.Invokes++
   $assessmentProbe.TelemetryDisabled = $DisableTelemetry.IsPresent
-  $assessmentProbe.InlineMail = $PSBoundParameters.ContainsKey('MailRecipient') -or $PSBoundParameters.ContainsKey('MailUserId')
   $assessmentProbe.Drift = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-  if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or $OutputFolderFileName -cne 'assessment') { throw 'OFFLINE_INVOKE_CONTRACT' }
-  if ($PesterConfiguration.TestResult.OutputFormat.Value -cne 'JUnitXml' -or -not $PesterConfiguration.TestResult.Enabled.Value) { throw 'OFFLINE_JUNIT_CONTRACT' }
+  if (-not $PassThru -or -not $NonInteractive -or -not $DisableTelemetry -or -not $SkipPack -or
+      -not $SkipGraphConnect -or $OutputFolderFileName -cne 'assessment' -or 'MT.1060.*' -cnotin $ExcludeTestId -or
+      $PesterConfiguration.TestResult.OutputFormat -cne 'NUnit3') { throw 'OFFLINE_INVOKE_CONTRACT' }
   if ($Mode -eq 'throw') { throw 'PRIVATE_INVOCATION_DIAGNOSTIC' }
-  if ($Mode -eq 'policy') {
-    try { Write-Error -ErrorAction Stop 'Handled assertion diagnostic inside Maester.' }
-    catch {}
-  }
-  if ($Mode -eq 'nonterminating') { Write-Error 'PRIVATE_NONTERMINATING_DIAGNOSTIC' }
-  if ($Mode -eq 'graph-nonterminating') { Write-Error 'Graph workload request forbidden (403).' }
+  if ($Mode -in 'nonterminating','graph-nonterminating') { Write-Error 'PRIVATE_NONTERMINATING_DIAGNOSTIC' -ErrorAction Continue }
   Write-Host 'PRIVATE_INFORMATION_DIAGNOSTIC'
   Write-Warning 'PRIVATE_WARNING_DIAGNOSTIC'
-  $result = New-TestAssessmentResult $Path
   $reportPath = Join-Path $OutputFolder 'assessment.html'
-  $result | Add-Member OutputFiles ([pscustomobject]@{ OutputHtmlFile = $reportPath })
+  $result = [pscustomobject]@{
+    CurrentVersion = [version]'3.0.0'; CatalogVersion='3.0.0'; SchemaVersion='2.1'; EndOfJson='EndOfJson'
+    Selection=@{DryRun=$false}; OutputFiles=@{OutputHtmlFile=$reportPath}
+    Tests=@(
+      [pscustomobject]@{Id='MT.1068';Format='Native';Result='Passed';ErrorRecord=@()}
+      [pscustomobject]@{Id='MT.1069';Format='Native';Result='Failed';ErrorRecord=@()}
+      [pscustomobject]@{Id='MT.1072';Format='Native';Result='Passed';ErrorRecord=@()}
+      [pscustomobject]@{Id='preview';Format='Native';Result='NotRun';ErrorRecord=@()}
+    )
+  }
   if ($Mode -ne 'no-report') { Set-Content $reportPath '<html>private policy findings</html>' }
   if ($Mode -eq 'wrong-report') { $result.OutputFiles.OutputHtmlFile = Join-Path $OutputFolder 'older.html'; Set-Content $result.OutputFiles.OutputHtmlFile '<html>older</html>' }
   if ($Mode -eq 'ambiguous-report') { Set-Content (Join-Path $OutputFolder 'other.html') '<html>another report</html>' }
   if ($Mode -eq 'stale-html-only') { return 'old success text' }
-  if ($Mode -eq 'duplicate-result') { Write-Output $result }
-  if ($Mode -eq 'zero') { $result.Tests=@(); $result.TotalCount=0; $result.PassedCount=0; $result.FailedCount=0; $result.SkippedCount=0; $result.NotRunCount=0 }
-  if ($Mode -eq 'maester-error') { $result.Tests[1].Result='Error'; $result.ErrorCount=1; $result.FailedCount=0 }
-  if ($Mode -in @('runtime-error','mail-runtime-error')) { $result.Tests[1].ErrorRecord=@([pscustomobject]@{ FullyQualifiedErrorId='System.IO.IOException'; Exception='private-runtime-diagnostic' }) }
-  if ($Mode -in @('graph-incomplete', 'graph-nonterminating')) {
-    foreach ($id in 'MT.1106', 'MT.1107', 'MT.1108', 'MT.1109', 'MT.1110') {
-      $result.Tests += [pscustomobject]@{
-        Id = $id
-        Result = 'Failed'
-        ErrorRecord = @([pscustomobject]@{ FullyQualifiedErrorId = 'Microsoft.Graph.PowerShell.Authentication.Cmdlets.InvokeMgGraphRequest'; Exception = 'Forbidden (403)' })
-        ScriptBlockFile = ''
-      }
-    }
-    $result.FailedCount += 5
-    $result.TotalCount += 5
+  if ($Mode -eq 'zero') { $result.Tests=@() }
+  if ($Mode -eq 'maester-error') { $result.Tests[1].Result='Error' }
+  if ($Mode -in 'runtime-error','mail-runtime-error','graph-incomplete') {
+    $result.Tests[1].ErrorRecord=@([pscustomobject]@{ FullyQualifiedErrorId='System.IO.IOException'; Exception='private-runtime-diagnostic' })
   }
+  if ($Mode -eq 'old-result') { $result.CurrentVersion=[version]'2.2.0' }
   if ($Mode -eq 'core-missing') { $result.Tests[0].Id='other' }
-  if ($Mode -ne 'no-junit') {
-    $engineErrors = if ($Mode -eq 'engine-error') { 1 } else { 0 }
-    Set-Content $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"$($result.TotalCount)`" errors=`"$engineErrors`" failures=`"$($result.FailedCount)`" disabled=`"3`" />"
+  if ($Mode -eq 'no-junit') { $result.Tests[2].Format='Pester' }
+  if ($Mode -eq 'engine-error') {
+    Set-Content $PesterConfiguration.TestResult.OutputPath '<test-run><test-suite result="Failed" runstate="NotRunnable"><failure /></test-suite></test-run>'
   }
+  $result | Add-Member TotalCount $result.Tests.Count
+  foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') {
+    $result | Add-Member "${state}Count" @($result.Tests | Where-Object Result -CEQ $state).Count
+  }
+  if ($Mode -eq 'duplicate-result') { Write-Output $result }
   $result
 }
+$global:OfflineAssessmentFixture = ${function:Invoke-AssessmentFixture}.GetNewClosure()
 try {
   $parameters = @{ RequireNoMail = [bool]$RequireNoMail }
   if ($Mode -eq 'explicit-mail') { $parameters.MailRecipient = 'private-recipient@example.invalid' }

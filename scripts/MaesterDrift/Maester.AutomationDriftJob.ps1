@@ -82,8 +82,9 @@ function Invoke-DriftArchiveBlob {
 }
 
 function Invoke-VerifiedAutomationDriftJob {
-    param([hashtable]$Definition, [string]$JobId, [string]$PrivateRoot, [string]$VerifiedModules)
+    param([hashtable]$Definition, [string]$JobId)
     $ErrorActionPreference = 'Stop'
+    if (-not $runtimeGateHeld) { throw 'drift.runtimeGateRequired' }
     $null = Disable-AzContextAutosave -Scope Process
     $null = Connect-AzAccount -Identity -Tenant $Definition.TenantId -Subscription $Definition.SubscriptionId -Scope Process -ErrorAction Stop
     $context = Get-AzContext
@@ -103,7 +104,7 @@ function Invoke-VerifiedAutomationDriftJob {
     $blobRequest = ${function:Invoke-DriftArchiveBlob}
     $claim = {
         param($RequestId,$Digest)
-        $payload = @{ schemaVersion='1.0'; jobId=$JobId; validationId=$RequestId; archiveSha256=$Digest } | ConvertTo-Json -Compress
+        $payload = @{ schemaVersion='2.0'; maesterVersion='3.0.0'; jobId=$JobId; validationId=$RequestId; archiveSha256=$Digest } | ConvertTo-Json -Compress
         $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
         $response = & $blobRequest -Method Put -Definition $Definition -BlobPath "claims/$RequestId.json" -Token $storageToken -Bytes $bytes -ContentType 'application/json'
         if ($response.StatusCode -eq 412) { return $false }
@@ -117,7 +118,7 @@ function Invoke-VerifiedAutomationDriftJob {
             @{ Name='approved-drift.json'; Path=$result.OutputJsonPath; Type='application/json' }
             @{ Name='approved-drift.md'; Path=$result.OutputMarkdownPath; Type='text/markdown' }
             @{ Name='approved-drift-summary.md'; Path=$result.OutputSummaryPath; Type='text/markdown' }
-            @{ Name='pester-junit.xml'; Path=$result.JunitPath; Type='application/xml' }
+            @{ Name='native-junit.xml'; Path=$result.JunitPath; Type='application/xml' }
         )
         foreach ($report in $artifacts) {
             if ((Get-Item -LiteralPath $report.Path).Length -gt 16777216) { throw 'drift.reportSize' }
@@ -125,24 +126,14 @@ function Invoke-VerifiedAutomationDriftJob {
             $response = & $blobRequest -Method Put -Definition $Definition -BlobPath "results/$RequestId/$($report.Name)" -Token $storageToken -Bytes $bytes -ContentType $report.Type
             if ($response.StatusCode -ne 201) { throw 'drift.reportWriteFailed' }
         }
-        $receipt = @{schemaVersion='1.0'; jobId=$JobId; validationId=$RequestId; artifacts=@($artifacts.Name)} | ConvertTo-Json -Compress
+        $receipt = @{schemaVersion='2.0'; maesterVersion='3.0.0'; jobId=$JobId; validationId=$RequestId; artifacts=@($artifacts.Name)} | ConvertTo-Json -Compress
         $response = & $blobRequest -Method Put -Definition $Definition -BlobPath "results/$RequestId/completed.json" -Token $storageToken -Bytes ([Text.Encoding]::UTF8.GetBytes($receipt)) -ContentType 'application/json'
         if ($response.StatusCode -ne 201) { throw 'drift.receiptWriteFailed' }
     }.GetNewClosure()
-    $suite = Join-Path $VerifiedModules 'Maester/2.2.0/maester-tests/Maester/Drift/MT1060Drift.tests.ps1'
-    $testRoot = Join-Path $PrivateRoot 'suite'
-    $null = [IO.Directory]::CreateDirectory($testRoot)
-    $isolatedSuite = Join-Path $testRoot 'MT1060Drift.tests.ps1'
-    Copy-Item -LiteralPath $suite -Destination $isolatedSuite
-    $invocation = @{
-        Path = $testRoot; NonInteractive = $true; SkipGraphConnect = $true
-        DisableTelemetry = $true; SkipVersionCheck = $true
-        PesterConfiguration = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
-    }
     $parameters = @{
         ArchiveBytes = $blobResponse.Content; ExpectedArchiveSha256 = $Definition.ArchiveSha256; ExpectedApprovalSha256 = $Definition.ApprovalSha256
         ValidationId = $Definition.ValidationId; AutomationAccountResourceId = $Definition.AccountId; EnvironmentName = $Definition.Environment
-        TestsPath = $testRoot; SuitePath = $isolatedSuite; MaesterInvokeParameters = $invocation; Claim = $claim; Publish = $publish
+        Claim = $claim; Publish = $publish
     }
     Invoke-AutomationDriftAssessment @parameters
 }

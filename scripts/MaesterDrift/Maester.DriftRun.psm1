@@ -1,8 +1,6 @@
 #Requires -Version 7.6
 Set-StrictMode -Version Latest
 
-Set-Variable -Name LockedDriftSuiteSha256 -Option ReadOnly -Scope Script -Value '4284b8a66d98ea82c3f3d6554f03188ab8dcf5cb6e72f11aec8538e08d5d3096'
-
 function New-DriftSafeError {
     param([Parameter(Mandatory)][string]$Code)
     [InvalidOperationException]::new($Code)
@@ -119,116 +117,63 @@ function Assert-MaesterDriftTenantContext {
     }
 }
 
-function Assert-MaesterDriftSuite {
-    param([Parameter(Mandatory)][string]$SuitePath)
-    $fullPath = [IO.Path]::GetFullPath($SuitePath)
-    if (-not [IO.File]::Exists($fullPath) -or [IO.Path]::GetFileName($fullPath) -cne 'MT1060Drift.tests.ps1') {
-        throw (New-DriftSafeError 'drift.suiteMissing')
-    }
-    $hash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-    if ($hash -cne $script:LockedDriftSuiteSha256) { throw (New-DriftSafeError 'drift.suiteHashMismatch') }
-    $fullPath
-}
-
-function Read-DriftJunitCounts {
-    param([Parameter(Mandatory)][string]$Path)
-    if (-not [IO.File]::Exists($Path) -or (Get-Item -LiteralPath $Path -Force).Length -eq 0) { throw (New-DriftSafeError 'drift.junitMissing') }
-    $settings = [Xml.XmlReaderSettings]::new()
-    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-    $settings.XmlResolver = $null
-    $settings.MaxCharactersInDocument = 4194304
-    $reader = $null
-    try {
-        $reader = [Xml.XmlReader]::Create($Path, $settings)
-        $document = [Xml.XmlDocument]::new()
-        $document.XmlResolver = $null
-        $document.Load($reader)
-        $root = $document.DocumentElement
-        # JUnit has a "name" attribute: bypass PowerShell's XML property adapter.
-        if ($null -eq $root -or $root.get_Name() -cne 'testsuites') { throw (New-DriftSafeError 'drift.junitInvalid') }
-        $counts = @{}
-        foreach ($name in 'tests','errors','failures','disabled') {
-            $number = 0
-            $value = $root.GetAttribute($name)
-            if ($value -cnotmatch '\A(?:0|[1-9][0-9]*)\z' -or -not [int]::TryParse($value, [ref]$number)) {
-                throw (New-DriftSafeError 'drift.junitInvalid')
-            }
-            $counts[$name] = $number
-        }
-        $counts
-    }
-    catch [InvalidOperationException] { throw }
-    catch { throw (New-DriftSafeError 'drift.junitInvalid') }
-    finally { if ($null -ne $reader) { $reader.Dispose() } }
-}
-
 function Assert-MaesterDriftResults {
     param(
         [Parameter(Mandatory)]$MaesterResult,
-        [Parameter(Mandatory)]$Receipt,
-        [Parameter(Mandatory)][string]$SuitePath,
-        [Parameter(Mandatory)][string]$JunitPath
+        [Parameter(Mandatory)]$Receipt
     )
-    $junit = Read-DriftJunitCounts -Path $JunitPath
-    if ($junit.errors -ne 0) { throw (New-DriftSafeError 'drift.junitErrors') }
     $tests = @($MaesterResult.Tests)
-    if ([string]$MaesterResult.CurrentVersion -cne '2.2.0' -or
-        $MaesterResult.EndOfJson -cne 'EndOfJson' -or
-        $MaesterResult.TotalCount -ne $tests.Count -or $MaesterResult.ErrorCount -ne 0) {
+    if ([string]$MaesterResult.CurrentVersion -cne '3.0.0' -or $MaesterResult.CatalogVersion -cne '3.0.0' -or
+        $MaesterResult.SchemaVersion -cne '2.1' -or $MaesterResult.EndOfJson -cne 'EndOfJson' -or
+        $MaesterResult.Selection.DryRun -ne $false -or @($MaesterResult.Selection.UnknownIds).Count -or
+        $MaesterResult.ErrorCount -ne 0 -or $MaesterResult.TotalCount -ne $tests.Count) {
+        throw (New-DriftSafeError 'drift.assessmentOutputInvalid')
+    }
+    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($caseId in $Receipt.CaseIds) {
+        foreach ($suffix in 1..4) { [void]$expected.Add("MT.1060.$caseId.$suffix") }
+    }
+    if ($Receipt.CaseCount -lt 1 -or $expected.Count -ne 4 * $Receipt.CaseCount) {
         throw (New-DriftSafeError 'drift.resultAccounting')
     }
-    $counts = @{ Passed = 0; Failed = 0; Skipped = 0; NotRun = 0; Investigate = 0 }
+    $passed = 0
+    $failed = 0
+    $notRun = 0
     foreach ($test in $tests) {
-        if ($null -eq $test -or $test.Result -isnot [string] -or
-            $test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate') -or
-            -not $test.PSObject.Properties['ErrorRecord']) { throw (New-DriftSafeError 'drift.resultAccounting') }
-        $counts[$test.Result]++
-        $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
-        $allowed = switch -CaseSensitive ($test.Result) {
-            'Failed' { 'PesterAssertionFailed' }
-            'Skipped' { 'PesterTestSkipped' }
-            'Investigate' { 'PesterAssertionFailed'; 'PesterTestSkipped'; 'PesterTestInconclusive' }
-        }
-        if (($test.Result -ceq 'Failed' -and -not $records.Count) -or
-            @($records | Where-Object { $_.FullyQualifiedErrorId -cnotin $allowed }).Count) {
-            throw (New-DriftSafeError 'drift.assessmentExecutionFailed')
-        }
-    }
-    foreach ($state in $counts.Keys) {
-        if ($MaesterResult.($state + 'Count') -ne $counts[$state]) { throw (New-DriftSafeError 'drift.resultAccounting') }
-    }
-    $investigateFailures = $junit.failures - $counts.Failed
-    $investigateDisabled = $junit.disabled - $counts.Skipped - $counts.NotRun
-    if ($junit.tests -ne $tests.Count -or $investigateFailures -lt 0 -or $investigateDisabled -lt 0 -or
-        ($investigateFailures + $investigateDisabled) -gt $counts.Investigate -or
-        ([long]$junit.failures + $junit.disabled) -gt $junit.tests) { throw (New-DriftSafeError 'drift.junitCountMismatch') }
-    $expectedCount = 4 * [int]$Receipt.CaseCount
-    $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($caseId in @($Receipt.CaseIds)) {
-        foreach ($suffix in 1..4) { [void]$expected.Add("MT1060.$caseId.$suffix") }
-    }
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $suiteFullPath = [IO.Path]::GetFullPath($SuitePath)
-    $suiteTests = @()
-    foreach ($test in $tests) {
-        if ($null -eq $test -or $test.Id -isnot [string]) { throw (New-DriftSafeError 'drift.resultAccounting') }
-        $testPath = if ($test.ScriptBlockFile) { [IO.Path]::GetFullPath([string]$test.ScriptBlockFile) } else { $null }
-        $isSuitePath = $testPath -and [string]::Equals($testPath, $suiteFullPath, $(if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }))
-        $isDriftId = $test.Id.StartsWith('MT1060.', [StringComparison]::Ordinal)
-        if ($isDriftId -or $isSuitePath) {
-            if (-not $isSuitePath -or -not $isDriftId -or -not $expected.Contains($test.Id) -or -not $seen.Add($test.Id)) { throw (New-DriftSafeError 'drift.resultAccounting') }
-            if ($test.Id.EndsWith('.4', [StringComparison]::Ordinal) -and $test.Result -ceq 'Failed' -and
-                $test.PSObject.Properties['ResultDetail'] -and
-                [string]$test.ResultDetail.TestResult -cmatch '(?m)^\|\s*`+\s*\|\s*ComparisonError\s*\|') {
-                throw (New-DriftSafeError 'drift.comparisonError')
+        if ($test.Format -ceq 'Pester') { throw (New-DriftSafeError 'drift.resultAccounting') }
+        if ($test.Result -ceq 'NotRun') {
+            if ($test.ParentId -ceq 'MT.1060' -or $test.Id -clike 'MT.1060.*') {
+                throw (New-DriftSafeError 'drift.resultAccounting')
             }
-            $suiteTests += $test
-            $allowed = if ($test.Id -match '\.[34]\z') { @('Passed','Failed') } else { @('Passed') }
-            if ($test.Result -isnot [string] -or -not (@($allowed | Where-Object { [string]::Equals($_, $test.Result, [StringComparison]::Ordinal) }).Count -eq 1)) { throw (New-DriftSafeError 'drift.resultAccounting') }
+            $notRun++
+            continue
         }
+        if ($test.Format -cne 'Native' -or $test.Source -cne 'Maester' -or
+            $test.ParentId -cne 'MT.1060' -or $test.InstanceId -cne $test.Id -or
+            $test.ScriptBlockFile -cne 'tests/maester/drift/Test.MT.1060.ps1' -or
+            -not $expected.Remove($test.Id) -or @($test.ErrorRecord | Where-Object { $null -ne $_ }).Count) {
+            throw (New-DriftSafeError 'drift.resultAccounting')
+        }
+        $detail = $test.ResultDetail
+        if ($null -eq $detail -or $detail.TestResult -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($detail.TestResult) -or $detail.TestSkipped -or $detail.SkippedReason) {
+            throw (New-DriftSafeError 'drift.resultAccounting')
+        }
+        if ($test.Result -ceq 'Passed') { $passed++ }
+        elseif ($test.Result -ceq 'Failed' -and $test.Id -cmatch '\.[34]\z') {
+            # The native comparator represents a caught exception as a failed
+            # .4 comparison. Its reason column distinguishes it from policy drift.
+            if ($detail.TestResult -cmatch '(?m)^\| `` \| ComparisonError \| `N/A` \| `N/A` \|') {
+                throw (New-DriftSafeError 'drift.comparisonExecutionError')
+            }
+            $failed++
+        }
+        else { throw (New-DriftSafeError 'drift.resultAccounting') }
     }
-    if ($Receipt.CaseCount -lt 1 -or $suiteTests.Count -ne $expectedCount -or $seen.Count -ne $expected.Count) { throw (New-DriftSafeError 'drift.resultAccounting') }
-    $MaesterResult
+    if ($expected.Count -or $passed -ne $MaesterResult.PassedCount -or $failed -ne $MaesterResult.FailedCount -or
+        $notRun -ne $MaesterResult.NotRunCount -or $MaesterResult.SkippedCount -ne 0 -or $MaesterResult.InvestigateCount -ne 0) {
+        throw (New-DriftSafeError 'drift.resultAccounting')
+    }
 }
 
 function Invoke-MaesterApprovedDrift {
@@ -236,56 +181,75 @@ function Invoke-MaesterApprovedDrift {
     param(
         [Parameter(Mandatory)]$Receipt,
         [Parameter(Mandatory)][string]$RunRoot,
-        [Parameter(Mandatory)][string]$OutputParent,
-        [Parameter(Mandatory)][string]$TestsPath,
-        [Parameter(Mandatory)][string]$SuitePath,
-        [Parameter(Mandatory)][hashtable]$MaesterInvokeParameters
+        [Parameter(Mandatory)][string]$OutputParent
     )
     $expectedStageParent = Join-Path (Get-DriftFullPath $RunRoot) 'staging'
-    $junitPath = Join-Path $OutputParent 'pester-junit.xml'
-    $result = $null
+    $stagePattern = '^maester-drift-[0-9a-f]{32}\z'
+    if (-not (Test-DriftOwnedChildPath -Path $Receipt.StageRoot -Parent $expectedStageParent -LeafPattern $stagePattern)) {
+        throw (New-DriftSafeError 'drift.stageScope')
+    }
+    $junitPath = Join-Path $OutputParent 'native-junit.xml'
+    $rawPath = Join-Path $OutputParent 'pester-engine.nunit3.xml'
+    $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
     $invokeError = $null
     try {
-        if (-not (Test-DriftOwnedChildPath -Path $OutputParent -Parent $RunRoot -LeafPattern '^output\z')) { throw (New-DriftSafeError 'drift.outputScope') }
-        $testsFullPath = Get-DriftFullPath $TestsPath
-        $suiteFullPath = Get-DriftFullPath $SuitePath
-        $scopePrefix = $testsFullPath.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-        $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-        if (-not $suiteFullPath.StartsWith($scopePrefix, $comparison)) { throw (New-DriftSafeError 'drift.suiteScope') }
-        if (-not (Test-DriftOwnedChildPath -Path $Receipt.StageRoot -Parent $expectedStageParent -LeafPattern '^maester-drift-[0-9a-f]{32}\z')) { throw (New-DriftSafeError 'drift.stageScope') }
-        $suite = Assert-MaesterDriftSuite -SuitePath $SuitePath
-        $MaesterInvokeParameters['DriftRoot'] = $Receipt.StageRoot
-        $MaesterInvokeParameters['PassThru'] = $true
-        $MaesterInvokeParameters['OutputFolder'] = $OutputParent
-        $MaesterInvokeParameters['OutputFolderFileName'] = 'approved-drift'
-        $config = $MaesterInvokeParameters['PesterConfiguration']
-        $config.Run.ExcludePath = @()
-        $config.Run.PassThru = $true
-        $config.TestResult.Enabled = $true
-        $config.TestResult.OutputFormat = 'JUnitXml'
-        $config.TestResult.OutputPath = $junitPath
-        $config.TestResult.OutputEncoding = 'UTF8'
-        $config.TestResult.TestSuiteName = 'MaesterApprovedDrift'
-        if (Test-Path -LiteralPath $junitPath) { throw (New-DriftSafeError 'drift.outputAlreadyExists') }
-        $output = @(Invoke-Maester @MaesterInvokeParameters -ErrorAction Continue 2>&1)
-        if ($output.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
-            throw (New-DriftSafeError 'drift.assessmentExecutionFailed')
+        if (-not (Test-DriftOwnedChildPath -Path $OutputParent -Parent $RunRoot -LeafPattern '^output\z')) {
+            throw (New-DriftSafeError 'drift.outputScope')
         }
-        $assessments = @($output | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
-        if ($assessments.Count -ne 1) { throw (New-DriftSafeError 'drift.resultAccounting') }
-        $result = Assert-MaesterDriftResults -MaesterResult $assessments[0] -Receipt $Receipt -SuitePath $suite -JunitPath $junitPath
-        foreach ($reportName in @('approved-drift.html', 'approved-drift.json', 'approved-drift.md', 'approved-drift-summary.md')) {
-            $reportPath = Join-Path $OutputParent $reportName
-            if (-not [IO.File]::Exists($reportPath) -or (Get-Item -LiteralPath $reportPath -Force).Length -eq 0) {
-                throw (New-DriftSafeError 'drift.reportMissing')
+        $outputDirectory = Get-Item -LiteralPath $OutputParent -Force -ErrorAction Stop
+        if ($outputDirectory -isnot [IO.DirectoryInfo] -or $outputDirectory.LinkType -or
+            (Get-ChildItem -LiteralPath $outputDirectory.FullName -Force | Select-Object -First 1)) {
+            throw (New-DriftSafeError 'drift.outputNotFresh')
+        }
+        $stage = Get-Item -LiteralPath $Receipt.StageRoot -Force -ErrorAction Stop
+        if ($stage -isnot [IO.DirectoryInfo] -or $stage.LinkType) { throw (New-DriftSafeError 'drift.stageScope') }
+        if ([datetimeoffset]::UtcNow -gt $Receipt.ExpiresAt) { throw (New-DriftSafeError 'drift.inputFreshness') }
+        $maester = (Get-Command Maester\Invoke-Maester -ErrorAction Stop).Module
+        if ($maester.Version -ne [version]'3.0.0') { throw (New-DriftSafeError 'drift.runtimeMismatch') }
+        $emptySuite = (New-Item -ItemType Directory -Path (Join-Path $OutputParent 'no-custom-tests')).FullName
+        $parameters = @{
+            Path = $emptySuite; Config = @{}; TestId = 'MT.1060'; DriftRoot = $stage.FullName
+            OutputFolder = $outputDirectory.FullName; OutputFolderFileName = 'approved-drift'
+            SkipPack = $true; NonInteractive = $true; SkipGraphConnect = $true
+            DisableTelemetry = $true; SkipVersionCheck = $true; PassThru = $true
+            PesterConfiguration = @{ TestResult = @{ Enabled = $true; OutputFormat = 'NUnit3'; OutputPath = $rawPath } }
+            ErrorAction = 'Continue'
+        }
+        $output = @(Maester\Invoke-Maester @parameters 2>&1)
+        if ($output.Count -ne 1 -or $null -eq $output[0] -or $output[0] -is [Management.Automation.ErrorRecord] -or
+            (Test-Path -LiteralPath $rawPath)) {
+            # Native drift should never start Pester. Any raw evidence is an unexpected execution.
+            throw (New-DriftSafeError 'drift.assessmentOutputInvalid')
+        }
+        $result = $output[0]
+        Assert-MaesterDriftResults -MaesterResult $result -Receipt $Receipt
+        & $maester {
+            param($Result, $Path)
+            Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+        } $result $junitPath
+        $reports = [ordered]@{
+            OutputHtmlPath = 'approved-drift.html'
+            OutputJsonPath = 'approved-drift.json'
+            OutputMarkdownPath = 'approved-drift.md'
+            OutputSummaryPath = 'approved-drift-summary.md'
+            JunitPath = 'native-junit.xml'
+        }
+        foreach ($key in @($reports.Keys)) {
+            $report = Get-Item -LiteralPath (Join-Path $OutputParent $reports[$key]) -Force -ErrorAction Stop
+            if ($report -isnot [IO.FileInfo] -or $report.LinkType -or !$report.Length) {
+                throw (New-DriftSafeError 'drift.reportInvalid')
             }
+            $reports[$key] = $report.FullName
         }
+        $reports.Result = $result
     }
     catch {
         $invokeError = $_.Exception
     }
     finally {
-        try { Remove-DriftOwnedDirectory -Path $Receipt.StageRoot -Parent $expectedStageParent -LeafPattern '^maester-drift-[0-9a-f]{32}\z' }
+        $restore = if ($null -eq $previousDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
+        [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restore, 'Process')
+        try { Remove-DriftOwnedDirectory -Path $Receipt.StageRoot -Parent $expectedStageParent -LeafPattern $stagePattern }
         catch {
             $cleanup = New-DriftSafeError 'drift.stagingCleanupFailed'
             $cleanup.Data['StageRoot'] = [IO.Path]::GetFullPath($Receipt.StageRoot)
@@ -298,7 +262,7 @@ function Invoke-MaesterApprovedDrift {
         $failure.Data['InvocationException'] = $invokeError
         throw $failure
     }
-    [pscustomobject]@{ Result=$result; OutputHtmlPath=(Join-Path $OutputParent 'approved-drift.html'); OutputJsonPath=(Join-Path $OutputParent 'approved-drift.json'); OutputMarkdownPath=(Join-Path $OutputParent 'approved-drift.md'); OutputSummaryPath=(Join-Path $OutputParent 'approved-drift-summary.md'); JunitPath=$junitPath }
+    [pscustomobject]$reports
 }
 
-Export-ModuleMember -Function New-MaesterDriftRunRoot, Assert-MaesterDriftTenantContext, Assert-MaesterDriftSuite, Assert-MaesterDriftResults, Invoke-MaesterApprovedDrift, Remove-DriftOwnedDirectory
+Export-ModuleMember -Function New-MaesterDriftRunRoot, Assert-MaesterDriftTenantContext, Assert-MaesterDriftResults, Invoke-MaesterApprovedDrift, Remove-DriftOwnedDirectory

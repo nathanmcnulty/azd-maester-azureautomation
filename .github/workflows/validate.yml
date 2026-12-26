@@ -78,26 +78,26 @@ jobs:
                 throw "Every offline predown case must run and pass."
               }
             ' "$pester_path"
-      - name: Verify Automation runbook paths with locked Maester 2.2.0
+      - name: Verify approved jobs and report projection with locked Maester 3.0.0
         run: |
-          $scratch = [IO.Directory]::CreateTempSubdirectory('automation-drift-fixture-').FullName
+          $scratch = [IO.Directory]::CreateTempSubdirectory('automation-maester3-fixture-').FullName
           try {
-            foreach ($pin in @{ 'Maester'='2.2.0'; 'Az.Accounts'='5.5.5'; 'Pester'='6.3.0'; 'Microsoft.Graph.Authentication'='2.42.0' }.GetEnumerator()) {
+            foreach ($pin in @{ 'Maester'='3.0.0'; 'Az.Accounts'='5.5.5'; 'Pester'='6.3.0'; 'Microsoft.Graph.Authentication'='2.42.0' }.GetEnumerator()) {
               $archive = Join-Path $scratch "$($pin.Key).$($pin.Value).nupkg"
               Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$($pin.Key)/$($pin.Value)" -OutFile $archive
             }
-            $package = Join-Path $scratch 'Maester.2.2.0.nupkg'
-            if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C') {
-              throw 'Maester fixture archive differs from the retained runbook lock.'
+            $package = Join-Path $scratch 'Maester.3.0.0.nupkg'
+            if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10') {
+              throw 'Maester fixture archive differs from the runbook lock.'
             }
             $modules = Join-Path $scratch 'Maester'
             [IO.Compression.ZipFile]::ExtractToDirectory($package, $modules)
-            & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest (Join-Path $modules 'Maester.psd1') -PackageCache $scratch
-            # Use fresh processes so the drift fixture's SDK resolver cannot affect the read and mail controls.
-            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch
-            if ($LASTEXITCODE -ne 0) { throw 'Locked assessment read and discovery validation failed.' }
-            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationLockedReadCompatibility.ps1 -PackageDirectory $scratch -ConfiguredMail
-            if ($LASTEXITCODE -ne 0) { throw 'Locked assessment mail validation failed.' }
+            $manifest = Join-Path $modules 'Maester.psd1'
+            & ./tests/Invoke-AutomationApprovedDriftCompatibility.ps1 -MaesterManifest $manifest -PackageCache $scratch
+            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationCustomPackageCompatibility.ps1 -ModulePackageDirectory $scratch
+            if ($LASTEXITCODE -ne 0) { throw 'Approved custom package validation failed.' }
+            pwsh -NoLogo -NoProfile -NonInteractive -File ./tests/Invoke-AutomationCaddyCompatibility.ps1 -MaesterManifest $manifest
+            if ($LASTEXITCODE -ne 0) { throw 'Caddy report projection validation failed.' }
           }
           finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell

@@ -63,7 +63,7 @@
         {
           "source": "components/viewer/maester-caddy-viewer/content-policy-sources.json",
           "target": "viewer/vendor/Azd.MaesterCaddyViewer/content-policy-sources.json",
-          "sha256": "ff654e9e48125c90a5b6874f14ddb93152f05f7a4de53de3eead272a02e2af67"
+          "sha256": "a04eb94890dec27a3610a8d5fc15b8308da8e1a98d3c016acef6b0460964ea4c"
         },
         {
           "source": "components/viewer/maester-caddy-viewer/infra/modules/maester-viewer-auth.bicep",
@@ -78,7 +78,7 @@
         {
           "source": "components/viewer/maester-caddy-viewer/scripts/Maester.ViewerContent.psm1",
           "target": "viewer/vendor/Azd.MaesterCaddyViewer/scripts/Maester.ViewerContent.psm1",
-          "sha256": "ce4eb9c5d95b190b03e6912beb50fffe1da7e20cbace8b535151dd15592a3713"
+          "sha256": "282a87ff709a0e4897498064434c2277700d7ec065ef3cc74a5c7d795b715b06"
         },
         {
           "source": "components/viewer/maester-caddy-viewer/scripts/Maester.ViewerIdentity.psm1",
@@ -108,7 +108,7 @@
         {
           "source": "components/viewer/maester-caddy-viewer/viewer/Dockerfile",
           "target": "viewer/vendor/Azd.MaesterCaddyViewer/viewer/Dockerfile",
-          "sha256": "3f6fd228eb5fce9eb6758204597520a4d421053dbe5b50ab71fdb817b836d1a2"
+          "sha256": "b386f91db1352b5d991af6f871d9c6729d6a3bee4e12e76ba23b460609cbbfd9"
         },
         {
           "source": "components/viewer/maester-caddy-viewer/viewer/debian-inrelease.sha256",
