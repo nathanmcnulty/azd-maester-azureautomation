@@ -19,7 +19,7 @@ Describe 'Manual Maester 3.0 through the maintained validation entry point' {
   }
 
   BeforeEach {
-    $state = @{ Tenant = $tenant; Runtime = 'PowerShell-76-Maester-300'; Published = $source; Executed = $source; Status = 'Completed'; Job = ''; Writes = @(); Fault = '' }
+    $state = @{ Tenant = $tenant; Runtime = 'PowerShell-76-Maester-300'; Published = $source; Executed = $source; Status = 'Completed'; Job = ''; Writes = @(); Fault = ''; Mutation = '' }
     $global:maesterTrialMock = @{ Subscription = $subscription; Tenant = $tenant; State = $state }
     function global:az {
       $global:LASTEXITCODE = 0
@@ -68,6 +68,56 @@ Describe 'Manual Maester 3.0 through the maintained validation entry point' {
             }
             Publication = @{ Archive = 'Disabled'; ArchiveBlobName = ''; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
           }
+          # The locked catalog also contributes 902 unselected NotRun rows.
+          # Per-workload SkippedCount includes these, unlike Counts.SkippedCount.
+          $a = $receipt.Assessment
+          $c = $a.Counts
+          $entra = $a.Workloads.Entra
+          $entra.CompletedIds = $ids.Clone()
+          $c.TotalCount = 914
+          $c.NotRunCount = 902
+          $a.SkipReasons = @{ NotSelected = 901; ExcludedById = 1 }
+          $entra.SkippedCount = 357
+          $entra.SkipReasons = @{ NotSelected = 357 }
+          foreach ($pair in @{Other=341; Exchange=159; Teams=23; Azure=21}.GetEnumerator()) {
+            $a.Workloads[$pair.Key] = @{
+              Enabled = $false; Connected = $false; CompletedCount = 0; CompletedIds = @()
+              SkippedCount = $pair.Value; SkipReasons = @{ NotSelected = $pair.Value }
+            }
+          }
+          $a.Workloads.Other.SkippedCount++
+          $a.Workloads.Other.SkipReasons.ExcludedById = 1
+          switch ($state.Mutation) {
+            'selected-skip' {
+              $receipt.Selection.SkippedTestIds = @('MT.1001')
+              $c.FailedCount--
+              $c.SkippedCount++
+              $entra.CompletedCount--
+              $entra.CompletedIds = @($ids | Where-Object { $_ -cne 'MT.1001' })
+              $entra.SkippedCount++
+              $entra.SkipReasons.LicenseNotFound = 1
+              $a.SkipReasons.LicenseNotFound = 1
+            }
+            'investigate' { $c.FailedCount--; $c.InvestigateCount++ }
+            'unclassified-notrun' { $c.TotalCount++; $c.NotRunCount++ }
+            'reason-disagreement' { $a.SkipReasons.NotSelected--; $a.SkipReasons.ExcludedById++ }
+            'workload-disagreement' { $entra.SkippedCount++ }
+            'disguised-skip' {
+              $a.SkipReasons.NotSelected--; $a.SkipReasons.LicenseNotFound = 1
+              $entra.SkipReasons.NotSelected--; $entra.SkipReasons.LicenseNotFound = 1
+            }
+            'wrong-job' { $receipt.RequestedJobId = $other }
+            'missing-id' { $receipt.Selection.SelectedTestIds = $ids[1..11] }
+            'case-selected' { $receipt.Selection.SelectedTestIds[2] = 'mt.1001' }
+            'case-completed' { $entra.CompletedIds[2] = 'mt.1001' }
+            'duplicate-completed' { $entra.CompletedIds[2] = $ids[3] }
+            'missing-completed' { $entra.CompletedIds = $ids[1..11] }
+            'extra-completed' { $entra.CompletedIds += 'MT.1001' }
+            'wrong-count' { $entra.CompletedCount-- }
+            'extra-pass' { $c.TotalCount++; $c.PassedCount++ }
+            'extra-skip' { $c.TotalCount++; $c.SkippedCount++ }
+            'unexpected-workload' { $a.Workloads.Other.CompletedIds = @('MT.1001'); $a.Workloads.Other.CompletedCount++ }
+          }
           if ($state.Fault -eq 'published') { $receipt.Publication.Latest = 'Published' }
           return [pscustomobject]@{ Content = ('MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 10 -Compress)); Headers = @{'Content-Type'='text/plain'} }
         }
@@ -95,9 +145,61 @@ Describe 'Manual Maester 3.0 through the maintained validation entry point' {
     $result = & $validator @target -ManualMaester300Trial -PassThru
     $result.Evidence.Scope | Should -BeExactly 'MinimalEntra'
     $result.Evidence.Receipt.Assessment.Counts.FailedCount | Should -Be 1
+    $result.Evidence.Receipt.Assessment.Counts.NotRunCount | Should -Be 902
+    $result.Evidence.Receipt.Assessment.Counts.SkippedCount | Should -Be 0
+    $result.Evidence.Receipt.Assessment.Workloads.Entra.CompletedIds.Count | Should -Be 12
     $state.Fault = 'published'
     { & $validator @target -ManualMaester300Trial } | Should -Throw '*unexpectedPublicationOrScope*'
   }
+  It 'rejects <Mutation> through the manual job validator' -ForEach @(
+    @{ Mutation='selected-skip'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='investigate'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='unclassified-notrun'; Reason='minimalNotRunMismatch' }
+    @{ Mutation='reason-disagreement'; Reason='minimalNotRunMismatch' }
+    @{ Mutation='workload-disagreement'; Reason='minimalNotRunMismatch' }
+    @{ Mutation='disguised-skip'; Reason='minimalNotRunMismatch' }
+    @{ Mutation='wrong-job'; Reason='jobId' }
+    @{ Mutation='missing-id'; Reason='minimalSelectionMismatch' }
+    @{ Mutation='case-selected'; Reason='minimalSelectionMismatch' }
+    @{ Mutation='case-completed'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='duplicate-completed'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='missing-completed'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='extra-completed'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='wrong-count'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='extra-pass'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='extra-skip'; Reason='minimalExecutionMismatch' }
+    @{ Mutation='unexpected-workload'; Reason='minimalWorkloadMismatch' }
+  ) {
+    $state.Fault = 'assessment'
+    $state.Mutation = $Mutation
+    { & $validator @target -ManualMaester300Trial } | Should -Throw "*jobEvidenceInvalidOrMismatched*$Reason*"
+    $state.Writes.Count | Should -Be 1
+  }
+
+  It 'loads the exact Nuget.psd1 member of the locked NuGet version and still rejects altered bytes' {
+    $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
+    $loader = $ast.Find({ param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Import-LockedRuntimeModule'
+    }, $true)
+    . ([scriptblock]::Create($loader.Extent.Text))
+    $folder = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'member')
+    Set-Content -LiteralPath (Join-Path $folder 'Nuget.psd1') -Value '@{ModuleVersion="1.3.3"}'
+    $package = Join-Path $TestDrive 'NuGet.1.3.3.nupkg'
+    [IO.Compression.ZipFile]::CreateFromDirectory($folder.FullName, $package)
+    $lock = @{ NuGet = @{ Version = '1.3.3'; Sha256 = (Get-FileHash -LiteralPath $package).Hash } }
+    $installed = Join-Path $TestDrive 'installed'
+    try {
+      Import-LockedRuntimeModule NuGet $lock $installed $TestDrive
+      $manifest = Join-Path $installed 'NuGet/1.3.3/Nuget.psd1'
+      (Get-Module NuGet | Where-Object Path -CEQ $manifest).Name | Should -BeExactly 'Nuget'
+      Add-Content -LiteralPath $package -Value 'changed'
+      { Import-LockedRuntimeModule NuGet $lock $installed $TestDrive } | Should -Throw '*failed SHA-256 verification*'
+    }
+    finally {
+      Get-Module NuGet | Where-Object ModuleBase -EQ (Join-Path $installed 'NuGet/1.3.3') | Remove-Module -Force
+    }
+  }
+
   It 'requires manual opt-in and refuses a conflicting ordinary runbook name' {
     { & $validator @target -RunbookName 'MaEsTeR-300-Manual-Trial' } | Should -Throw '*explicitManualOptInRequired*'
     { & $validator @target -ManualMaester300Trial -RunbookName 'maester-runbook' } | Should -Throw '*conflictingOptions*'

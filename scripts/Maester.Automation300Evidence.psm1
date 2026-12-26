@@ -125,7 +125,7 @@ function Assert-ReceiptSelection {
   if ($null -eq $ExpectedIds) { $ExpectedIds = @() }
   if ($null -eq $ExpectedTags) { $ExpectedTags = @() }
   Assert-EvidenceObject $Selection @('Mode', 'RequestedTestIds', 'RequestedTags', 'SelectedTestIds', 'SkippedTestIds')
-  if ($Selection.Mode -cnotin @('MinimalEntra', 'ExplicitSelectors', 'BuiltIn')) { throw 'selectionMode' }
+  if ($Selection.Mode -isnot [string] -or $Selection.Mode -cnotin @('MinimalEntra', 'ExplicitSelectors', 'BuiltIn')) { throw 'selectionMode' }
   if ($ExpectedMode -and $Selection.Mode -cne $ExpectedMode) { throw 'selectionModeMismatch' }
   foreach ($property in @('RequestedTestIds', 'RequestedTags', 'SelectedTestIds', 'SkippedTestIds')) {
     $values = $Selection[$property]
@@ -145,23 +145,42 @@ function Assert-ReceiptSelection {
   if (($Selection.Mode -ceq 'ExplicitSelectors') -ne $requested) { throw 'selectionModeMismatch' }
   $completedCount = (Get-EvidenceCount $Assessment.Counts.PassedCount) + (Get-EvidenceCount $Assessment.Counts.FailedCount) + (Get-EvidenceCount $Assessment.Counts.InvestigateCount)
   if ($Selection.Mode -ceq 'MinimalEntra') {
-    if (-not $MinimalContract -or
-        $Selection.SelectedTestIds.Count -ne $MinimalContract.TestIds.Count -or
-        @(Compare-Object -ReferenceObject @($MinimalContract.TestIds | Sort-Object) -DifferenceObject @($Selection.SelectedTestIds | Sort-Object)).Count) {
+    # This dedicated manual trial has exactly twelve native singleton IDs.
+    # Check both raw arrays before any case folding or deduplication.
+    if (-not $MinimalContract -or $MinimalContract.TestIds.Count -ne 12) { throw 'minimalSelectionMismatch' }
+    $expected = [Collections.Generic.HashSet[string]]::new([string[]]$MinimalContract.TestIds, [StringComparer]::Ordinal)
+    if ($expected.Count -ne 12 -or $Selection.SelectedTestIds.Count -ne 12 -or
+        -not $expected.SetEquals([string[]]$Selection.SelectedTestIds)) {
       throw 'minimalSelectionMismatch'
     }
-    $entailed = @($CompletedIds) + @($Selection.SkippedTestIds)
-    if ($CompletedIds.Count -ne $completedCount -or
-        $Selection.SkippedTestIds.Count -gt (Get-EvidenceCount $Assessment.Counts.SkippedCount) -or
-        $entailed.Count -ne $Selection.SelectedTestIds.Count -or
-        @(Compare-Object -ReferenceObject @($Selection.SelectedTestIds | Sort-Object) -DifferenceObject @($entailed | Sort-Object)).Count -or
-        -not $Assessment.Workloads.Contains('Entra') -or
-        $Assessment.Workloads.Entra.CompletedCount -ne $completedCount -or
-        @(Compare-Object -ReferenceObject @($CompletedIds | Sort-Object) -DifferenceObject @($Assessment.Workloads.Entra.CompletedIds | Sort-Object)).Count) {
+    $counts = $Assessment.Counts
+    $entra = $Assessment.Workloads.Entra
+    if ($Selection.SkippedTestIds.Count -ne 0 -or $counts.SkippedCount -ne 0 -or $counts.InvestigateCount -ne 0 -or
+        ($counts.PassedCount + $counts.FailedCount) -ne 12 -or $entra.CompletedCount -ne 12 -or
+        $entra.CompletedIds.Count -ne 12 -or -not $expected.SetEquals([string[]]$entra.CompletedIds)) {
       throw 'minimalExecutionMismatch'
     }
-    foreach ($optional in @('Exchange', 'Teams', 'Azure')) {
-      if ($Assessment.Workloads.Contains($optional) -and $Assessment.Workloads[$optional].Enabled) { throw 'minimalWorkloadMismatch' }
+
+    # The runbook includes unselected NotRun rows in workload SkippedCount.
+    # Reconcile those separately so they cannot stand in for selected tests.
+    $reasons = @{}
+    $notRun = 0L
+    foreach ($name in $Assessment.Workloads.Keys) {
+      $workload = $Assessment.Workloads[$name]
+      if ($name -cne 'Entra' -and ($workload.Enabled -or $workload.Connected -or
+          $workload.CompletedCount -or $workload.CompletedIds.Count)) { throw 'minimalWorkloadMismatch' }
+      $rows = 0L
+      foreach ($reason in $workload.SkipReasons.Keys) {
+        if ($reason -cnotin 'NotSelected', 'ExcludedById') { throw 'minimalNotRunMismatch' }
+        $rows += $workload.SkipReasons[$reason]
+        $reasons[$reason] = [long]$reasons[$reason] + $workload.SkipReasons[$reason]
+      }
+      if ($rows -ne $workload.SkippedCount) { throw 'minimalNotRunMismatch' }
+      $notRun += $rows
+    }
+    if ($notRun -ne $counts.NotRunCount -or $reasons.Count -ne $Assessment.SkipReasons.Count) { throw 'minimalNotRunMismatch' }
+    foreach ($reason in $reasons.Keys) {
+      if ($Assessment.SkipReasons[$reason] -ne $reasons[$reason]) { throw 'minimalNotRunMismatch' }
     }
   }
   elseif ($Selection.SelectedTestIds.Count -or $Selection.SkippedTestIds.Count) { throw 'selectionShape' }

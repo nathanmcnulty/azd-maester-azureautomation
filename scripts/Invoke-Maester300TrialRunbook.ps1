@@ -69,7 +69,9 @@ function Import-LockedRuntimeModule {
   New-Item -ItemType Directory -Path $target -Force | Out-Null
   try {
     [IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $target)
-    $manifest = Join-Path $target "$Name.psd1"
+    # The pinned NuGet 1.3.3 archive uses this exact casing on disk.
+    $member = if ($Name -ceq 'NuGet' -and $version -ceq '1.3.3') { 'Nuget.psd1' } else { "$Name.psd1" }
+    $manifest = Join-Path $target $member
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Locked runtime package '$Name/$version' has no manifest." }
     $imported = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop |
       Where-Object { $_.Name -eq $Name -and $_.ModuleBase -eq $target -and $_.Version -eq [version]$version }
@@ -936,7 +938,8 @@ try {
     }
     $importedPackageVersions[$name] = $mod.Version.ToString()
     $importedModuleRecords.Add([ordered]@{
-      Name       = $mod.Name
+      # Preserve the lock key even when the manifest reports "Nuget".
+      Name       = $name
       Version    = $mod.Version.ToString()
       Path       = $mod.Path
       ModuleBase = $mod.ModuleBase
