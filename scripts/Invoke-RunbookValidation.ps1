@@ -19,6 +19,8 @@ param(
 
   [switch]$RuntimeValidationOnly,
 
+  [switch]$ManualMaester300Trial,
+
   [switch]$RequireNoMail,
   [switch]$ExpectWebApp,
   [switch]$ExpectExchangeImport,
@@ -29,6 +31,56 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$trialRunbookName = 'maester-300-manual-trial'
+if ($ManualMaester300Trial) {
+  if ($PSBoundParameters.ContainsKey('RunbookName') -or $RequireNoMail -or $ExpectWebApp -or
+      $ExpectExchangeImport -or $ExpectTeamsImport) {
+    throw 'trial.conflictingOptions: the manual trial uses its dedicated non-publishing runbook.'
+  }
+  $explicitTenant = [guid]::Empty
+  if (-not [guid]::TryParse($TenantId, [ref]$explicitTenant) -or $explicitTenant -eq [guid]::Empty) {
+    throw 'trial.explicitTenantRequired'
+  }
+  $RunbookName = $trialRunbookName
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Automation300Evidence.psm1') -Force
+}
+elseif ([string]::Equals($RunbookName, $trialRunbookName, [StringComparison]::OrdinalIgnoreCase)) {
+  throw 'trial.explicitManualOptInRequired'
+}
+
+function Get-AutomationRawTextResponse {
+  param(
+    [Parameter(Mandatory)][string]$Uri,
+    [Parameter(Mandatory)][hashtable]$Headers,
+    [switch]$AllowJsonStringUnwrap
+  )
+
+  $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers $Headers -MaximumRedirection 0 -TimeoutSec 30
+  $raw = if ($null -eq $response -or $null -eq $response.Content) {
+    ''
+  }
+  elseif ($response.Content -is [byte[]]) {
+    [Text.Encoding]::UTF8.GetString($response.Content)
+  }
+  else {
+    [string]$response.Content
+  }
+
+  if ($AllowJsonStringUnwrap -and $response -and $response.Headers) {
+    $contentTypeValues = $response.Headers['Content-Type']
+    $contentType = if ($contentTypeValues) { (@($contentTypeValues) -join ';') } else { '' }
+    $trimmed = $raw.Trim()
+    if ($contentType -match '(?i)application/json' -and $trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
+      $decoded = ConvertFrom-Json -InputObject $trimmed -ErrorAction Stop
+      if ($decoded -is [string]) {
+        return $decoded
+      }
+    }
+  }
+
+  return $raw
+}
 
 if ($RuntimeValidationOnly -and $RequireNoMail) {
   throw 'RuntimeValidationOnly cannot include assessment qualification.'
@@ -49,6 +101,12 @@ if ([string]::IsNullOrWhiteSpace($TenantId)) {
 }
 
 $azAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
+if ($ManualMaester300Trial) {
+  $resolvedTenant = [guid]::Empty
+  if (-not [guid]::TryParse([string]$azAccount.tenantId, [ref]$resolvedTenant) -or $resolvedTenant -ne $explicitTenant) {
+    throw 'trial.subscriptionTenantMismatch'
+  }
+}
 $TenantId = $azAccount.tenantId
 $armToken = Get-AzCliAccessToken -SubscriptionId $SubscriptionId -TenantId $TenantId -Resource 'https://management.azure.com/'
 if ([string]::IsNullOrWhiteSpace($armToken)) { throw 'ARM token acquisition failed for the validated target.' }
@@ -59,6 +117,11 @@ $jobId = [guid]::NewGuid().ToString()
 $basePath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Automation/automationAccounts/$AutomationAccountName"
 
 $jobParameters = @{}
+if ($ManualMaester300Trial) {
+  $jobParameters.ManualMaester300Trial = 'true'
+  $jobParameters.ValidationJobId = ($jobId | ConvertTo-Json -Compress)
+  $jobParameters.ExpectedTenantId = ($explicitTenant.ToString('D') | ConvertTo-Json -Compress)
+}
 if ($RequireNoMail) {
   $jobParameters.ValidationJobId = ($jobId | ConvertTo-Json -Compress)
   $jobParameters.RequireNoMail = 'true'
@@ -78,13 +141,20 @@ $jobBody = @{
   }
 } | ConvertTo-Json -Depth 10 -Compress
 
-if ($RuntimeValidationOnly -or $RequireNoMail) {
+if ($RuntimeValidationOnly -or $RequireNoMail -or $ManualMaester300Trial) {
   # Only the reviewed maintained runbook is known to honor qualification switches.
-  $expectedContent = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Invoke-MaesterAutomationRunbook.ps1') -Raw).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $sourceFile = if ($ManualMaester300Trial) { 'Invoke-Maester300TrialRunbook.ps1' } else { 'Invoke-MaesterAutomationRunbook.ps1' }
+  $expectedContent = (Get-Content -LiteralPath (Join-Path $PSScriptRoot $sourceFile) -Raw).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
   $runbookPath = "$basePath/runbooks/$([uri]::EscapeDataString($RunbookName))"
   try {
     $publishedRunbook = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
-    $publishedContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${runbookPath}/content?api-version=2024-10-23" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+    $contentUri = "https://management.azure.com${runbookPath}/content?api-version=2024-10-23"
+    $publishedContent = if ($ManualMaester300Trial) {
+      Get-AutomationRawTextResponse -Uri $contentUri -Headers $armHeaders -AllowJsonStringUnwrap
+    }
+    else {
+      Invoke-RestMethod -Method GET -Uri $contentUri -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
+    }
   }
   catch { throw 'validation.publishedContentUnavailable: cannot verify published source before qualified submission.' }
   if ($publishedRunbook -is [array] -or $publishedRunbook -isnot [pscustomobject] -or
@@ -94,6 +164,11 @@ if ($RuntimeValidationOnly -or $RequireNoMail) {
       $publishedRunbook.properties.runbookType -isnot [string] -or -not [string]::Equals($publishedRunbook.properties.runbookType, 'PowerShell', [StringComparison]::Ordinal)) {
     throw 'validation.publishedRunbookInvalid: expected the exact published PowerShell runbook.'
   }
+  if ($ManualMaester300Trial -and
+      ($publishedRunbook.properties.PSObject.Properties['runtimeEnvironment']?.Value -isnot [string] -or
+       -not [string]::Equals($publishedRunbook.properties.runtimeEnvironment, 'PowerShell-76-Maester-300', [StringComparison]::OrdinalIgnoreCase))) {
+    throw 'trial.runtimeBindingMismatch'
+  }
   if ($publishedContent -isnot [string] -or $publishedContent.Length -gt 1048576 -or
       -not [string]::Equals($publishedContent.TrimStart([char]0xFEFF).Replace("`r`n", "`n"), $expectedContent, [StringComparison]::Ordinal)) {
     throw 'validation.publishedContentMismatch: published source differs from the maintained runbook.'
@@ -101,7 +176,13 @@ if ($RuntimeValidationOnly -or $RequireNoMail) {
 }
 
 $startedAt = [datetimeoffset]::UtcNow
-$null = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
+$submitAccount = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
+if ($ManualMaester300Trial) {
+  $submitTenant = [guid]::Empty
+  if (-not [guid]::TryParse([string]$submitAccount.tenantId, [ref]$submitTenant) -or $submitTenant -ne $explicitTenant) {
+    throw 'trial.subscriptionTenantMismatch'
+  }
+}
 Invoke-RestMethod -Method PUT -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders -Body $jobBody -ContentType 'application/json' | Out-Null
 Write-Host "Started runbook job: $jobId"
 
@@ -110,11 +191,36 @@ $status = 'New'
 do {
   Start-Sleep -Seconds 15
   $job = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}?api-version=$apiVersion" -Headers $armHeaders
+  if ($ManualMaester300Trial -and
+      ($job -isnot [pscustomobject] -or $job.PSObject.Properties['id']?.Value -isnot [string] -or
+       -not [string]::Equals($job.id, "$basePath/jobs/$jobId", [StringComparison]::OrdinalIgnoreCase))) {
+    throw 'trial.jobReadbackMismatch'
+  }
   $status = $job.properties.status
   Write-Host "Job status: $status"
 } while ($status -in @('New', 'Activating', 'Running', 'Queued') -and (Get-Date) -lt $deadline)
 
-if ($RequireNoMail) {
+if ($ManualMaester300Trial) {
+  if ($status -isnot [string] -or -not [string]::Equals($status, 'Completed', [StringComparison]::Ordinal)) {
+    throw 'validation.jobNotCompleted: the manual trial job did not report Completed.'
+  }
+  try {
+    $output = Get-AutomationRawTextResponse -Uri "https://management.azure.com$basePath/jobs/${jobId}/output?api-version=$apiVersion" -Headers $armHeaders
+    $jobContent = Get-AutomationRawTextResponse -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -AllowJsonStringUnwrap
+  }
+  catch { throw 'validation.jobEvidenceUnavailable: cannot read output and source bound to the manual trial.' }
+  $evidence = Read-AutomationJobEvidence -Output $output -JobContent $jobContent -ExpectedContent $expectedContent `
+    -JobId $jobId -NotBefore $startedAt -RuntimeValidationOnly:$RuntimeValidationOnly -ExpectedAssessmentSelection Default
+  if (-not $RuntimeValidationOnly -and ($evidence.Scope -cne 'MinimalEntra' -or
+      $evidence.Receipt.Publication.Archive -cne 'Disabled' -or
+      $evidence.Receipt.Publication.Latest -cne 'Disabled' -or
+      $evidence.Receipt.Publication.WebApp -cne 'Disabled' -or
+      $evidence.Receipt.Publication.Mail -cne 'Disabled')) {
+    throw 'trial.unexpectedPublicationOrScope'
+  }
+  Write-Host "Manual Maester 3.0 trial evidence verified. Scope: $($evidence.Scope)."
+}
+elseif ($RequireNoMail) {
   if ($status -isnot [string] -or -not [string]::Equals($status, 'Completed', [StringComparison]::Ordinal)) {
     throw 'validation.jobNotCompleted: the assessment job did not report Completed.'
   }
@@ -197,7 +303,7 @@ else {
   }
 }
 
-if ($RuntimeValidationOnly) {
+if ($RuntimeValidationOnly -and -not $ManualMaester300Trial) {
   # Read the source bound to this job, independent of subsequent publication.
   try {
     $jobContent = Invoke-RestMethod -Method GET -Uri "https://management.azure.com$basePath/jobs/${jobId}/runbookContent?api-version=$apiVersion" -Headers $armHeaders -MaximumRedirection 0 -TimeoutSec 30
@@ -222,7 +328,7 @@ $result = [pscustomobject]@{
   CompletedAt           = (Get-Date).ToString('o')
 }
 
-if ($RequireNoMail) {
+if ($RequireNoMail -or $ManualMaester300Trial) {
   $result | Add-Member -NotePropertyName ValidationScope -NotePropertyValue $evidence.Scope
   $result | Add-Member -NotePropertyName Evidence -NotePropertyValue $evidence
 }
