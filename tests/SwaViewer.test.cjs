@@ -42,6 +42,43 @@ function fixture(t) {
     approvalSha256: prototype.sha256(approvalBytes), outputDirectory: path.join(root, 'artifact') };
 }
 
+test('runs the SWA tools with the repository Node.js LTS major', () => {
+  const major = fs.readFileSync(path.join(__dirname, '../.nvmrc'), 'utf8').trim();
+  assert.equal(process.versions.node.split('.')[0], major);
+  assert.ok(process.release.lts);
+});
+
+test('preparer CLI binds the approval bytes and preserves the frozen API manifest', t => {
+  const values = fixture(t);
+  const { tenantId, siteResourceId, environmentName } = values.expectedTarget;
+  const root = path.dirname(values.outputDirectory);
+  const approval = path.join(root, 'approval.json');
+  const projection = path.join(root, 'projection.json');
+  fs.writeFileSync(approval, values.approvalBytes);
+  fs.writeFileSync(projection, values.projectionBytes);
+  const run = () => spawnSync(process.execPath, [
+    path.join(__dirname, '../scripts/Prepare-AutomationSwaViewer.cjs'),
+    tenantId, siteResourceId, environmentName, values.approvalSha256,
+    approval, projection, values.outputDirectory
+  ], { encoding: 'utf8' });
+
+  fs.appendFileSync(approval, ' ');
+  const refused = run();
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /reviewed hash/);
+  assert.equal(fs.existsSync(values.outputDirectory), false);
+
+  fs.writeFileSync(approval, values.approvalBytes);
+  const prepared = run();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const { manifestSha256 } = JSON.parse(prepared.stdout);
+  assert.equal(prototype.verifyBundle(values.outputDirectory, manifestSha256).state, 'prepared-not-published');
+  assert.deepEqual(
+    fs.readFileSync(path.join(values.outputDirectory, 'api/package.json')),
+    fs.readFileSync(path.join(__dirname, '../viewer/vendor/Azd.MaesterSwaPrototype/api/package.json'))
+  );
+});
+
 test('prepares and verifies a fixed-role artifact for the selected Automation target', t => {
   const values = fixture(t);
   const result = prepareAutomationSwaViewer(values);

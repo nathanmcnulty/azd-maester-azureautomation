@@ -7,9 +7,17 @@ their reviewed immutable revisions; historical validation receipts retain
 the versions originally tested. See [Azure Automation runtime observations](runtime-observations.md)
 for the recorded hosts and exact runbook qualification.
 
+Use Node.js 26 LTS for the offline SWA preparer, lifecycle reviewer and their
+tests. From the repository root, run `nvm install` and `nvm use` with nvm,
+or put the latest 26.x LTS patch on `PATH` before starting PowerShell.
+The Linux validation job reads the same `.nvmrc` and checks for the latest
+patch. These tools use Node built-ins and need no npm install. See the
+[SWA pilot](swa-viewer-pilot.md) for the separate hosting constraints.
+
 Run the repository tests from its root in PowerShell 7.6 or newer:
 
 ```powershell
+node --version
 $PSVersionTable.PSVersion
 Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
 Import-Module Pester -RequiredVersion 6.2.0 -Force

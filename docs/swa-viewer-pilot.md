@@ -1,5 +1,11 @@
 # Azure Automation SWA Standard preparation
 
+Run both offline CLIs and the tests with [Node.js 26 LTS](development.md).
+This selects the local and CI tooling only. The frozen SWA API manifest
+still declares `22.x` and the separate vendored App Service template specifies
+`NODE|22-lts`. Changing either requires a reviewed component update and
+host qualification. The offline tests cannot verify managed support for Node.js 26.
+
 The offline preparer uses the six frozen source files from Reference #128 at
 `d64d4d66143e1b71866fd312bdd916f6786e4958`. Their exact hashes are in
 `viewer/vendor/Azd.MaesterSwaPrototype/source.json`.

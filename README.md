@@ -7,8 +7,9 @@ Deploys a production-style Maester automation solution on Azure with:
 - Storage-backed report history (`archive`) and latest pointer (`latest/latest.html`)
 - Optional App Service + Easy Auth portal in WebApp mode
 
-Local setup and maintained scripts require **PowerShell 7.6 or newer**. See
-[development validation](docs/development.md) for the matching Pester baseline.
+Local setup and maintained scripts require **PowerShell 7.6 or newer**. The offline
+SWA tools and repository tests also require **Node.js 26 LTS**. See
+[development validation](docs/development.md) for setup and the Pester baseline.
 
 For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
 
