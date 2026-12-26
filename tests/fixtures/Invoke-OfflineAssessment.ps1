@@ -1,7 +1,7 @@
 param([string]$RunbookPath, [string]$Fixtures, [string]$ResultPath, [string]$Mode = 'policy', [switch]$RequireNoMail, [switch]$RuntimeOnly, [switch]$NoCorrelation)
 $ErrorActionPreference = 'Stop'
 Microsoft.PowerShell.Core\Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
-Microsoft.PowerShell.Core\Import-Module Pester -RequiredVersion 6.2.0
+Microsoft.PowerShell.Core\Import-Module Pester -RequiredVersion 6.3.0
 . (Join-Path $PSScriptRoot 'AssessmentEvidence.ps1')
 $global:assessmentProbe = @{
   Imports = [Collections.Generic.List[string]]::new(); Auth = 0; Invokes = 0
@@ -39,7 +39,7 @@ function Import-Module {
   if ($moduleName -eq 'Pester') {
     # Keep real Pester's configuration type loaded. Only this fixture package's
     # import result is substituted; the separate integrity suite checks ZIP hashes.
-    return [pscustomobject]@{ Name='Pester'; Version=[version]'6.2.0'; ModuleBase=(Split-Path $Name); Path=$Name }
+    return [pscustomobject]@{ Name='Pester'; Version=[version]'6.3.0'; ModuleBase=(Split-Path $Name); Path=$Name }
   }
   Microsoft.PowerShell.Core\Import-Module @PSBoundParameters
 }

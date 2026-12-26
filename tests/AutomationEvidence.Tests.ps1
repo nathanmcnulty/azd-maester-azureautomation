@@ -76,7 +76,7 @@ Describe 'Strict Automation job receipt and source binding' {
       $flags = @{ $flag = $true }
       { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected @flags } | Should -Throw
     }
-    $receipt.Runtime.Modules.ExchangeOnlineManagement = '3.10.1'; $receipt.Runtime.Modules.MicrosoftTeams = '8.0.0'; $receipt.Publication.WebApp = 'Published'
+    $receipt.Runtime.Modules.ExchangeOnlineManagement = '3.11.1'; $receipt.Runtime.Modules.MicrosoftTeams = '8.1.0'; $receipt.Publication.WebApp = 'Published'
     Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected -ExpectExchangeImport -ExpectTeamsImport -ExpectWebApp | Should -Not -BeNullOrEmpty
   }
   It 'rejects malformed, duplicate-key and oversized receipt JSON' -ForEach @('{broken','{"SchemaVersion":1,"schemaVersion":1}',(' ' * 16385)) {

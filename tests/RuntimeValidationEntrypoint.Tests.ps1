@@ -3,7 +3,7 @@ Describe 'Runtime validation through the maintained runbook entrypoint' {
     $repoRoot = Split-Path $PSScriptRoot -Parent
     $runbookPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
     $runbookText = Get-Content -LiteralPath $runbookPath -Raw
-    $requiredModules = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
+    $requiredModules = @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
     $locks = @{}
     foreach ($match in [regex]::Matches($runbookText, "'(?<Name>[A-Za-z0-9.]+)' = @\{ Version = '(?<Version>[0-9.]+)'; Sha256 = '(?<Hash>[A-F0-9]{64})' \}")) {
       $locks[$match.Groups['Name'].Value] = @{
@@ -43,7 +43,7 @@ $PSModuleAutoLoadingPreference = 'None'
 $global:runtimeProbe_trace = [Collections.Generic.List[object]]::new()
 $global:runtimeProbe_outputs = [Collections.Generic.List[object]]::new()
 $global:runtimeProbe_locks = Get-Content -LiteralPath (Join-Path $Fixtures 'locks.json') -Raw | ConvertFrom-Json -AsHashtable
-$global:runtimeProbe_allowed = @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
+$global:runtimeProbe_allowed = @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
 $global:runtimeProbe_errorText = $null
 $global:runtimeProbe_realVersion = $PSVersionTable.PSVersion.ToString()
 $global:runtimeProbe_realDotNet = [System.Environment]::Version.ToString()
@@ -209,7 +209,7 @@ if ($global:runtimeProbe_errorText) { exit 1 }
     }
   }
 
-  It 'imports all seven locked packages and emits one JSON receipt before any downstream work' {
+  It 'imports all six locked packages and emits one JSON receipt before any downstream work' {
     $result = Invoke-OfflineRunbook
     $result.ExitCode | Should -Be 0 -Because "$($result.Error) $($result.ErrorDetails)"
     $result.Error | Should -BeNullOrEmpty
@@ -226,7 +226,7 @@ if ($global:runtimeProbe_errorText) { exit 1 }
     [version]$receipt.PowerShellVersion | Should -BeGreaterOrEqual ([version]'7.6')
     $receipt.DotNetVersion | Should -Be $result.ActualDotNetVersion
     ([version]$receipt.DotNetVersion).Major | Should -BeGreaterOrEqual 10
-    @($receipt.Modules).Count | Should -Be 7
+    @($receipt.Modules).Count | Should -Be 6
     ($receipt.Modules.Name -join ',') | Should -Be ($requiredModules -join ',')
     foreach ($module in $receipt.Modules) {
       $module.Version | Should -Be $locks[$module.Name].Version
@@ -264,7 +264,7 @@ if ($global:runtimeProbe_errorText) { exit 1 }
   }
 
   It 'fails closed when required package <FailureModule> is missing' -ForEach @(
-    @{ FailureModule = 'NuGet' }, @{ FailureModule = 'PackageManagement' }, @{ FailureModule = 'PowerShellGet' },
+    @{ FailureModule = 'PackageManagement' }, @{ FailureModule = 'PowerShellGet' },
     @{ FailureModule = 'Az.Accounts' }, @{ FailureModule = 'Microsoft.Graph.Authentication' },
     @{ FailureModule = 'Pester' }, @{ FailureModule = 'Maester' }
   ) {

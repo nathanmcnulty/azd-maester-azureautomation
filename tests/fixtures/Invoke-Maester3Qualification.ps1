@@ -156,6 +156,10 @@ Describe 'Offline legacy fixture' {
     It 'QUAL.1001: Legacy must never execute' { throw 'Pester was unexpectedly run.' }
 }
 '@ | Set-Content -LiteralPath (Join-Path $custom.FullName 'Legacy.Tests.ps1')
+  # Module resolution can refresh PSModulePath during an assessment.
+  $env:PSModulePath = $isolatedModulePath
+  if (Get-Module Pester) { Remove-Module Pester -Force }
+  if (Get-Module Pester -ListAvailable) { throw 'Qualification requires Pester to be absent before mixed discovery.' }
   $invalid = Invoke-NativeAssessment -Parameters @{ Path = $custom.Parent.FullName; SkipBuiltIn = $true; SkipGraphConnect = $true } -ReportDirectory (Join-Path $root invalid)
   $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Passed' -Outcome 'Passed'
   $null = Get-ExpectedQualificationRow -Result $invalid.Result -Id 'QUAL.Failed' -Outcome 'Failed'

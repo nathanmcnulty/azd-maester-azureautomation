@@ -2,7 +2,7 @@
 BeforeAll {
     $script:runner = Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
     $start = $script:runner.IndexOf('Write-Output "Running Invoke-Maester')
-    $end = $script:runner.IndexOf("Write-Output 'Invoke-Maester execution completed.'", $start)
+    $end = $script:runner.IndexOf('# End of legacy assessment.', $start)
     if ($start -lt 0 -or $end -lt $start) { throw 'Production invocation block was not found.' }
     $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($start, $end - $start))
     $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
@@ -90,7 +90,7 @@ Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
         $harness = @'
 param([string]$TestsPath)
 $ErrorActionPreference = 'Stop'
-Import-Module Pester -RequiredVersion 6.2.0 -Force
+Import-Module Pester -RequiredVersion 6.3.0 -Force
 $junitPath = Join-Path (Split-Path $TestsPath -Parent) 'discovery-results.xml'
 '@ + "`n" + $configuration + @'
 

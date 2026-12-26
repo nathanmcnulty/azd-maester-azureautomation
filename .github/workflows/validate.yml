@@ -26,7 +26,7 @@ jobs:
         run: |
           if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'PowerShell 7.6 or newer is required.' }
           Write-Host "Validation PowerShell: $($PSVersionTable.PSVersion)"
-          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
+          Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force
       - name: Require compiled ARM preservation contracts
         run: |
           az bicep install --version v0.42.1
@@ -50,7 +50,7 @@ jobs:
           }
       - name: Run repository tests
         run: |
-          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          Import-Module Pester -RequiredVersion 6.3.0 -Force
           Write-Host "Validation Pester: $((Get-Module Pester).Version)"
           $config = New-PesterConfiguration
           $config.Run.Path = './tests'
@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           pwsh_path="$(command -v pwsh)"
-          pester_path="$("$pwsh_path" -NoProfile -Command '(Get-Module -ListAvailable Pester | Where-Object Version -eq "6.2.0" | Select-Object -First 1).Path')"
+          pester_path="$("$pwsh_path" -NoProfile -Command '(Get-Module -ListAvailable Pester | Where-Object Version -eq "6.3.0" | Select-Object -First 1).Path')"
           test -f "$pester_path"
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
             "$pwsh_path" -NoLogo -NoProfile -NonInteractive -CommandWithArgs '
@@ -82,7 +82,7 @@ jobs:
         run: |
           $scratch = [IO.Directory]::CreateTempSubdirectory('automation-drift-fixture-').FullName
           try {
-            foreach ($pin in @{ 'Maester'='2.2.0'; 'Az.Accounts'='5.5.3'; 'Pester'='6.2.0'; 'Microsoft.Graph.Authentication'='2.41.0' }.GetEnumerator()) {
+            foreach ($pin in @{ 'Maester'='2.2.0'; 'Az.Accounts'='5.5.5'; 'Pester'='6.3.0'; 'Microsoft.Graph.Authentication'='2.42.0' }.GetEnumerator()) {
               $archive = Join-Path $scratch "$($pin.Key).$($pin.Value).nupkg"
               Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$($pin.Key)/$($pin.Value)" -OutFile $archive
             }
@@ -122,8 +122,8 @@ jobs:
       - name: Verify approved custom staging ACL
         run: |
           if ($PSVersionTable.PSVersion -lt [version]'7.6') { throw 'Windows custom staging requires PowerShell 7.6 or newer.' }
-          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
-          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force
+          Import-Module Pester -RequiredVersion 6.3.0 -Force
           $config = New-PesterConfiguration
           $config.Run.Path = './tests/windows/CustomStaging.Tests.ps1'
           $config.Run.PassThru = $true
@@ -133,7 +133,7 @@ jobs:
           }
       - name: Verify legacy predown process results on Windows
         run: |
-          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          Import-Module Pester -RequiredVersion 6.3.0 -Force
           $result = Invoke-Pester -Path './tests/PreDownRoleDeletion.Tests.ps1' -PassThru
           if ($result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or $result.PassedCount -ne $result.TotalCount) {
             throw 'Every Windows predown case must run and pass.'

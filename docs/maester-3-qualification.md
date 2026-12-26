@@ -1,10 +1,35 @@
 # Maester 3.0.0 qualification for Azure Automation
 
-The effective deployment remains on PowerShell runtime environment
-`PowerShell-76-Maester` with Maester **2.2.0** and Pester **6.2.0**. The
+## Breaking change for administrators
+
+The deployable default uses Maester **3.0.0**. The scheduled assessment runs
+only MT.1068 and MT.1069 by default, using the existing `Policy.Read.All`
+application role. Other built-ins and packs appear as unselected coverage or
+are absent from the report. Exchange, Teams, Azure, entitlement, and other
+checks are outside this selection, even if their connectors are enabled.
+The approved custom-package and drift runbooks retain Maester 2.2.0.
+
+Set the Automation variable `MaesterEnableAdditionalGraphChecks` to `true`. This adds only
+the licensed checks below. Review and consent to their application roles
+through your existing administrator workflow before enabling them.
+
+| Checks when selected and licensed | Graph application permission |
+| --- | --- |
+| Guest and privileged-role access reviews (CIS.M365.5.3.2–5.3.3) | [AccessReview.Read.All](https://learn.microsoft.com/graph/api/resources/accessreviewsv2-overview?view=graph-rest-1.0) |
+| iOS and Android app protection (MT.1238–MT.1251) | [DeviceManagementApps.Read.All](https://learn.microsoft.com/en-us/graph/api/intune-shared-iosmanagedappprotection-list?view=graph-rest-beta) |
+
+These built-in checks can run with the applicable Graph connection and
+license. The pilot did not execute their real Graph requests. The top-level
+catalog scope list also covers checks outside the selected run, including
+license-dependent checks and optional packs such as ZTA. Evaluate grants
+against the endpoints used by the tests you enable. Additional grants are
+opt-in through an administrator's existing consent process. The template
+does not add them automatically.
+
+The deployment uses PowerShell runtime environment
+`PowerShell-76-Maester` with Maester **3.0.0** and Pester **6.3.0**. The
 offline harness changes the Maester lock inside a local PowerShell process
-only. Bicep, the maintained runbook, the schedule, and setup grants retain
-their current behavior. See the [production package locks](runtime-package-pins.md).
+only. The pilot leaves the schedule and setup grants alone. See the [production package locks](runtime-package-pins.md).
 
 ## Exact package and host
 
@@ -19,16 +44,16 @@ qualification.
   [Container Apps Job #68](https://github.com/nathanmcnulty/azd-maester-containerappjob/pull/68)
 - The package manifest requires PowerShell Core 7.4+ and Graph Authentication
   2.27.0 or newer. The local harness uses stable PowerShell 7.6 and .NET 10
-  with the Automation locks for Az.Accounts 5.5.3 and Graph Authentication
-  2.41.0. The existing Azure runtime designation is 7.6. The separate
+  with the Automation locks for Az.Accounts 5.5.5 and Graph Authentication
+  2.42.0. The existing Azure runtime designation is 7.6. The separate
   Automation evidence stack recorded the service actually reporting
   `7.6.0-preview.5` on .NET 10.0.9. That observation was for the earlier
   Automation stack. [Observed-host draft #47](https://github.com/nathanmcnulty/azd-maester-azureautomation/pull/47)
 
 Run from an isolated local PowerShell process with network access disabled,
 using a directory containing the exact Gallery files
-`Maester.3.0.0.nupkg`, `Az.Accounts.5.5.3.nupkg`, and
-`Microsoft.Graph.Authentication.2.41.0.nupkg`. The harness uses the
+`Maester.3.0.0.nupkg`, `Az.Accounts.5.5.5.nupkg`, and
+`Microsoft.Graph.Authentication.2.42.0.nupkg`. The harness uses the
 maintained runbook's SHA verifier, extraction and exact-path importer. It loads
 no Pester package, connects to no service, disables Maester telemetry and version
 checks, and removes its temporary modules and artifacts on exit.

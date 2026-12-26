@@ -1,8 +1,13 @@
 Describe 'Assessment evidence through the complete maintained Automation runbook' {
   BeforeAll {
     $repoRoot = Split-Path $PSScriptRoot -Parent
-    $runbookPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1'
-    $runbookText = Get-Content $runbookPath -Raw
+    # Keep the legacy execution and publication regressions on their original
+    # engine. Native assessment coverage uses the shipped Maester 3.0 adapter.
+    $runbookPath = Join-Path $TestDrive 'legacy-runbook.ps1'
+    $runbookText = (Get-Content (Join-Path $repoRoot 'scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw).
+      Replace("'Maester' = @{ Version = '3.0.0'; Sha256 = '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }",
+              "'Maester' = @{ Version = '2.2.0'; Sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }")
+    Set-Content -LiteralPath $runbookPath -Value $runbookText
     Import-Module (Join-Path $repoRoot 'scripts/Maester.AutomationEvidence.psm1') -Force
     $locks = @{}
     foreach ($match in [regex]::Matches($runbookText, "'(?<Name>[A-Za-z0-9.]+)' = @\{ Version = '(?<Version>[0-9.]+)'; Sha256 = '(?<Hash>[A-F0-9]{64})' \}")) {
@@ -69,7 +74,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $receipt = Get-OfflineReceipt $r
     $receipt.Assessment.Counts.FailedCount | Should -Be 1
     $receipt.Publication.Mail | Should -BeExactly 'Disabled'
-    $receipt.Runtime.Modules.Count | Should -Be 7
+    $receipt.Runtime.Modules.Count | Should -Be 6
     $r.Drift | Should -BeNullOrEmpty
     $r.RestoredDrift | Should -BeExactly 'unapproved-inherited-drift'
     $e = Read-AutomationJobEvidence -Output ($r.Output -join "`n") -JobContent $runbookText -ExpectedContent $runbookText -JobId $receipt.RequestedJobId -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1))
@@ -147,8 +152,8 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r = Invoke-OfflineAssessment -Mode optional -RequireNoMail
     $r.ExitCode | Should -Be 0 -Because $r.Error
     $receipt = Get-OfflineReceipt $r
-    $receipt.Runtime.Modules.ExchangeOnlineManagement | Should -BeExactly '3.10.1'
-    $receipt.Runtime.Modules.MicrosoftTeams | Should -BeExactly '8.0.0'
+    $receipt.Runtime.Modules.ExchangeOnlineManagement | Should -BeExactly '3.11.1'
+    $receipt.Runtime.Modules.MicrosoftTeams | Should -BeExactly '8.1.0'
     $r = Invoke-OfflineAssessment -Mode webapp -RequireNoMail
     $r.ExitCode | Should -Be 0 -Because $r.Error
     (Get-OfflineReceipt $r).Publication.WebApp | Should -BeExactly 'Published'

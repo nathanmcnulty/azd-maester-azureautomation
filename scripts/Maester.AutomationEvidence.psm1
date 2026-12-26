@@ -78,7 +78,7 @@ function Get-AutomationEvidencePackages {
     if ($packages.ContainsKey($name)) { throw 'validation.packageLockInvalid' }
     $packages[$name] = $match.Groups['Version'].Value
   }
-  $expected = @('NuGet','PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester','ExchangeOnlineManagement','MicrosoftTeams')
+  $expected = @('PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester','ExchangeOnlineManagement','MicrosoftTeams')
   Assert-EvidenceObject $packages $expected
   $packages
 }
@@ -100,7 +100,7 @@ function Assert-AutomationAssessmentReceipt {
     $r = ConvertFrom-MaesterReceiptJson $Json
     Assert-EvidenceObject $r @('SchemaVersion','Kind','RequestedJobId','StartedAt','CompletedAt','Runtime','Assessment','Publication')
     Assert-EvidenceObject $r.Runtime @('PowerShell','DotNet','Edition','Modules')
-    $required = @('NuGet','PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')
+    $required = @('PackageManagement','PowerShellGet','Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')
     if ($ExpectExchangeImport) { $required += 'ExchangeOnlineManagement' }
     if ($ExpectTeamsImport) { $required += 'MicrosoftTeams' }
     if ($r.Runtime.Modules -isnot [Collections.IDictionary]) { throw 'modules' }
@@ -128,7 +128,10 @@ function Assert-AutomationAssessmentReceipt {
     if (-not [string]::Equals($a.Outcome, 'Completed', [StringComparison]::Ordinal) -or (Get-EvidenceCount $a.Counts.ErrorCount) -ne 0 -or (Get-EvidenceCount $a.JunitErrors) -ne 0) { throw 'assessment' }
     $sum = 0L
     foreach ($state in 'Passed','Failed','Error','Investigate','Skipped','NotRun') { $sum += Get-EvidenceCount $a.Counts[$state + 'Count'] }
-    if ($sum -ne (Get-EvidenceCount $a.Counts.TotalCount) -or $sum -eq 0 -or $sum -ne (Get-EvidenceCount $a.JunitTests) -or
+    $expectedJunitTests = if ($r.Runtime.Modules.Maester -ceq '3.0.0') {
+      $sum - (Get-EvidenceCount $a.Counts.NotRunCount)
+    } else { $sum }
+    if ($sum -ne (Get-EvidenceCount $a.Counts.TotalCount) -or $sum -eq 0 -or $expectedJunitTests -ne (Get-EvidenceCount $a.JunitTests) -or
         ($a.Counts.PassedCount + $a.Counts.FailedCount) -lt $script:CoreCases.Count) { throw 'counts' }
     foreach ($id in $script:CoreCases.Keys) { if ([array]::IndexOf(@('Passed','Failed'), $a.CoreCases[$id]) -lt 0) { throw 'core' } }
     foreach ($name in 'ReportSha256','JunitSha256') { if ($a[$name] -cnotmatch '^[0-9a-f]{64}\z') { throw 'hash' } }

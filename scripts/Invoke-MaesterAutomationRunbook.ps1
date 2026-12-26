@@ -111,15 +111,14 @@ if ($approvedCustomRequested) {
 # Azure Automation currently accepts a package contentLink with an incorrect
 # contentHash. Verify the bytes again in the runbook before importing modules.
 $runtimePackages = @{
-  'Az.Accounts' = @{ Version = '5.5.3'; Sha256 = '5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615' }
-  'Maester' = @{ Version = '2.2.0'; Sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
-  'Pester' = @{ Version = '6.2.0'; Sha256 = 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
-  'NuGet' = @{ Version = '1.3.3'; Sha256 = 'FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033' }
+  'Az.Accounts' = @{ Version = '5.5.5'; Sha256 = '53A3BEF479550D3557C324F4CDE9726724A56ED7A367A24ED2CA6630C3A0498F' }
+  'Maester' = @{ Version = '3.0.0'; Sha256 = '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
+  'Pester' = @{ Version = '6.3.0'; Sha256 = 'CB60972ACE947C6F4CA37B4D32FEF91B49BFC317BC3A66FDDF74D4193FC2A3A2' }
   'PackageManagement' = @{ Version = '1.4.8.1'; Sha256 = '7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E' }
-  'PowerShellGet' = @{ Version = '2.2.5'; Sha256 = '6B8CEBF2A464EAEB31B0A6D627355C30D9D1899DBA0CE3BDD0D4E7AFCA148673' }
-  'Microsoft.Graph.Authentication' = @{ Version = '2.41.0'; Sha256 = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD' }
-  'ExchangeOnlineManagement' = @{ Version = '3.10.1'; Sha256 = '545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3' }
-  'MicrosoftTeams' = @{ Version = '8.0.0'; Sha256 = '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
+  'PowerShellGet' = @{ Version = '2.2.6'; Sha256 = 'B990E99A41892C9FB3F3B2BF7DEF0CA73324046DC898D9F3D4BDB432C44BD4FD' }
+  'Microsoft.Graph.Authentication' = @{ Version = '2.42.0'; Sha256 = '25B730D422C9FD41E10543ED524794A16A501AD47D300DFBB8EA861C30F3B802' }
+  'ExchangeOnlineManagement' = @{ Version = '3.11.1'; Sha256 = '0B412656B758D8EA57978AF3EA6CD28DB8443318C86CF52375545D4341E97591' }
+  'MicrosoftTeams' = @{ Version = '8.1.0'; Sha256 = '78C5F73347A97B2E4810222E702F79B0FE6D5C8EC4F3B52B4B2891C70B445AB7' }
 }
 
 function Assert-LockedGraphRuntimeFiles {
@@ -612,6 +611,7 @@ function Import-LockedRuntimeModule {
 
 # The drift renderer fills only this definition marker in its separate runbook.
 $approvedDriftDefinition = $null
+$legacyMaesterPackage = @{ Version = '2.2.0'; Sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
 if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $approvedDriftDefinition) {
   if ($RuntimeValidationOnly) { throw 'drift.runtimeValidationConflict' }
   if ($null -eq $approvedDriftDefinition -or
@@ -643,6 +643,7 @@ if ($PSBoundParameters.ContainsKey('ApprovedDriftValidationId') -or $null -ne $a
       $encoded = $approvedDriftDefinition.Sources[$name]
       [IO.File]::WriteAllBytes((Join-Path $private $name), [Convert]::FromBase64String($encoded))
     }
+    $runtimePackages.Maester = $legacyMaesterPackage
     foreach ($name in @('Az.Accounts','Microsoft.Graph.Authentication','Pester','Maester')) {
       Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $driftModules
     }
@@ -787,9 +788,121 @@ function Publish-WebAppContent {
   Write-Output "Published latest report to Web App '$AppName' as index.html"
 }
 
+function Invoke-MaesterHostedAssessment {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$JUnitPath,
+    [switch]$IncludeAdditionalGraphChecks
+  )
+
+  $ErrorActionPreference = 'Stop'
+  $coreIds = @('MT.1068', 'MT.1069')
+  $testIds = $coreIds
+  if ($IncludeAdditionalGraphChecks) {
+    $testIds += @('CIS.M365.5.3.2', 'CIS.M365.5.3.3') + (1238..1251 | ForEach-Object { "MT.$_" })
+  }
+  Write-Host "Maester 3.0 selected Graph checks: $($testIds -join ', '). Other checks and packs are excluded."
+
+  $output = Get-Item -LiteralPath $OutputDirectory -Force
+  if ($output -isnot [IO.DirectoryInfo] -or $output.LinkType -or @(Get-ChildItem -LiteralPath $OutputDirectory -Force).Count) {
+    throw 'assessment.outputDirectoryInvalid'
+  }
+  $OutputDirectory = $output.FullName
+  $enginePath = Join-Path $OutputDirectory 'pester-engine.nunit3.xml'
+  $testRoot = (New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'no-custom-tests')).FullName
+  $parameters = @{
+    Path = $testRoot
+    Config = @{}
+    TestId = $testIds
+    OutputFolder = $OutputDirectory
+    OutputFolderFileName = 'assessment'
+    PesterConfiguration = @{ TestResult = @{ Enabled = $true; OutputFormat = 'NUnit3'; OutputPath = $enginePath } }
+    SkipGraphConnect = $true
+    SkipPack = $true
+    SkipVersionCheck = $true
+    DisableTelemetry = $true
+    NonInteractive = $true
+    PassThru = $true
+    ErrorAction = 'Continue'
+  }
+  $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
+  try {
+    [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [Management.Automation.Language.NullString]::Value, 'Process')
+    $run = @(Maester\Invoke-Maester @parameters 2>&1)
+  } finally {
+    $restoredDriftRoot = if ($null -eq $previousDriftRoot) { [Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
+    [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoredDriftRoot, 'Process')
+  }
+  if ($run.Count -ne 1 -or $run[0] -is [Management.Automation.ErrorRecord]) { throw 'assessment.invocationErrors' }
+  $result = $run[0]
+  if ($result.CatalogVersion -cne '3.0.0' -or $result.SchemaVersion -cne '2.1' -or
+      $result.EndOfJson -cne 'EndOfJson' -or $result.Selection.DryRun -ne $false) {
+    throw 'assessment.resultInvalid'
+  }
+
+  # The selected built-ins are native. Any Pester discovery must have an
+  # independent witness rather than relying on Maester's converted JUnit.
+  $rows = @($result.Tests)
+  if (Test-Path -LiteralPath $enginePath) {
+    $engine = [Xml.XmlDocument]::new()
+    $engine.XmlResolver = $null
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $reader = [Xml.XmlReader]::Create($enginePath, $settings)
+    try { $engine.Load($reader) } finally { $reader.Dispose() }
+    if ($engine.DocumentElement.LocalName -cne 'test-run' -or
+        $engine.SelectSingleNode("//test-suite[failure or @runstate='NotRunnable' or @result='Error'] | //error")) {
+      throw 'assessment.pesterEngineFailure'
+    }
+  }
+  $counts = [ordered]@{ TotalCount = $rows.Count }
+  foreach ($state in 'Passed','Failed','Investigate','Skipped','NotRun','Error') {
+    $key = $state + 'Count'
+    $counts[$key] = @($rows | Where-Object Result -CEQ $state).Count
+    if ($result.$key -ne $counts[$key]) { throw 'assessment.countMismatch' }
+  }
+  if ($result.TotalCount -ne $rows.Count -or $counts.ErrorCount -or
+      ($counts.Values | Measure-Object -Sum).Sum -ne 2 * $rows.Count) {
+    throw 'assessment.executionErrors'
+  }
+  $selectedRows = @($rows | Where-Object Result -CNE 'NotRun')
+  if (@($selectedRows | Where-Object { $_.Format -cne 'Native' -or $_.Id -cnotin $testIds }).Count) {
+    throw 'assessment.selectionMismatch'
+  }
+  $core = [ordered]@{}
+  foreach ($id in $coreIds) {
+    $row = @($selectedRows | Where-Object Id -CEQ $id)
+    if ($row.Count -ne 1 -or $row[0].Result -cnotin @('Passed', 'Failed')) { throw 'assessment.coreNotExecuted' }
+    $core[$id] = $row[0].Result
+  }
+
+  $reportPath = Join-Path $OutputDirectory 'assessment.html'
+  $file = Get-Item -LiteralPath $reportPath -Force
+  if ($result.OutputFiles.OutputHtmlFile -cne $reportPath -or $file -isnot [IO.FileInfo] -or $file.LinkType -or !$file.Length) {
+    throw 'assessment.reportOutputInvalid'
+  }
+  $null = & (Get-Module Maester) {
+    param($Result, $Path)
+    Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+  } $result $JUnitPath
+  [pscustomobject]@{
+    Result = $result
+    ReportPath = $reportPath
+    Evidence = [ordered]@{
+      Outcome = 'Completed'; Counts = $counts; CoreCases = $core
+      JunitErrors = 0; JunitTests = $selectedRows.Count
+      ReportSha256 = (Get-FileHash -LiteralPath $reportPath).Hash.ToLowerInvariant()
+      JunitSha256 = (Get-FileHash -LiteralPath $JUnitPath).Hash.ToLowerInvariant()
+    }
+  }
+}
+
+if ($approvedCustomRequested) { $runtimePackages.Maester = $legacyMaesterPackage }
+
 Write-Output "Starting Maester automation runbook at $(Get-Date -Format 'u')"
 
-$defaultModuleReceipts = @(foreach ($name in @('NuGet', 'PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
+$defaultModuleReceipts = @(foreach ($name in @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
   $module = Import-LockedRuntimeModule -Name $name -PackageLock $runtimePackages -DestinationRoot $verifiedModuleRoot -PassThru
   [pscustomobject]@{
     Name = $module.Name
@@ -801,7 +914,7 @@ $defaultModuleReceipts = @(foreach ($name in @('NuGet', 'PackageManagement', 'Po
 
 if ($RuntimeValidationOnly) {
   # JSON remains inspectable in Automation output streams. This attests only the
-  # seven verified default imports, never optional workloads or managed identity.
+  # six verified default imports, never optional workloads or managed identity.
   [pscustomobject]@{
     Kind = 'Maester.RuntimeValidation'
     SchemaVersion = 1
@@ -1046,6 +1159,23 @@ if ($RequireNoMail -and -not [string]::IsNullOrWhiteSpace($MailRecipient)) {
   throw 'assessment.mailMustBeDisabled'
 }
 
+if ($runtimePackages.Maester.Version -ceq '3.0.0') {
+  $tempRoot = [IO.Directory]::CreateTempSubdirectory('maester-').FullName
+  $junitPath = Join-Path $tempRoot 'junit.xml'
+  $includeAdditionalGraphChecks = $false
+  try {
+    $includeAdditionalGraphChecks = [string](Get-AutomationVariable -Name 'MaesterEnableAdditionalGraphChecks') -ceq 'true'
+  } catch { Write-Verbose 'Additional Graph checks are disabled.' }
+  $hostedAssessment = Invoke-MaesterHostedAssessment -OutputDirectory $tempRoot -JUnitPath $junitPath `
+    -IncludeAdditionalGraphChecks:$includeAdditionalGraphChecks
+  $assessment = $hostedAssessment.Result
+  $outputHtmlPath = $hostedAssessment.ReportPath
+  if ($RequireNoMail) {
+    $assessmentEvidence = $hostedAssessment.Evidence
+    $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+  }
+}
+else {
 $maesterModule = Get-Module -Name Maester |
   Where-Object { $_.Version -eq [version]'2.2.0' -and $_.Path.StartsWith($verifiedModuleRoot, [StringComparison]::OrdinalIgnoreCase) } |
   Select-Object -First 1
@@ -1324,6 +1454,9 @@ if ($RequireNoMail) {
     JunitSha256 = (Get-FileHash -LiteralPath $junitPath -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   $publication = [ordered]@{ Archive = 'Disabled'; Latest = 'Disabled'; WebApp = 'Disabled'; Mail = 'Disabled' }
+}
+
+# End of legacy assessment.
 }
 
 if (-not [string]::IsNullOrWhiteSpace($MailRecipient)) {

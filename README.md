@@ -12,6 +12,8 @@ Local setup and maintained scripts require **PowerShell 7.6 or newer**. See
 
 For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
 
+The deployed assessment uses Maester **3.0.0** and defaults to two Entra authorization-policy checks. See the [coverage and permission changes](docs/maester-3-qualification.md).
+
 ## Quickstart (recommended)
 
 After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the template root:
@@ -20,7 +22,7 @@ After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the temp
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
+This template uses the stable Maester module `3.0.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
