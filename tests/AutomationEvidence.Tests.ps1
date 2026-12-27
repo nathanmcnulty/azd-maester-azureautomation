@@ -16,6 +16,23 @@ Describe 'Strict Automation job receipt and source binding' {
     $r.Receipt.Assessment.Counts.FailedCount | Should -Be 1
     $r.RunbookSha256 | Should -BeExactly (Get-AutomationEvidenceSource $runbookContent)
   }
+  It 'rejects matching 2.x source and receipts' {
+    $oldContent = $runbookContent.Replace("Version = '3.0.0'", "Version = '2.2.0'")
+    $job.JobContent = $oldContent
+    $job.ExpectedContent = $oldContent
+    $receipt.Runtime.Modules.Maester = '2.2.0'
+    $line = 'MAESTER_ASSESSMENT_RECEIPT_V1:' + ($receipt | ConvertTo-Json -Depth 8 -Compress)
+    { Read-AutomationJobEvidence -Output $line @job } | Should -Throw '*jobEvidenceInvalidOrMismatched*'
+  }
+
+  It 'rejects a receipt with only the two core controls executed' {
+    $receipt.Assessment.Counts.PassedCount = 1
+    $receipt.Assessment.Counts.NotRunCount = 3
+    $receipt.Assessment.JunitTests = 3
+    { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected } |
+      Should -Throw '*receiptInvalidOrMismatched*'
+  }
+
   It 'rejects an upstream mail receipt in the no-mail evidence lane' {
     $receipt.Publication.Mail = 'UpstreamUnverified'
     { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected } | Should -Throw '*receiptInvalidOrMismatched*'
@@ -76,7 +93,7 @@ Describe 'Strict Automation job receipt and source binding' {
       $flags = @{ $flag = $true }
       { Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected @flags } | Should -Throw
     }
-    $receipt.Runtime.Modules.ExchangeOnlineManagement = '3.10.1'; $receipt.Runtime.Modules.MicrosoftTeams = '8.0.0'; $receipt.Publication.WebApp = 'Published'
+    $receipt.Runtime.Modules.ExchangeOnlineManagement = '3.11.1'; $receipt.Runtime.Modules.MicrosoftTeams = '8.1.0'; $receipt.Publication.WebApp = 'Published'
     Assert-AutomationAssessmentReceipt -Json ($receipt | ConvertTo-Json -Depth 8) @expected -ExpectExchangeImport -ExpectTeamsImport -ExpectWebApp | Should -Not -BeNullOrEmpty
   }
   It 'rejects malformed, duplicate-key and oversized receipt JSON' -ForEach @('{broken','{"SchemaVersion":1,"schemaVersion":1}',(' ' * 16385)) {

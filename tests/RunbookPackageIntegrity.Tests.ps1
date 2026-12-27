@@ -14,7 +14,7 @@ Describe 'Automation runbook package integrity' {
 
   It 'keeps runbook byte locks aligned with every infrastructure package import' {
     $matches = [regex]::Matches($infraText, "uri: 'https://www.powershellgallery.com/api/v2/package/(?<name>[A-Za-z0-9.]+)/(?<version>[0-9.]+)'\s+contentHash: \{ algorithm: 'sha256', value: '(?<hash>[A-F0-9]{64})' \}")
-    $matches.Count | Should -Be 9
+    $matches.Count | Should -Be 8
     foreach ($package in $matches) {
       $name = [regex]::Escape($package.Groups['name'].Value)
       $version = [regex]::Escape($package.Groups['version'].Value)

@@ -12,15 +12,17 @@ Local setup and maintained scripts require **PowerShell 7.6 or newer**. See
 
 For a separately qualified manual assessment, see [approved custom tests](docs/approved-custom-tests.md).
 
+The deployed assessment uses Maester **3.0.0** with the broad built-in assessment and the configured connectors. See the [coverage and permission changes](docs/maester-3-qualification.md).
+
 ## Quickstart (recommended)
 
 After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the template root:
 
-`azd up`
+Follow the [administrator sign-in steps](docs/operator-authentication.md), then run `azd up`.
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
+This template uses the stable Maester module `3.0.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
@@ -166,3 +168,36 @@ This solution is reasonably secure, but there are additional controls you may ch
 
 Ordinary assessments exclude drift before discovery. To qualify an explicitly
 approved comparison in a separate job, see the [Approved drift comparison runbook](docs/approved-drift-runbook.md)
+
+## Local template upgrades
+
+From the initialized project's root, run the helper from a separate trusted
+Git checkout of the reviewed target release. Both version tags must be
+available in that checkout. Use versions that match the installed source and
+the approved target. An installation without a verified source tag needs manual
+review.
+
+```powershell
+../upstream/scripts/Update-Solution.ps1 -Source ../upstream -From v0.1.0 -To v0.1.1
+```
+
+Review the proposed changes and release notes before repeating with `-Apply`.
+The helper changes local source files and preserves azd environments and their
+ownership records under `.azure/`, reports, and GitHub workflows. Review [Upgrade and ownership](docs/upgrade-preservation.md)
+before running any deployment or recovery operation.
+
+To prepare release metadata, use a full checkout of the exact approved tag
+and confirm that the version in `azure.yaml` matches the tag. Set `NOTES`
+to the release and migration guidance. Select `routine`, `permissions`,
+`configuration`, `both`, or `review` when uncertain. Review host-specific
+settings when selecting the impact, including settings outside the main Bicep
+files. Generate the asset for the existing release process.
+
+```powershell
+$env:NOTES = '<release and migration guidance>'
+python3 scripts/solution_release.py 0.1.1 (git rev-parse HEAD) review > azd-solution-update.json
+```
+
+Attach the asset to the approved release for that same tag. The generator
+describes only the previous stable tag, when one exists. It does not publish a
+release or grant approval for deployment.

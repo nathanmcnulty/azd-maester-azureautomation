@@ -34,7 +34,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $script:guardSavedEnv = @{}
     # Real Set-AzdEnvValue also updates process state; restore every changed key.
     foreach ($variable in Get-ChildItem Env:) { $script:guardSavedEnv[$variable.Name] = $variable.Value }
-    foreach ($name in @('AZURE_ENV_NAME', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'AZURE_LOCATION', 'PERMISSION_PROFILE', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_ADOPT_SOLUTION_TAG', 'MAIL_RECIPIENT', 'MAESTER_STEP_FAILURE_ACTION', 'INCLUDE_WEB_APP', 'INCLUDE_CONTAINER_WEB_APP', 'INCLUDE_STATIC_WEB_APP', 'PSModulePath')) {
+    foreach ($name in @('AZURE_ENV_NAME', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'AZURE_LOCATION', 'PERMISSION_PROFILE', 'AUTOMATION_EXISTING_RESOURCES', 'AUTOMATION_UPGRADE_PRESERVE_ACCESS', 'AUTOMATION_ADOPT_SOLUTION_TAG', 'MAIL_RECIPIENT', 'MAESTER_STEP_FAILURE_ACTION', 'INCLUDE_WEB_APP', 'INCLUDE_CONTAINER_WEB_APP', 'INCLUDE_STATIC_WEB_APP', 'MAESTER_SETUP_ACCOUNT', 'PSModulePath')) {
       $script:guardSavedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
       Remove-Item "Env:$name" -ErrorAction SilentlyContinue
     }
@@ -42,7 +42,7 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
     $env:PSModulePath = $script:guardSavedEnv.PSModulePath
     $env:MAESTER_STEP_FAILURE_ACTION = 'Stop'
     $script:guardSavedFunctions = @{}
-    foreach ($name in @('az', 'azd', 'Invoke-RestMethod', 'Start-Sleep', 'Connect-ExchangeOnline', 'New-ManagementRoleAssignment', 'New-ServicePrincipal', 'Invoke-MgGraphRequest', 'Install-Module', 'Read-Host')) {
+    foreach ($name in @('az', 'azd', 'Invoke-RestMethod', 'Start-Sleep', 'Connect-ExchangeOnline', 'New-ManagementRoleAssignment', 'New-ServicePrincipal', 'Invoke-MgGraphRequest', 'Get-MgContext', 'Get-MgEnvironment', 'Connect-MgGraph', 'Install-Module', 'Read-Host')) {
       $script:guardSavedFunctions[$name] = if (Test-Path "Function:global:$name") { (Get-Item "Function:global:$name").ScriptBlock } else { $null }
     }
     $global:targetGuard = @{
@@ -66,6 +66,9 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
         return ($f.Metadata | ConvertTo-Json -Compress)
       }
       if ($args[0] -eq 'account' -and $args[1] -in @('show', 'list')) {
+        if ($args[1] -eq 'show' -and $args -contains $f.Token.subscription) {
+          return (@{ id = $f.Token.subscription; tenantId = $f.Token.tenant; user = @{ type = 'user'; name = 'operator@example.test' } } | ConvertTo-Json -Compress)
+        }
         return ($f.CachedDefault | ConvertTo-Json -Compress)
       }
       if ($args[0] -eq 'account' -and $args[1] -eq 'get-access-token') {
@@ -113,13 +116,6 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       $f.Reads.Add([string]$Uri)
       if ($f.AllowSetup) {
         $path = $Uri -replace '\?.*$', ''
-        if ($Uri -like 'https://graph.microsoft.com/*') {
-          if ($Uri -match '/organization') { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $f.Metadata.tenantId; verifiedDomains = @(@{ isInitial = $true; name = 'guard.onmicrosoft.com' }) }) } }
-          if ($Uri -match '/appRoleAssignments$') { return [pscustomobject]@{ value = @(@{ resourceId = 'exchange-resource'; appRoleId = 'dc50a0fb-09a3-484d-be87-e023b12c6440' }) } }
-          if ($Uri -match '/servicePrincipals\?') { return [pscustomobject]@{ value = @(@{ id = 'exchange-resource' }) } }
-          if ($Uri -match '/servicePrincipals/') { return [pscustomobject]@{ id = $f.Account.identity.principalId; appId = 'app-guard'; displayName = 'Guard identity' } }
-          return $null
-        }
         if ($path -eq "https://management.azure.com$($f.Account.id)") { return $f.Account }
         if ($path -eq "https://management.azure.com$($f.Storage.id)") { return $f.Storage }
         if ($path -match '/(jobSchedules|schedules|runbooks)$') { return [pscustomobject]@{ value = @() } }
@@ -207,6 +203,26 @@ Describe 'Actual Automation entrypoints enforce fresh canonical target guards' {
       }
       if ($f.AllowValidation -and $Uri -match '/jobs/[^/]+\?') { return [pscustomobject]@{ properties = @{ status = $f.JobStatus; exception = $f.JobException } } }
       throw "Offline read tripwire: $Method $Uri"
+    }
+    function global:Get-MgEnvironment { [pscustomobject]@{ Name = 'Global' } }
+    function global:Get-MgContext {
+      [pscustomobject]@{
+        ClientId = '14d82eec-204b-4c2f-b7e8-296a70dab67e'; TenantId = $global:targetGuard.Token.tenant
+        Account = 'operator@example.test'; AuthType = 'Delegated'; Environment = 'Global'; ContextScope = 'CurrentUser'
+        Scopes = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All')
+      }
+    }
+    function global:Connect-MgGraph { throw 'Offline Graph interactive authentication tripwire' }
+    function global:Invoke-MgGraphRequest {
+      param($Method, $Uri, $OutputType, $ErrorAction)
+      $f = $global:targetGuard
+      if (-not $f.AllowSetup -or $Method -cne 'GET') { throw 'Offline Graph request tripwire' }
+      if ($Uri -match '/organization') { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $f.Metadata.tenantId; verifiedDomains = @(@{ isInitial = $true; name = 'guard.onmicrosoft.com' }) }) } }
+      if ($Uri -match '/appRoleAssignments$') { return [pscustomobject]@{ value = @(@{ resourceId = 'exchange-resource'; appRoleId = 'dc50a0fb-09a3-484d-be87-e023b12c6440' }) } }
+      if ($Uri -match '/servicePrincipals\?') { return [pscustomobject]@{ value = @(@{ id = 'exchange-resource' }) } }
+      if ($Uri -match '/servicePrincipals/') { return [pscustomobject]@{ id = $f.Account.identity.principalId; appId = 'app-guard'; displayName = 'Guard identity' } }
+      if ($Uri -like 'https://graph.microsoft.com/v1.0/me?*') { return $null }
+      throw "Unexpected Graph request: $Uri"
     }
     function global:Start-Sleep { param($Seconds) }
     function global:Install-Module { throw 'Offline installation tripwire' }
@@ -542,7 +558,10 @@ Export-ModuleMember -Function *
     @($f.Writes | Where-Object { $_ -match '^POST .*?/publish\?' }).Count | Should -Be 1
     @($f.Writes | Where-Object { $_ -match '^PUT .*?/jobSchedules/' }).Count | Should -Be 1
     @($f.Headers | Select-Object -Unique) | Should -Be @('Bearer offline-token')
-    ($f.Cli -join '|') | Should -Not -Match 'account set|account list|account show|login'
+    ($f.Cli -join '|') | Should -Not -Match 'account set|account list|login|account get-access-token[^|]*graph\.microsoft\.com'
+    $accountReads = @($f.Cli | Where-Object { $_ -like 'account show *' })
+    $accountReads.Count | Should -BeGreaterThan 0
+    foreach ($read in $accountReads) { $read | Should -BeLike "*--subscription $script:guardSub" }
     $f.Values.AUTOMATION_OWNED_ACCOUNT_ID | Should -BeExactly $f.Account.id
     $f.CachedDefault.id | Should -BeExactly $script:guardOther
   }

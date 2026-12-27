@@ -308,8 +308,8 @@ resource runtimePackageAzAccounts 'Microsoft.Automation/automationAccounts/runti
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.3'
-      contentHash: { algorithm: 'sha256', value: '5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Az.Accounts/5.5.5'
+      contentHash: { algorithm: 'sha256', value: '53A3BEF479550D3557C324F4CDE9726724A56ED7A367A24ED2CA6630C3A0498F' }
     }
   }
 }
@@ -319,8 +319,8 @@ resource runtimePackageMaester 'Microsoft.Automation/automationAccounts/runtimeE
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/2.2.0'
-      contentHash: { algorithm: 'sha256', value: '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Maester/3.0.0'
+      contentHash: { algorithm: 'sha256', value: '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10' }
     }
   }
 }
@@ -330,19 +330,8 @@ resource runtimePackagePester 'Microsoft.Automation/automationAccounts/runtimeEn
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Pester/6.2.0'
-      contentHash: { algorithm: 'sha256', value: 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239' }
-    }
-  }
-}
-
-resource runtimePackageNuGet 'Microsoft.Automation/automationAccounts/runtimeEnvironments/packages@2024-10-23' = {
-  name: 'NuGet'
-  parent: runtime76
-  properties: {
-    contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/NuGet/1.3.3'
-      contentHash: { algorithm: 'sha256', value: 'FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Pester/6.3.0'
+      contentHash: { algorithm: 'sha256', value: 'CB60972ACE947C6F4CA37B4D32FEF91B49BFC317BC3A66FDDF74D4193FC2A3A2' }
     }
   }
 }
@@ -363,8 +352,8 @@ resource runtimePackagePowerShellGet 'Microsoft.Automation/automationAccounts/ru
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/PowerShellGet/2.2.5'
-      contentHash: { algorithm: 'sha256', value: '6B8CEBF2A464EAEB31B0A6D627355C30D9D1899DBA0CE3BDD0D4E7AFCA148673' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/PowerShellGet/2.2.6'
+      contentHash: { algorithm: 'sha256', value: 'B990E99A41892C9FB3F3B2BF7DEF0CA73324046DC898D9F3D4BDB432C44BD4FD' }
     }
   }
 }
@@ -374,8 +363,8 @@ resource runtimePackageGraphAuth 'Microsoft.Automation/automationAccounts/runtim
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/Microsoft.Graph.Authentication/2.41.0'
-      contentHash: { algorithm: 'sha256', value: '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/Microsoft.Graph.Authentication/2.42.0'
+      contentHash: { algorithm: 'sha256', value: '25B730D422C9FD41E10543ED524794A16A501AD47D300DFBB8EA861C30F3B802' }
     }
   }
 }
@@ -385,8 +374,8 @@ resource runtimePackageExchangeOnlineManagement 'Microsoft.Automation/automation
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/ExchangeOnlineManagement/3.10.1'
-      contentHash: { algorithm: 'sha256', value: '545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/ExchangeOnlineManagement/3.11.1'
+      contentHash: { algorithm: 'sha256', value: '0B412656B758D8EA57978AF3EA6CD28DB8443318C86CF52375545D4341E97591' }
     }
   }
 }
@@ -396,8 +385,8 @@ resource runtimePackageMicrosoftTeams 'Microsoft.Automation/automationAccounts/r
   parent: runtime76
   properties: {
     contentLink: {
-      uri: 'https://www.powershellgallery.com/api/v2/package/MicrosoftTeams/8.0.0'
-      contentHash: { algorithm: 'sha256', value: '6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882' }
+      uri: 'https://www.powershellgallery.com/api/v2/package/MicrosoftTeams/8.1.0'
+      contentHash: { algorithm: 'sha256', value: '78C5F73347A97B2E4810222E702F79B0FE6D5C8EC4F3B52B4B2891C70B445AB7' }
     }
   }
 }
@@ -423,7 +412,6 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
     runtimePackageAzAccounts
     runtimePackageMaester
     runtimePackagePester
-    runtimePackageNuGet
     runtimePackagePackageManagement
     runtimePackagePowerShellGet
     runtimePackageGraphAuth

@@ -17,14 +17,11 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
       Set-Content (Join-Path $source "$name.psd1") "@{RootModule='$name.psm1'; ModuleVersion='$version'; GUID='$([guid]::NewGuid())'; FunctionsToExport=@(); CmdletsToExport=@(); AliasesToExport=@()}"
       Set-Content (Join-Path $source "$name.psm1") 'Export-ModuleMember -Function @() -Cmdlet @() -Alias @()'
       if ($name -eq 'Maester') {
-        New-Item -ItemType Directory (Join-Path $source 'maester-tests') | Out-Null
-        $recommendation = Join-Path $source 'maester-tests/Maester/Entra/Test-EntraRecommendations.Tests.ps1'
-        $null = New-Item -ItemType Directory (Split-Path $recommendation -Parent)
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220Recommendations.ps1') -Destination $recommendation
-        $mdi = Join-Path $source 'maester-tests/Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
-        $null = New-Item -ItemType Directory -Path (Split-Path $mdi)
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220MdiHealthIssues.ps1') -Destination $mdi
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/Maester220WhatIfDiscovery.ps1') -Destination (Join-Path (Join-Path $source 'maester-tests') 'Maester/Entra/Test-ConditionalAccessWhatIf.Tests.ps1')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/OfflineMaester.psm1') -Destination (Join-Path $source 'Maester.psm1')
+        '@{ModuleVersion="3.0.0";RootModule="Maester.psm1";FunctionsToExport=@("Invoke-Maester")}' |
+          Set-Content (Join-Path $source 'Maester.psd1')
+        '{"CatalogVersion":"3.0.0","Tests":[{"Id":"MT.1068","Service":["Graph"],"InstanceSource":null}]}' |
+          Set-Content (Join-Path $source 'Maester.TestCatalog.json')
       }
       [IO.Compression.ZipFile]::CreateFromDirectory($source, (Join-Path $fixtures "$name.$version.nupkg"))
     }
@@ -69,7 +66,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $receipt = Get-OfflineReceipt $r
     $receipt.Assessment.Counts.FailedCount | Should -Be 1
     $receipt.Publication.Mail | Should -BeExactly 'Disabled'
-    $receipt.Runtime.Modules.Count | Should -Be 7
+    $receipt.Runtime.Modules.Count | Should -Be 6
     $r.Drift | Should -BeNullOrEmpty
     $r.RestoredDrift | Should -BeExactly 'unapproved-inherited-drift'
     $e = Read-AutomationJobEvidence -Output ($r.Output -join "`n") -JobContent $runbookText -ExpectedContent $runbookText -JobId $receipt.RequestedJobId -NotBefore ([datetimeoffset]::UtcNow.AddMinutes(-1))
@@ -77,10 +74,10 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     ($receipt | ConvertTo-Json -Depth 8) | Should -Not -Match 'private|offline-token|DIAGNOSTIC|ScriptBlock|ErrorRecord'
   }
   It 'keeps the last good report when Graph failures are present in <Mode>' -ForEach @(
-    @{ Mode = 'maester-error'; Expected = 'assessment.maesterErrors' },
-    @{ Mode = 'engine-error'; Expected = 'assessment.junitErrors' },
+    @{ Mode = 'maester-error'; Expected = 'assessment.executionErrors' },
+    @{ Mode = 'engine-error'; Expected = 'assessment.pesterEngineFailure' },
     @{ Mode = 'ambiguous-report'; Expected = 'assessment.reportOutputInvalid' },
-    @{ Mode = 'graph-incomplete'; Expected = 'assessment.unverifiedPolicyFinding' },
+    @{ Mode = 'graph-incomplete'; Expected = 'assessment.executionErrors' },
     @{ Mode = 'graph-nonterminating'; Expected = 'assessment.invocationErrors' }
   ) {
     $r = Invoke-OfflineAssessment -Mode $Mode -RequireNoMail
@@ -91,7 +88,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r.Uploads.Count | Should -Be 0
     ($r.Output -join "`n") | Should -Not -Match 'MAESTER_ASSESSMENT_RECEIPT_V1:|assessment health verified'
   }
-  It 'fails closed for <_> before report publication or assessment receipt' -ForEach @('throw','nonterminating','stale-html-only','duplicate-result','zero','no-report','wrong-report','no-junit','maester-error','runtime-error','engine-error','core-missing') {
+  It 'fails closed for <_> before report publication or assessment receipt' -ForEach @('throw','nonterminating','stale-html-only','duplicate-result','zero','no-report','wrong-report','no-junit','maester-error','runtime-error','engine-error','core-missing','old-result') {
     $r = Invoke-OfflineAssessment -Mode $_ -RequireNoMail
     $r.ExitCode | Should -Be 1
     $r.Error | Should -Match '^assessment\.|Invoke-Maester failed'
@@ -125,7 +122,7 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
   }
   It 'suppresses mail on an unhealthy assessment with mail configured' {
     $r = Invoke-OfflineAssessment -Mode mail-runtime-error
-    $r.Error | Should -BeExactly 'assessment.unclassifiedFailure'
+    $r.Error | Should -BeExactly 'assessment.executionErrors'
     $r.MailCalls | Should -Be 0
     $r.InlineMail | Should -BeFalse
     $r.Uploads.Count | Should -Be 0
@@ -147,8 +144,8 @@ Describe 'Assessment evidence through the complete maintained Automation runbook
     $r = Invoke-OfflineAssessment -Mode optional -RequireNoMail
     $r.ExitCode | Should -Be 0 -Because $r.Error
     $receipt = Get-OfflineReceipt $r
-    $receipt.Runtime.Modules.ExchangeOnlineManagement | Should -BeExactly '3.10.1'
-    $receipt.Runtime.Modules.MicrosoftTeams | Should -BeExactly '8.0.0'
+    $receipt.Runtime.Modules.ExchangeOnlineManagement | Should -BeExactly '3.11.1'
+    $receipt.Runtime.Modules.MicrosoftTeams | Should -BeExactly '8.1.0'
     $r = Invoke-OfflineAssessment -Mode webapp -RequireNoMail
     $r.ExitCode | Should -Be 0 -Because $r.Error
     (Get-OfflineReceipt $r).Publication.WebApp | Should -BeExactly 'Published'

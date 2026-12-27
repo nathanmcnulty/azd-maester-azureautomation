@@ -2,7 +2,7 @@
 Describe 'Shared Automation process state' {
     BeforeAll {
         $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAutomationRunbook.ps1') -Raw
-        $prefix = $source.IndexOf('$runtimeGate = [Threading.Mutex]')
+        $prefix = $source.IndexOf('$runtimeGateKey = [string]::Intern(')
         $body = $source.IndexOf("$([char]36)ErrorActionPreference = 'Stop'")
         $suffix = $source.LastIndexOf("}`nfinally {`n  try {")
         if ($prefix -lt 0 -or $body -le $prefix -or $suffix -le $body) { throw 'Cannot locate the maintained gate.' }

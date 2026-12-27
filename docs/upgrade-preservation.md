@@ -24,9 +24,9 @@ This is not a full solution upgrade. Desired changes to non-runtime infrastructu
 azd env set AUTOMATION_UPGRADE_PRESERVE_ACCESS false
 ```
 
-### Retain the old runtime for rollback
+### Retain a Maester 3.0.0 runtime for rollback
 
-The default runtime target remains `PowerShell-76-Maester`. Updating packages in that same environment affects every runbook bound to it; it does not preserve an untouched old runtime. Before an upgrade that requires retained-runtime rollback, select a distinct reviewed target in the same azd environment:
+The default runtime target remains `PowerShell-76-Maester`. Updating packages in that same environment affects every runbook bound to it; it does not preserve an untouched old runtime. For rollback between supported revisions, retain the exact Maester 3.0.0 runtime and matching reviewed runbook. Select a distinct reviewed target in the same azd environment:
 
 ```powershell
 azd env set AUTOMATION_RUNTIME_ENVIRONMENT_NAME PowerShell-76-Maester-230

@@ -11,22 +11,19 @@ managed identity connects to Graph; an enabled optional package is verified
 before its service connection and before Maester runs. These hashes establish
 byte integrity, not publisher authentication.
 
-Versions were observed in the succeeded `PowerShell-74-Maester` runtime package
-resources in the selected lab on 2026-10-03. Package hashes were then computed
-from `https://www.powershellgallery.com/api/v2/package/<name>/<version>` on the
-same date. No Maester or Graph runbook execution was performed for this lock.
+The table records the current package pins and their verified PowerShell Gallery
+archive hashes.
 
 | Package | Exact version | SHA-256 of `.nupkg` |
 | --- | --- | --- |
-| Az.Accounts | 5.5.3 | `5A8BE006E80A7CA66134DF1F28E0EAD93EF4BC437685B647B6720583CB58E615` |
-| Maester | 2.2.0 | `8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C` |
-| Pester | 6.2.0 | `E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239` |
-| NuGet | 1.3.3 | `FCF1A37925C235159AB1C23249F016E65456EA3A36D0EA42DB85F4F15BF7C033` |
+| Az.Accounts | 5.5.5 | `53A3BEF479550D3557C324F4CDE9726724A56ED7A367A24ED2CA6630C3A0498F` |
+| Maester | 3.0.0 | `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10` |
+| Pester | 6.3.0 | `CB60972ACE947C6F4CA37B4D32FEF91B49BFC317BC3A66FDDF74D4193FC2A3A2` |
 | PackageManagement | 1.4.8.1 | `7E1F8A75B6BC8A83D8ABFF79F6690FC1DFBD534FD3E5733D97E19BCB5954C13E` |
-| PowerShellGet | 2.2.5 | `6B8CEBF2A464EAEB31B0A6D627355C30D9D1899DBA0CE3BDD0D4E7AFCA148673` |
-| Microsoft.Graph.Authentication | 2.41.0 | `42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD` |
-| ExchangeOnlineManagement | 3.10.1 | `545FB0FDF65B96ABED37F4F5B5D7DB661276DDC7DE48A742BB6E7199AB9414A3` |
-| MicrosoftTeams | 8.0.0 | `6AA426D37913DEE78628AD36DFC26E40161702018479F110F396712E896F2882` |
+| PowerShellGet | 2.2.6 | `B990E99A41892C9FB3F3B2BF7DEF0CA73324046DC898D9F3D4BDB432C44BD4FD` |
+| Microsoft.Graph.Authentication | 2.42.0 | `25B730D422C9FD41E10543ED524794A16A501AD47D300DFBB8EA861C30F3B802` |
+| ExchangeOnlineManagement | 3.11.1 | `0B412656B758D8EA57978AF3EA6CD28DB8443318C86CF52375545D4341E97591` |
+| MicrosoftTeams | 8.1.0 | `78C5F73347A97B2E4810222E702F79B0FE6D5C8EC4F3B52B4B2891C70B445AB7` |
 
 The Exchange and Teams package resources are conditional on their respective
 feature flags. A future update requires confirming compatibility, downloading
@@ -43,11 +40,14 @@ attached.
 
 ## Hosted runtime baseline
 
+Versions were observed in the succeeded `PowerShell-74-Maester` runtime
+package resources in the lab on 2026-10-03. Those observations predate the
+current package pins.
+
 The template selects `PowerShell-76-Maester` with PowerShell 7.6 on .NET 10 LTS
-and the nine exact package versions and hashes above. Package-import
+and the eight exact package versions and hashes above. Package-import
 observations do not establish runbook execution on this runtime. Microsoft documents
 [PowerShell 7.6 Automation support](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types#powershell-runbooks);
 [PowerShell 7.6 uses .NET 10 LTS](https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
 
-The [Maester 3.0 qualification](maester-3-qualification.md) records the offline
-candidate and hosted promotion gates.
+The [Maester 3.0 qualification](maester-3-qualification.md) records the supported checks and the offline qualification.
