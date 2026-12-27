@@ -132,6 +132,12 @@ $global:upgradeFixture.ValidatedAccount = $AutomationAccountName
   function Get-AzCliSubscriptionContext { }
   function Get-AzCliAccessToken { }
   function ConvertTo-BoolOrDefault { param($Value, $Default) if ($Value) { return $Value -eq 'true' }; return $Default }
+  function Get-MaesterSetupScopes {
+    param([switch]$IncludeTeams, [switch]$IncludeWebApp)
+    if ($IncludeTeams -or $IncludeWebApp) { throw 'Unexpected optional Graph setup scope in this fixture.' }
+    @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All')
+  }
+  function Assert-GraphAccess { param($TenantId, $SubscriptionId, $Scopes, [switch]$AllowInteractive) }
   function Invoke-GraphRestRequest { }
   function Connect-MgGraphSilent { }
   function Invoke-MgGraphRequest { }
@@ -247,6 +253,14 @@ Describe 'Existing upgrade postdeployment preservation' {
       if ($args[1] -eq 'get-values') { return ($global:upgradeFixture.Values | ConvertTo-Json -Depth 30 -Compress) }
       if ($args[1] -eq 'set') { $global:upgradeFixture.Values[[string]$args[4]] = [string]$args[5]; return }
       throw "Unexpected azd call: $args"
+    }
+    Mock Assert-GraphAccess {
+      if ($global:upgradeFixture.Values.AUTOMATION_UPGRADE_PRESERVE_ACCESS -ne 'false') {
+        throw 'Graph authentication must not run in preservation mode.'
+      }
+      $TenantId | Should -BeExactly 'tenant-test'
+      $SubscriptionId | Should -BeExactly $global:upgradeFixture.Values.AZURE_SUBSCRIPTION_ID
+      $Scopes | Should -Contain 'AppRoleAssignment.ReadWrite.All'
     }
     Mock Invoke-GraphRestRequest { throw 'Graph access must not run in preservation mode.' }
     Mock Connect-MgGraphSilent { throw 'Graph connection must not run in preservation mode.' }

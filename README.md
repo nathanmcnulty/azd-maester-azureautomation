@@ -18,7 +18,7 @@ The deployed assessment uses Maester **3.0.0** with the broad built-in assessmen
 
 After `azd init -t nathanmcnulty/azd-maester-azureautomation`, run from the template root:
 
-`azd up`
+Follow the [administrator sign-in steps](docs/operator-authentication.md), then run `azd up`.
 
 ## Versioning and shared components
 
