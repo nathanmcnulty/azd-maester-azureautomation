@@ -1,6 +1,6 @@
 name: azd-maester-azureautomation
 metadata:
-  template: azd-maester-azureautomation@0.1.0
+  template: azd-maester-azureautomation@0.1.1
 infra:
   provider: bicep
   path: infra
