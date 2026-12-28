@@ -165,10 +165,10 @@ function Assert-MaesterViewerCompressedResult {
     if ($Payload -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') { throw 'encoding' }
     $compressed = [Convert]::FromBase64String($Payload)
     if ([Convert]::ToBase64String($compressed) -cne $Payload) { throw 'encoding' }
-    $input = [IO.MemoryStream]::new($compressed)
+    $compressedStream = [IO.MemoryStream]::new($compressed)
     $json = [IO.MemoryStream]::new()
     try {
-      $gzip = [IO.Compression.GZipStream]::new($input, [IO.Compression.CompressionMode]::Decompress)
+      $gzip = [IO.Compression.GZipStream]::new($compressedStream, [IO.Compression.CompressionMode]::Decompress)
       try {
         $buffer = [byte[]]::new(65536)
         while (($count = $gzip.Read($buffer, 0, $buffer.Length)) -gt 0) {
@@ -178,7 +178,7 @@ function Assert-MaesterViewerCompressedResult {
       } finally { $gzip.Dispose() }
       $jsonBytes = $json.ToArray()
     } finally {
-      $input.Dispose()
+      $compressedStream.Dispose()
       $json.Dispose()
     }
     [MaesterViewer.Content.JsonCodec]::Validate($jsonBytes, $script:MaximumJsonDepth, $script:MaximumJsonTokens)
