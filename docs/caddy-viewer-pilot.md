@@ -1,5 +1,7 @@
 # Azure Automation Caddy viewer pilot
 
+The component lock pins [maester-caddy-viewer 1.0.0](https://github.com/nathanmcnulty/azd-reference/commit/bda2dbc1aa249b4447b2a422862b98845f942da9). Keep this reader and publisher together on schema 1.0. The Container Apps Job schema 2.0 projection requires a separate report location.
+
 The Automation worker build uses the Maester 3.0.0 report template. The host
 policy records the exact NuGet, template and patched executable module digests.
 It preserves the new gzip-and-Base64 report data in an inert element, checks
